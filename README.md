@@ -1,9 +1,40 @@
 # 双频并联（KernelSU 模块）· v1.06
 
-**下载**：[最新版本](https://github.com/Analytical-CN/DualWifi/releases/latest) —— 在 KernelSU 管理器里「安装模块」，选下载到的 zip，装完重启一次。
-需要 Android 13 及以上、arm64 设备；模块不改系统分区，卸载即完全还原。
+让设备同时连两个 WiFi（5G 与 2.4G 并行），自动建链、断链自愈，自带门户浏览器解决校园网认证。
+不改系统分区，卸载即完全还原。
 
-## 装到另一台同型号设备（不需要命令行）
+**下载**：[最新版本](https://github.com/Analytical-CN/DualWifi/releases/latest)
+
+## 能不能装：三条，30 秒查完（不用装模块）
+
+| 条件 | 要看到 |
+|---|---|
+| 系统 ≥ Android 13 | 返回数字 ≥ 33 |
+| 系统保留了 AOSP 的双链路开关 | 有输出，且值域是 0 / 1 / 2 |
+| 厂商真的打开了"两个都能上网"那一档 | `value: true` |
+
+三条命令，在 root shell 里整行粘贴（`su` 之后，或直接用 `su -c '...'`）：
+
+```sh
+getprop ro.build.version.sdk
+cmd wifi -h | grep set-multi-internet-mode
+dumpsys wifi | grep config_wifiMultiStaMultiInternetConcurrencyEnabled
+```
+
+**三条全过再装。** 任何一条不过，模块帮不上——那不是模块能补的层，是系统或厂商的层。
+每条为什么是这样、还有哪些门槛、以及换 ROM 之后怎么查，见下文「兼容性：换 ROM 还能不能用」一节。
+
+另外两条硬要求：
+
+- **要 KernelSU。** 面板是 KernelSU 的 WebUI，Magisk 下没有 `window.ksu` 这个桥，
+  建链和通知照常工作但**面板打不开**，只能用命令行。这一点暂时绕不过去。
+- **arm64 设备。** 包里只有一个 arm64 的 dex 与 APK。
+
+**如果你的手机系统设置里本来就有"双 WiFi"开关**（vivo/iQOO 部分机型、少数小米华为机型），
+那是厂商的私有实现，用系统自带的就行，不需要也不适合装本模块。上面第二条命令没有输出，
+就属于这一类。
+
+## 安装步骤（不需要命令行）
 
 1. 在 KernelSU 里「安装模块」，选下载到的 zip，装完重启一次。
 2. 重启后用手势/管理器打开模块的 **WebUI**（KSU 管理器里点模块的「打开」）。

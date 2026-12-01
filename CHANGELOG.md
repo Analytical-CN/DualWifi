@@ -5,7 +5,9 @@
 首个公开版本。
 
 - 发布包剥离开发注释（`strip.sh` 在副本上动手，源码一字节不动；`config.sh` 例外，那里的注释是给用户看开关说明的）
-- 补 `module.yaml` 与 MIT 授权，准备上架 KernelSU 模块仓库
+- 补 `module.yaml` 与 MIT 授权；`push tag` 自动打包发版（`.github/workflows/release.yml`）
+- README 顶部补「能不能装：三条 30 秒自查」——系统版本、AOSP 双链路开关、厂商 overlay，
+  三条命令不用装模块就能判断，省得装完才发现机型不支持
 
 ## v1.05（2026-12-01）
 
