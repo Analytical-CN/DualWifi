@@ -1,0 +1,20 @@
+plugins { id 'com.android.application' version '9.5.3' }
+
+android {
+    namespace 'dualwifi.portal'
+    buildToolsVersion '37.0.0'
+    compileSdk { version = release(37) { minorApiLevel = 2 } }
+    defaultConfig {
+        applicationId 'dualwifi.portal'
+        minSdk 26
+        targetSdk 35
+        versionCode 2
+        versionName '2.0'
+    }
+    // 不打包引擎：渲染交给设备自带的系统 WebView（Chromium 137）。
+    // 早先带 GeckoView，一个 libxul.so 就 148 MB、模块包 195 MB；换掉之后
+    // APK 只剩一百多 KB。没有 native 依赖，所以连 abiFilters 都不需要。
+    sourceSets { main { manifest.srcFile 'AndroidManifest.xml'; java.srcDirs = ['src']; assets.srcDirs = ['assets'] } }
+}
+
+dependencies { }

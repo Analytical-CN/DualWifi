@@ -1,0 +1,158 @@
+#!/system/bin/sh
+# 双WiFi 守护生命周期：启动 / 卸载还原。
+# 还原原则：进程退出 → binder 死亡 → 系统自动 releaseNetworkFor 拆第二条链路；
+# 本脚本只负责把多网络模式位设回 0，不碰任何保存网络、密码，也不改任何系统设置
+# （早期版本会关整机 Doze，实测无效且费电，已整段删除）。
+
+MODDIR=${0%/*}
+# 用相对文件名调用时（cd 目录后 sh service.sh），${0%/*} 会原样返回文件名而不是目录，
+# 结果 config.sh 读不到、dex 也找不到，守护静默起不来。这里把它归一成绝对目录。
+[ "$MODDIR" = "$0" ] && MODDIR=.
+MODDIR=$(cd "$MODDIR" && pwd)
+[ -f "$MODDIR/config.sh" ] && . "$MODDIR/config.sh"
+DUALWIFI_ENABLE=${DUALWIFI_ENABLE:-1}
+
+log() { echo "[dualwifi][$(date '+%H:%M:%S')] $*" >> /data/local/tmp/dualwifi-service.log; }
+
+# 判"守护在不在"。
+# 2026-11-29 之前这里靠 pkill/pgrep -f 匹配命令行，带 `$` 锚定的那条**恒失败**：
+# toybox 读 /proc/cmdline 时把末尾的 NUL 当成空格，`DualWifiDaemon$` 永远对不上。
+# 于是 stop_daemon 一直是空动作——所谓"重启服务"其实什么也没停，老进程还占着
+# WifiLock 和 NetworkCallback，新起的那个直接被这套状态顶回去。
+# 现在以 PID 文件为准（守护启动时写），/proc 确认它还活着；没有 PID 文件
+# （老版本守护）才退回 pgrep 兜底。
+daemon_alive() {
+  pid=$(cat /data/adb/dualwifi/pid 2>/dev/null)
+  case $pid in
+    ''|*[!0-9]*) pgrep -f dualwifi.DualWifiDaemon >/dev/null 2>&1 ;;
+    *)
+      [ -d "/proc/$pid" ] || return 1
+      # 只认号码会认错人：设备重启后 PID 空间重置，同一个号会被别的进程占住。
+      # 2026-11-30 实测——开机时 /proc/7598 恰是另一个进程（上一轮的守护号），
+      # 于是判"已经在跑、跳过"，守护整夜没起来，面板一直说"服务未运行"。
+      # grep 直接吃 NUL 分隔的 cmdline，不需要 tr 再 fork 一次。
+      # 匹配类名而不是目录名：service.sh 自己的命令行里就有 "dualwifi"。
+      grep -q dualwifi.DualWifiDaemon "/proc/$pid/cmdline" 2>/dev/null
+      ;;
+  esac
+}
+
+stop_daemon() {
+  log "stop daemon"
+  pid=$(cat /data/adb/dualwifi/pid 2>/dev/null)
+  case $pid in
+    ''|*[!0-9]*) ;;
+    *)
+      # 杀之前先验明正身。PID 会被复用，照着旧号码 kill 等于朝无关进程开枪——
+      # 重启后点一次"重启服务"就可能杀掉系统里的别的服务。
+      if [ -d "/proc/$pid" ] && grep -q dualwifi.DualWifiDaemon "/proc/$pid/cmdline" 2>/dev/null; then
+        kill "$pid" 2>/dev/null
+        n=0
+        while [ "$n" -lt 10 ] && [ -d "/proc/$pid" ]; do sleep 0.3; n=$((n + 1)); done
+        if [ -d "/proc/$pid" ]; then kill -9 "$pid" 2>/dev/null; fi
+        log "daemon $pid stopped"
+      else
+        log "pid $pid is not our daemon, nothing to kill"
+      fi
+      ;;
+  esac
+  # 刻意**不删** pid 文件：它是"这个守护曾经是谁"的唯一凭据。
+  # 删掉之后判活只能退回"心跳还新鲜＝大概活着"，于是刚杀完的面板还会说"服务运行中"
+  # （心跳 90 秒窗口内一直新鲜）——实测过，正是这个坑。
+  # 留着它，读的一方看到 pid 却 /proc 里没有，就能干脆地说"已经没了"。
+  # 守护下次启动会覆盖，卸载时由 restore 负责清。
+  # PID 文件缺失时的兜底。这里可以用 pgrep：它在 service.sh 里被调用，
+  # 调用方的命令行（sh .../service.sh）不含类名，pgrep 自身也会被它排除。
+  for p in $(pgrep -f dualwifi.DualWifiDaemon 2>/dev/null); do
+    kill "$p" 2>/dev/null
+  done
+}
+
+# 卸载还原：KSU 卸载时 pre-fs 数据阶段仍可执行；moduleroot 存在 remove 标记即还原。
+restore() {
+  cmd wifi set-multi-internet-mode 0 >> /data/local/tmp/dualwifi-service.log 2>&1
+  # 没有 get-multi-internet-mode 子命令（写了只会往日志里塞 "Unknown command"），
+  # 要核对就从 dumpsys 读运行时那位。
+  log "restore: multi-internet-mode → 0"
+  stop_daemon
+  # 只有卸载/还原才清 PID 文件：模块都不要了，别在状态目录里留凭据。
+  rm -f /data/adb/dualwifi/pid
+  # 模块自带的门户浏览器也一并卸掉：留着它没人能用（入口只在面板里），
+  # 而且里面存着门户账号，模块都不要了就该清干净。
+  if pm list packages 2>/dev/null | grep -qx 'package:dualwifi.portal'; then
+    pm uninstall dualwifi.portal >> /data/local/tmp/dualwifi-service.log 2>&1 \
+      && log "portal app uninstalled"
+  fi
+  exit 0
+}
+
+# 门户浏览器是独立 APK（约 0.9 MB，渲染交给系统 WebView），不装它，面板上"网页登录"点了不会有任何反应。
+# 模块自带一份，开机比对"设备上已装的那份"与"包内这份"的内容，不一致就覆盖安装。
+# 不能只判包名是否存在：从自带 GeckoView 的旧版升级上来，旧浏览器同样占着这个包名，
+# 会被当成"已装"跳过，用户手里就还是那个 200 MB 的旧引擎。
+# pm install -r 保留应用数据，门户账号不会被清掉。
+# 开机早期 PackageManager 可能还没就绪，所以要重试，不能一次失败就放弃。
+ensure_portal_app() {
+  apk="$MODDIR/files/portal.apk"
+  if [ ! -s "$apk" ]; then log "portal apk missing, skip"; return 0; fi
+  want=$(md5sum "$apk" 2>/dev/null | cut -d' ' -f1)
+  p=$(pm path dualwifi.portal 2>/dev/null | head -1)
+  p=${p#package:}
+  cur=""
+  [ -n "$p" ] && cur=$(md5sum "$p" 2>/dev/null | cut -d' ' -f1)
+  if [ -n "$want" ] && [ "$cur" = "$want" ]; then
+    log "portal app up to date"
+    return 0
+  fi
+  n=0
+  while [ "$n" -lt 6 ]; do
+    if pm install -r "$apk" >> /data/local/tmp/dualwifi-service.log 2>&1; then
+      # 返回码成功不等于落地内容就是这一份，装完再核一次
+      p=$(pm path dualwifi.portal 2>/dev/null | head -1)
+      p=${p#package:}
+      cur=""
+      [ -n "$p" ] && cur=$(md5sum "$p" 2>/dev/null | cut -d' ' -f1)
+      if [ "$cur" = "$want" ]; then
+        log "portal app installed"
+        return 0
+      fi
+      log "portal app md5 mismatch after install"
+    fi
+    n=$((n + 1))
+    log "portal app install retry $n"
+    sleep 5
+  done
+  log "portal app install FAILED after retries"
+}
+
+start_daemon() {
+  # 已在跑则不重复拉起（禁"死了再拉"，这里只是防开机脚本执行两次）
+  if daemon_alive; then
+    log "daemon already running, skip"
+    return 0
+  fi
+  local dex="$MODDIR/files/dualwifi.dex"
+  if [ ! -s "$dex" ]; then log "dex missing/empty: $dex"; return 1; fi
+  # 推任何文件前先验非空（已在上面 -s 校验）；app_process 常驻持有 NetworkCallback
+  nohup /system/bin/app_process -Djava.class.path="$dex" /system dualwifi.DualWifiDaemon \
+    >> /data/local/tmp/dualwifi-daemon.log 2>&1 &
+  log "daemon started pid=$!"
+}
+
+case "$1" in
+  restore|uninstall) restore ;;
+  stop) stop_daemon ;;
+  # 部署用：只换了 dex，不需要走开机那套"等 boot_completed + 8 秒"。
+  restart) stop_daemon; start_daemon ;;
+  *)
+    log "service enter enable=$DUALWIFI_ENABLE"
+    [ "$DUALWIFI_ENABLE" = "1" ] || { log "disabled, nothing to do"; exit 0; }
+    # 等系统启动完成再建链，避免早期 WiFi 栈未就绪
+    until [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; do sleep 5; done
+    sleep 8
+    start_daemon
+    # 先起守护（双链先建成），再装浏览器 APK——装包会占住 PackageManager 一小会儿，
+    # 反过来会让建链白等一个开机周期。
+    ensure_portal_app
+    ;;
+esac

@@ -1,0 +1,125 @@
+:root {
+  color-scheme: light dark;
+  --bg: #F2F3F5;
+  --card: #FFFFFF;
+  --soft: rgba(0, 0, 0, .045);
+  --text: #000000;
+  --secondary: #8A8A8E;
+  --divider: rgba(0, 0, 0, .07);
+  --accent: #3482FF;
+  --danger: #E5484D;
+  font-family: system-ui, -apple-system, "MiSans", "Noto Sans CJK SC", sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #000000;
+    --card: #1A1A1C;
+    --soft: rgba(255, 255, 255, .08);
+    --text: #F5F5F7;
+    --secondary: #9A9A9E;
+    --divider: rgba(255, 255, 255, .09);
+    --accent: #4C8DFF;
+    --danger: #FF6369;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }
+h1, h2, p { margin: 0; }
+.shell {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 20px 16px calc(32px + env(safe-area-inset-bottom));
+}
+
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+h1 { font-size: 26px; font-weight: 500; letter-spacing: .2px; }
+.badge {
+  flex: none; font-size: 11px; font-weight: 500; color: var(--secondary);
+  background: var(--soft); border-radius: 6px; padding: 3px 7px;
+}
+.badge[data-tone="ready"] { color: var(--accent); }
+.badge[data-tone="error"] { color: var(--danger); }
+.lead { font-size: 13px; color: var(--secondary); margin: 6px 2px 18px; overflow-wrap: anywhere; }
+
+.card {
+  background: var(--card); border-radius: 16px; overflow: hidden;
+}
+.row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 56px; padding: 8px 16px; }
+.label { font-size: 15px; }
+.value {
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px;
+  flex: 1; min-width: 0; font-size: 15px; color: var(--secondary); text-align: end;
+}
+.value bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#primary-ssid[data-state="on"] { color: var(--text); }
+.chip {
+  flex: none; font-size: 11px; line-height: 1; color: var(--secondary);
+  background: var(--soft); border-radius: 5px; padding: 4px 5px;
+}
+
+.group { margin-top: 24px; }
+.group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 4px 8px; }
+h2 { font-size: 13px; font-weight: 500; color: var(--secondary); }
+.link-btn {
+  border: 0; background: none; color: var(--accent); font: inherit; font-size: 14px;
+  padding: 4px 6px; min-height: 32px; cursor: pointer;
+}
+.link-btn:disabled { opacity: .45; cursor: not-allowed; }
+
+.networks { list-style: none; margin: 0; padding: 0; }
+.networks li + li { border-top: .5px solid var(--divider); margin-left: 60px; padding-left: 0; }
+.network {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  border: 0; background: none; color: inherit; font: inherit;
+  padding: 12px 16px; min-height: 56px; text-align: start; cursor: pointer;
+}
+.networks li + li .network { margin-left: -60px; padding-left: 16px; }
+.network:not(:disabled):active { background: var(--soft); }
+.network:disabled { cursor: default; opacity: .55; }
+.net-icon { flex: none; width: 22px; height: 22px; color: var(--accent); }
+.net-icon.muted { color: var(--secondary); }
+.net-body { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.net-body bdi { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.net-state { flex: none; font-size: 12px; color: var(--accent); }
+.net-state.portal { color: #C77700; }
+.chevron {
+  flex: none; width: 7px; height: 7px; margin-left: 2px; margin-right: 2px;
+  border-right: 2px solid var(--secondary); border-bottom: 2px solid var(--secondary);
+  transform: rotate(-45deg); opacity: .5;
+}
+.network:disabled .chevron { display: none; }
+.empty { font-size: 13px; color: var(--secondary); padding: 16px; }
+.hint { font-size: 12px; color: var(--secondary); padding: 8px 4px 0; overflow-wrap: anywhere; }
+/* 服务没跑是异常态：用告警色说出来，补救按钮紧跟同一行，不额外占版面。 */
+.service-down { color: var(--danger); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.service-down .link-btn { font-size: 13px; min-height: 28px; padding: 2px 4px; }
+/* 与 hint 同一条视觉基线：都是"说明 + 补救入口"，不挤进列表行里。 */
+.repw-row { padding: 6px 4px 0; }
+
+.feedback { font-size: 13px; color: var(--secondary); padding: 14px 4px 0; overflow-wrap: anywhere; }
+.feedback[data-tone="error"] { color: var(--danger); }
+.portal-result { font-size: 12px; color: var(--secondary); padding: 6px 4px 0; overflow-wrap: anywhere; }
+.privacy { font-size: 11px; color: var(--secondary); padding: 6px 4px 0; line-height: 1.5; }
+
+#password-panel {
+  background: var(--card); border-radius: 16px; margin-top: 12px; padding: 14px;
+  overflow-wrap: anywhere;
+}
+#password-panel h2 { font-size: 15px; color: var(--text); font-weight: 500; }
+.subtitle { font-size: 13px; color: var(--secondary); margin: 4px 0 12px; }
+#password-panel label { display: block; font-size: 12px; color: var(--secondary); margin-bottom: 6px; }
+input {
+  width: 100%; font: inherit; font-size: 15px; color: inherit;
+  background: var(--soft); border: 0; border-radius: 10px;
+  padding: 11px 12px; min-height: 44px;
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.dialog-actions button {
+  font: inherit; font-size: 14px; min-height: 40px; padding: 0 18px;
+  border: 0; border-radius: 10px; background: var(--soft); color: var(--text); cursor: pointer;
+}
+.dialog-actions .accent { background: var(--accent); color: #FFFFFF; }
+.dialog-actions button:disabled { opacity: .5; cursor: not-allowed; }

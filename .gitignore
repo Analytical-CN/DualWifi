@@ -1,0 +1,19 @@
+# 构建产物不进仓库：仓库里放的是源码，模块 ZIP 由 release 提供。
+build/
+files/
+*.zip
+
+# Gradle / 本地路径
+portal-browser/build/
+portal-browser/.gradle/
+portal-browser/local.properties
+.gradle/
+
+# 编辑器
+*.swp
+.DS_Store
+
+# 内部资料不进仓库：开发记忆与设计文档里有本机路径和调试记录
+.workbuddy/
+文档/
+酷安发布稿.md

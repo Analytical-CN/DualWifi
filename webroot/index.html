@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="color-scheme" content="light dark">
+  <title>双频并联</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <h1>双频并联</h1>
+      <span class="badge" id="device-state" data-tone="pending">读取中</span>
+    </header>
+    <p class="lead">主 WLAN 不动，再接入另一频段的扩展链路。</p>
+    <!-- 只有在守护确实没跑时才出现。它是人工兜底：守护被系统杀掉之后，
+         面板是用户唯一能碰到模块的地方，不能让他去开终端。 -->
+    <p class="hint service-down" id="service-hint" hidden>
+      服务未运行，扩展链路不会自动建立。
+      <button type="button" id="start-service" class="link-btn">启动服务</button>
+    </p>
+
+    <section class="card">
+      <div class="row">
+        <span class="label">主 WLAN</span>
+        <span class="value">
+          <bdi id="primary-ssid">未连接</bdi>
+          <span class="chip" id="primary-chip" hidden></span>
+          <button type="button" id="primary-portal" class="link-btn" hidden>去认证</button>
+        </span>
+      </div>
+    </section>
+
+    <section class="group">
+      <header class="group-head">
+        <h2 id="ext-title">扩展 WLAN</h2>
+        <button type="button" id="scan" class="link-btn" disabled>刷新</button>
+      </header>
+      <div class="card">
+        <ul id="list" class="networks"></ul>
+        <p id="empty" class="empty">尚未扫描</p>
+      </div>
+      <p class="hint" id="hint" hidden></p>
+      <!-- 「已保存但连不上」时的唯一出口：路由器改了密码，或换了同名新网络。
+           正常流程（未保存的网络）点行就弹密码框，不需要这里。 -->
+      <p class="repw-row" id="repw-row" hidden>
+        <button type="button" id="repw" class="link-btn">重输密码</button>
+      </p>
+    </section>
+
+    <p class="feedback" id="feedback" role="status" aria-atomic="true">正在检测管理器桥接…</p>
+    <noscript><p class="feedback">此面板需要 JavaScript，请从管理器打开。</p></noscript>
+
+    <p id="portal-result" class="portal-result" role="status" hidden></p>
+    <p class="privacy">网页认证在独立门户浏览器中打开，需手动完成。本面板不访问门户网页，也不收集或重放登录凭据。</p>
+
+    <div id="password-home">
+      <section id="password-panel" hidden aria-labelledby="password-title" aria-describedby="password-network">
+        <h2 id="password-title">输入 Wi-Fi 密码</h2>
+        <p id="password-network" class="subtitle" dir="auto"></p>
+        <label for="password">密码</label>
+        <input id="password" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="64">
+        <p id="password-error" class="feedback" data-tone="error" role="status" hidden></p>
+        <div class="dialog-actions"><button type="button" id="cancel-password">取消</button><button type="button" id="connect-password" class="accent">连接</button></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
