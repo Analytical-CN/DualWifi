@@ -713,3 +713,37 @@ test('发布包剥离开发注释：整行删、行内留、config.sh 例外', (
   assert.ok(js.includes('let b = 2;'), '块注释后面的代码要留');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('release notes 只取当前版本那一节，不是整份 CHANGELOG', () => {
+  // 2026-12-01 实发 v1.06 才发现：整份 CHANGELOG 被当成更新日志贴了出去，
+  // 首个公开版本的 release 页上显示着 v0.9、v1.02 这些开发期历史。
+  // 官网把 release notes 当"这一版改了什么"展示，整份丢过去等于把草稿本给人看。
+  const wf = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  assert.match(wf, /sh notes\.sh/, '工作流必须用 notes.sh 抽当前版本');
+  assert.ok(!/release-notes-file: CHANGELOG\.md/.test(wf), '不许直接拿整份 CHANGELOG 当更新日志');
+
+  // 真跑一次：造一份带三个版本的 CHANGELOG，只应抽出中间那一节。
+  const os = require('node:os');
+  const { execFileSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dualwifi-notes-'));
+  fs.copyFileSync(path.join(root, 'notes.sh'), path.join(dir, 'notes.sh'));
+  fs.writeFileSync(path.join(dir, 'module.prop'), 'id=dualwifi\nversion=v1.07\n');
+  fs.writeFileSync(path.join(dir, 'CHANGELOG.md'),
+    '# 更新日志\n\n## v1.07（2026-12-01）\n\n- 这一版的新东西\n\n## v1.06（2026-12-01）\n\n- 旧的\n');
+  execFileSync('sh', [path.join(dir, 'notes.sh'), path.join(dir, 'out.md')], { cwd: dir });
+
+  const out = fs.readFileSync(path.join(dir, 'out.md'), 'utf8');
+  assert.ok(out.includes('这一版的新东西'), '要有当前版本的内容');
+  assert.ok(!out.includes('旧的'), '不许带上更早的版本');
+  assert.ok(!out.includes('v1.06'), '版本标题也不许漏过来');
+
+  // 版本号对不上时必须报错退出，不能发出空日志。
+  fs.writeFileSync(path.join(dir, 'module.prop'), 'id=dualwifi\nversion=v9.99\n');
+  let failed = false;
+  try {
+    execFileSync('sh', [path.join(dir, 'notes.sh'), path.join(dir, 'out2.md')], { cwd: dir, stdio: 'pipe' });
+  } catch (e) { failed = true; }
+  assert.ok(failed, 'CHANGELOG 里没有对应版本时要失败，不能静默发空');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -651,6 +651,7 @@ src/dualwifi/      守护源码（Java）
 build.sh           javac→d8→files/dualwifi.dex（工具链在 devkit，绝对路径）
 package.sh         打 KernelSU ZIP（自动重编 dex、把浏览器 APK 一并放进去）→ build/dualwifi-106-v1.06.zip
 strip.sh           打包时剥掉开发注释（在 build/release 副本上动手，源码不动；config.sh 例外）
+notes.sh           从 CHANGELOG.md 抽出当前版本那一节，作为这次 release 的更新日志
 deploy.sh          把产物同步到设备并逐个校验 md5（--dex 连 dex 一起推，--restart 顺手重启守护）
 module.yaml        KernelSU 模块仓库的展示元数据（版本号不写这里，来自 module.prop）
 CHANGELOG.md       更新日志，发布时作为 release notes
@@ -698,18 +699,26 @@ LICENSE            MIT
 
 ## 发版
 
-上架 KernelSU 模块仓库之后，**发一个版本只要三步**：
+**发一个版本只要三步**：
 
 ```sh
 # 1. 改 module.prop 的 version 与 versionCode（versionCode 必须严格递增）
-# 2. 提交
+# 2. 提交（带上 CHANGELOG.md 新加的那一节）
 git commit -am "v1.07：改了什么"
 # 3. 打 tag 推上去
-git tag v1.07 && git push --tags
+git tag v1.07 && git push && git push --tags
 ```
 
 推上去之后由 `.github/workflows/release.yml` 接管：拼包、剥注释、用官方同一套校验器
-预检、按「草稿 → 上传 → 发布」的顺序发 release。官方仓库几分钟内自动收录，**不需要审核**。
+预检、按「草稿 → 上传 → 发布」的顺序发 release。上架官方仓库后新版本几分钟内自动收录，**不需要审核**。
+
+**CHANGELOG 只写用户看得懂的话。** release notes 直接取自 `CHANGELOG.md` 里对应版本那一节
+（`notes.sh` 抽的，不是整份），所以：
+
+- 那一节写"修了什么、能干什么"，不写"剥离注释""补 yaml"这类工程动作；
+- **版本号必须与 `module.prop` 里的 `version` 完全一致**（`## v1.07` 对 `version=v1.07`），
+  否则 `notes.sh` 会直接报错退出，CI 失败——这是故意的，空日志发出去比失败更糟；
+- 历史各节保留工程细节没关系，用户只看得到当前这一节。
 
 有两条硬规则，踩了就废掉一个版本号：
 
@@ -718,9 +727,18 @@ git tag v1.07 && git push --tags
 - **仓库要打开 release 不可变性**（Settings → General → Releases → Enable release
   immutability）。这个开关**只对之后发布的 release 生效**，所以要在第一次发版之前打开。
 
+工作流里的两个 action（`actions/checkout`、`module-release`）都**固定到 commit SHA**，
+不用 `@v4` / `@main` 这类会移动的引用：release 不可逆，action 哪天改了行为，那个版本就废了。
+要升级时把 SHA 换成目标 commit 的完整哈希。
+
 发布包要带的两个二进制产物（`files/dualwifi.dex`、`files/portal.apk`）是**提交进仓库**的：
 GitHub 的 runner 上没有 JDK17 + d8 + Gradle + Android SDK 这套 devkit，编不出来。
 改了 Java 或门户浏览器之后，本机 `sh build.sh`（或 `sh package.sh`）编好，把 `files/` 一起提交。
+
+**上架官方仓库的现状**：已建仓库、开了不可变性、装了 KernelSU Modules App（只读 code、
+读写 checks）、预检通过。但官方要求提交者的 **GitHub 账号满 365 天**，本账号差得多，
+Portal 直接禁用提交按钮，无申诉通道。在那之前只走自己的 release 分发，
+代价是没有应用内更新提示（`updateJson` 由官方托管，上架才有）。
 
 ## 更新日志
 

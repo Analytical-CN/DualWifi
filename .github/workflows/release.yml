@@ -2,11 +2,13 @@ name: Release
 
 # 打 tag 就发版：这是「以后更新不用手动」的答案。
 #   本地升 module.prop 的 version/versionCode → git commit → git tag v1.07 → git push --tags
-# 剩下的打包、校验、发 release 全在这里做，发完官方仓库几分钟内自动收录。
+# 剩下的打包、校验、发 release 全在这里做。
+#
+# 没有 workflow_dispatch：手动触发时没有 tag，发版必然失败，留着只会让人误点。
+# CI 因网络之类的原因失败了，在 Actions 页面点 "Re-run jobs" 即可，那条会带着原来的 tag 上下文。
 on:
   push:
     tags: ['v*']
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -15,7 +17,11 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # 所有 action 都固定到 commit SHA，不用 @v4 / @main 这类会移动的引用。
+      # 理由：发版不可逆——release 一发布就冻结，action 哪天改了行为，这个版本就废了，
+      # 只能抬 versionCode 重发，那个号永远用不了。官方文档也明确要求固定 SHA。
+      # 要升级时，把 SHA 换成目标 commit 的完整哈希（在 GitHub 上对着 commit 点复制即可）。
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       # files/ 里是编好的 dex 与门户 APK。GitHub 的 runner 上没有
       # JDK17 + d8 + Gradle + Android SDK 这套 devkit，所以发布包由开发机编好、
@@ -27,10 +33,19 @@ jobs:
           echo "zip=$zip_path" >> "$GITHUB_OUTPUT"
           echo "产物：$zip_path"
 
+      # 只取 CHANGELOG 里当前版本那一节。整份丢过去会把开发期的全部历史
+      # 都摊在用户面前——v1.06 那次就是这样，首个公开版本却显示着一堆 v0.x。
+      - name: 抽出本版更新日志
+        id: notes
+        run: |
+          notes=$(sh notes.sh build/release-notes.md | tail -n 1)
+          echo "notes=$notes" >> "$GITHUB_OUTPUT"
+          echo "---"
+          cat "$notes"
+
       - name: 发布 release
-        # module-release 会在发布前用官方同一套校验器跑一遍，避免白白废掉一个版本号：
-        # release 一旦发布就冻结，错了只能抬 versionCode 重发，旧号永远不能用。
-        uses: KernelSU-Modules/tools/actions/module-release@main
+        # module-release 会在发布前用官方同一套校验器跑一遍，避免白白废掉一个版本号。
+        uses: KernelSU-Modules/tools/actions/module-release@40c936f963f208ce6ee0f00f0bb0e244a18ab1d3
         with:
           zip: ${{ steps.pack.outputs.zip }}
-          release-notes-file: CHANGELOG.md
+          release-notes-file: ${{ steps.notes.outputs.notes }}
