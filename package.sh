@@ -1,13 +1,24 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-sh build.sh
 
-# 门户浏览器是独立 APK，必须在包里：对方设备没有它，"网页登录"点了不会有反应。
-APK=portal-browser/build/outputs/apk/debug/dualwifi-portal-debug.apk
-[ -s "$APK" ] || { echo "portal apk missing: $APK" >&2; exit 1; }
-mkdir -p files
-cp -f "$APK" files/portal.apk
+# SKIP_BUILD=1：直接用仓库里现成的 files/ 打包，不重编。
+# GitHub Actions 上没有 devkit（JDK17 + d8 + Gradle + Android SDK），
+# 发布包由本机编好、把 files/ 提交进仓库，CI 只负责拼包与发布。
+if [ "${SKIP_BUILD:-0}" = 1 ]; then
+  for f in files/dualwifi.dex files/portal.apk; do
+    [ -s "$f" ] || { echo "缺 $f：CI 包必须由本机先编好并提交" >&2; exit 1; }
+  done
+  echo "跳过编译，直接用已有 files/"
+else
+  sh build.sh
+
+  # 门户浏览器是独立 APK，必须在包里：对方设备没有它，"网页登录"点了不会有反应。
+  APK=portal-browser/build/outputs/apk/debug/dualwifi-portal-debug.apk
+  [ -s "$APK" ] || { echo "portal apk missing: $APK" >&2; exit 1; }
+  mkdir -p files
+  cp -f "$APK" files/portal.apk
+fi
 
 # 不要在这里 chmod +x：KernelSU 安装时会按自己的规则规范化权限，
 # 实测 zip 里 755 的 service.sh 落地照样是 -rw-r--r--，zip 里的权限位它不看。
@@ -29,7 +40,12 @@ else
   sh strip.sh "$REL"
 fi
 
-out=build/dualwifi-v1.06.zip
+# 包名跟着 module.prop 走，不手写版本号：硬编码过两次，升版时忘了改，
+# 结果同一个文件名装了两份不同内容，靠 md5 才发现。
+VERSION=$(sed -n 's/^version=//p' module.prop)
+VCODE=$(sed -n 's/^versionCode=//p' module.prop)
+out=build/dualwifi-${VCODE}-${VERSION}.zip
+
 # Create a new archive so obsolete files cannot survive a rebuild.
 tmpdir=$(mktemp -d "$PWD/build/dualwifi-package.XXXXXX")
 trap 'rm -rf "$tmpdir"' EXIT

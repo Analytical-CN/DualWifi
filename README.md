@@ -2,7 +2,7 @@
 
 ## 装到另一台同型号设备（不需要命令行）
 
-1. 在 KernelSU 里「安装模块」，选 `build/dualwifi-v1.06.zip`，装完重启一次。
+1. 在 KernelSU 里「安装模块」，选 `build/dualwifi-106-v1.06.zip`，装完重启一次。
 2. 重启后用手势/管理器打开模块的 **WebUI**（KSU 管理器里点模块的「打开」）。
 3. 面板会列出主网所在频段之外的另一频段网络，点一个 → 输入密码 → 连上。
 4. 若该网络需要网页认证，点「网页登录」，浏览器会自动填好上次的账号，你点登录即可。
@@ -615,9 +615,13 @@ files/dualwifi.dex 守护与 CLI 的编译产物
 files/portal.apk   门户浏览器（构建时从 portal-browser/ 拷进来，约 0.9 MB，用系统 WebView 渲染）
 src/dualwifi/      守护源码（Java）
 build.sh           javac→d8→files/dualwifi.dex（工具链在 devkit，绝对路径）
-package.sh         打 KernelSU ZIP（自动重编 dex、把浏览器 APK 一并放进去）→ build/dualwifi-v1.06.zip
+package.sh         打 KernelSU ZIP（自动重编 dex、把浏览器 APK 一并放进去）→ build/dualwifi-106-v1.06.zip
 strip.sh           打包时剥掉开发注释（在 build/release 副本上动手，源码不动；config.sh 例外）
 deploy.sh          把产物同步到设备并逐个校验 md5（--dex 连 dex 一起推，--restart 顺手重启守护）
+module.yaml        KernelSU 模块仓库的展示元数据（版本号不写这里，来自 module.prop）
+CHANGELOG.md       更新日志，发布时作为 release notes
+LICENSE            MIT
+.github/workflows/release.yml  打 tag 自动打包发版
 ```
 编译：`sh build.sh`（需 JDK 17 + `d8`；默认从 `$HOME/Data/devkit` 找，可用 `DEVKIT=<路径>` 覆盖）。
 
@@ -643,7 +647,7 @@ deploy.sh          把产物同步到设备并逐个校验 md5（--dex 连 dex �
 
 ## 安装与卸载
 
-打包：`sh package.sh` → `build/dualwifi-v1.06.zip`（自动重编 dex、把门户浏览器 APK
+打包：`sh package.sh` → `build/dualwifi-106-v1.06.zip`（自动重编 dex、把门户浏览器 APK
 一并放进 `files/portal.apk`）。
 
 安装：KSU 管理器「安装模块」→ 选 zip → 重启。开机时 `service.sh` 做三件事：
@@ -657,6 +661,32 @@ deploy.sh          把产物同步到设备并逐个校验 md5（--dex 连 dex �
 
 排障（只有出问题才需要）：`/data/local/tmp/dualwifi-daemon.log` 是守护日志，
 `/data/local/tmp/dualwifi-service.log` 是启动/安装日志。
+
+## 发版
+
+上架 KernelSU 模块仓库之后，**发一个版本只要三步**：
+
+```sh
+# 1. 改 module.prop 的 version 与 versionCode（versionCode 必须严格递增）
+# 2. 提交
+git commit -am "v1.07：改了什么"
+# 3. 打 tag 推上去
+git tag v1.07 && git push --tags
+```
+
+推上去之后由 `.github/workflows/release.yml` 接管：拼包、剥注释、用官方同一套校验器
+预检、按「草稿 → 上传 → 发布」的顺序发 release。官方仓库几分钟内自动收录，**不需要审核**。
+
+有两条硬规则，踩了就废掉一个版本号：
+
+- **versionCode 必须严格大于历史上发布过的最大值**。release 一发布就冻结，
+  `versionCode` 低了只能抬号重发，旧的号永远不能再用。
+- **仓库要打开 release 不可变性**（Settings → General → Releases → Enable release
+  immutability）。这个开关**只对之后发布的 release 生效**，所以要在第一次发版之前打开。
+
+发布包要带的两个二进制产物（`files/dualwifi.dex`、`files/portal.apk`）是**提交进仓库**的：
+GitHub 的 runner 上没有 JDK17 + d8 + Gradle + Android SDK 这套 devkit，编不出来。
+改了 Java 或门户浏览器之后，本机 `sh build.sh`（或 `sh package.sh`）编好，把 `files/` 一起提交。
 
 ## 更新日志
 

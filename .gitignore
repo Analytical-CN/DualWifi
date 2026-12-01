@@ -1,7 +1,13 @@
-# 构建产物不进仓库：仓库里放的是源码，模块 ZIP 由 release 提供。
+# 构建产物不进仓库
 build/
-files/
 *.zip
+
+# 例外：这两个是发布包里必须带的二进制产物。
+# GitHub 的 runner 上没有 JDK17 + d8 + Gradle + Android SDK 这套 devkit，
+# 编不出来，所以由开发机编好后提交进仓库，CI 只负责拼包与发布。
+files/*
+!files/dualwifi.dex
+!files/portal.apk
 
 # Gradle / 本地路径
 portal-browser/build/

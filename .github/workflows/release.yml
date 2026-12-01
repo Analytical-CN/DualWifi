@@ -1,0 +1,36 @@
+name: Release
+
+# 打 tag 就发版：这是「以后更新不用手动」的答案。
+#   本地升 module.prop 的 version/versionCode → git commit → git tag v1.07 → git push --tags
+# 剩下的打包、校验、发 release 全在这里做，发完官方仓库几分钟内自动收录。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # files/ 里是编好的 dex 与门户 APK。GitHub 的 runner 上没有
+      # JDK17 + d8 + Gradle + Android SDK 这套 devkit，所以发布包由开发机编好、
+      # 产物随源码提交，这里只做拼包（SKIP_BUILD=1）与剥离注释。
+      - name: 打模块 ZIP
+        id: pack
+        run: |
+          zip_path=$(SKIP_BUILD=1 sh package.sh | tail -n 1)
+          echo "zip=$zip_path" >> "$GITHUB_OUTPUT"
+          echo "产物：$zip_path"
+
+      - name: 发布 release
+        # module-release 会在发布前用官方同一套校验器跑一遍，避免白白废掉一个版本号：
+        # release 一旦发布就冻结，错了只能抬 versionCode 重发，旧号永远不能用。
+        uses: KernelSU-Modules/tools/actions/module-release@main
+        with:
+          zip: ${{ steps.pack.outputs.zip }}
+          release-notes-file: CHANGELOG.md

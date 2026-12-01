@@ -1,13 +1,11 @@
 # KernelSU Modules 的展示元数据。版本号、下载地址不写在这里——
 # 它们来自 release ZIP 里的 module.prop，两份真源必然对不上。
-#
-# 上架前要补的一项：license（1–64 字符，建议 SPDX 标识符，如 MIT / GPL-3.0-only）。
-# 它是你自己代码的授权方式，别人替你定不合适，所以这里先空着。
 schemaVersion: 1
 id: dualwifi
 name: 双频并联
 summary: 5G 与 2.4G 同时在线：把 Android 藏着的双 WiFi 能力打开，自动建链、断链自愈；自带门户浏览器，记住校园网账号。
 description: README.md
+license: MIT
 tags: [wifi, network]
 authors:
   - name: Analytical_CN
