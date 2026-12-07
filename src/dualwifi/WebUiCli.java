@@ -28,6 +28,10 @@ public final class WebUiCli {
   private static final File PREFS = new File(STATE, "preferences.json");
 
   private static final File STATUS = new File(STATE, "status.json");
+  /** 自己认识的状态契约版本。守护写更高版本时，说明面板比模块旧，
+   *  双方对字段含义的理解可能已经不一致——这时宁可明说"请更新"，
+   *  也不要拿旧读法去解释新字段。详见 `文档/状态契约.md`。 */
+  private static final int CONTRACT = 3;
   /** 上一次扫描的成品。webui.sh 的 scan 分支直接读它，省掉起 JVM 与等系统扫描。 */
   private static final File SCAN = new File(STATE, "scan.json");
   /** 系统一次扫描要 3～6 秒才回填缓存，原实现只等 1.5 秒，缓存被清时就会读到空表。 */
@@ -42,6 +46,8 @@ public final class WebUiCli {
         String[] portalArgs = args[0].split("-");
         Target target = args.length == 4 ? new Target(args[1], args[2], args[3]) : null;
         out = portal(portalArgs[1], portalArgs[2], target);
+      } else if (args.length <= 2 && "portal-owner".equals(args[0])) {
+        out = portalOwner(args.length == 2 ? args[1] : null);
       } else {
         if (args.length != 1) throw new IllegalArgumentException("expected one action");
         switch (args[0]) {
@@ -51,6 +57,7 @@ public final class WebUiCli {
           // 向系统查主网——守护不在时只有 getConnectionInfo() 知道主网是谁。
           // 两个名字指向同一份实现，不留第二套逻辑。
           case "status": case "status-deep": out = status(); break;
+          case "diagnose": out = diagnose(); break;
           case "scan": out = scan(); break;
           case "connect": out = connect(); break;
           case "apply": out = apply(); break;
@@ -77,27 +84,243 @@ public final class WebUiCli {
     // 守护不在时状态文件可能不存在或很旧：主网仍要如实显示，否则面板会把
     // "已经连着主网"说成"未连接"，还会把扩展列表整片置灰。
     // 只在守护确实没跑时才查系统——守护在跑时双链下 getConnectionInfo() 可能是副链。
-    if (!running && !hasPrimary(stat)) fillPrimaryFromSystem(stat);
+    // 这是全仓唯一允许"绕过真源直接问系统"的状态读取点，所以必须留下痕迹：
+    // primarySource=system 会一路传到面板，让用户知道这半边信息不是守护测的。
+    String primarySource = "daemon";
+    if (!running) {
+      if (hasPrimary(stat)) primarySource = "daemon-stale";
+      else { fillPrimaryFromSystem(stat); primarySource = "system"; }
+    }
+    int schema = stat.optInt("schema", 1);
+    long ts = stat.optLong("ts", 0);
+    // age 是"这份快照离现在多久"，不是"状态还新不新鲜"：链路稳定时守护本来
+    // 就不重写它（见守护 publish 的注释）。判活只能看 running（心跳）。
+    long age = ts > 0 ? Math.max(0, System.currentTimeMillis() - ts) : -1;
+    // 主网的新鲜度必须单独算：副链每轮都在写，主网可能十分钟前就没确认了。
+    // 拿整个文件的 ts 当主网的 ts，会把"十分钟没核对"说成"三秒前"。
+    JSONObject primaryLink = stat.optJSONObject("primaryLink");
+    long primaryTs = primaryLink == null ? 0 : primaryLink.optLong("ts", 0);
+    long primaryAge = primaryTs > 0 ? Math.max(0, System.currentTimeMillis() - primaryTs) : -1;
     out.put("status", stat);
     out.put("running", running);
     // 进程还在、心跳却停了 = 卡死。和"根本没启动"是两回事：
     // 前者要重启服务，后者要查模块有没有装上，面板不能把两者说成同一句话。
     out.put("stale", alive && !running);
+    // 契约版本：守护写了比本 CLI 更新的结构时，旧读法可能把新字段解释错，
+    // 这时面板只能说"请更新模块"，不许猜。详见 `文档/状态契约.md`。
+    out.put("schema", schema);
+    out.put("contract", schema > CONTRACT ? "newer" : "ok");
+    out.put("age", age);
+    out.put("primaryAge", primaryAge);
+    out.put("primarySource", primarySource);
+    // 门户归属单独补一份：status.json 里有，但它可能是几小时前写的，
+    // 而面板只认这个字段决定显示「系统窗口」还是「模块窗口」。守护没跑时
+    // 不补就会一律说成系统窗口——用户照着按钮点「改用模块」，其实早就是模块了。
+    out.put("portalOwner", readPortalOwner());
     return out;
   }
 
-  private static boolean hasPrimary(JSONObject stat) {
-    return validSsid(stat.optString("primary", "")) && stat.optInt("primaryBand", 0) != 0;
+  /** 一次性回答「卡在哪一段」：选网 → 系统受理 → 链路 → 门户。
+   *
+   *  为什么需要它：面板上那些提示（「接入点没接受请求」「设备拒绝了请求」）都是猜的，
+   *  用户和开发者都无从下手。这里把四段分开判，每段要么给证据，要么明说「不知道」。
+   *
+   *  证据只有两处来源，不在别处再造第三套：
+   *    ① 守护写的 status.json —— stage / stageWhy 是它亲眼看到的（发单、超时、caps）；
+   *    ② 此刻能直接问到的系统事实 —— 目标接入点还在不在扫描缓存里。
+   *  后者特别重要：`No secondary cmm candidate` 这类系统内部判断我们看不到，
+   *  但"这台 AP 现在还在不在扫描结果里"是等价的、我们能看见的证据。
+   *
+   *  判不出来就写 unknown，绝不为了话好听而编一个原因。 */
+  private static JSONObject diagnose() throws Exception {
+    JSONObject stat = readJson(STATUS);
+    if (stat == null) stat = new JSONObject();
+    boolean alive = daemonProcessAlive();
+    boolean running = alive && heartbeatFresh();
+    Link primary = linkOf(stat, "primary");
+    Link secondary = linkOf(stat, "secondary");
+    String stage = stat.optString("stage", "");
+    String why = stat.optString("stageWhy", "");
+
+    JSONArray segments = new JSONArray();
+    String verdict = "unknown";
+    String advice = "";
+
+    // ---- ① 选网：目标是谁，此刻还扫不扫得到 ----
+    String targetBssid = stat.optString("targetBssid", "");
+    JSONObject sl = stat.optJSONObject("secondaryLink");
+    if (targetBssid.isEmpty() && sl != null) targetBssid = sl.optString("bssid", "");
+    ScanResult seen = findInCache(targetBssid);
+    long seenAgeMs = cacheAgeMs(seen);
+    String selState, selDetail;
+    if (!running) {
+      selState = "unknown"; selDetail = "守护没在跑，选网过程没有记录";
+    } else if (stage.isEmpty()) {
+      selState = "unknown"; selDetail = "守护还没写阶段（刚启动）";
+    } else {
+      selState = "SEARCHING".equals(stage) ? "wait" : "ok";
+      selDetail = why.isEmpty() ? "目标 " + (secondary.ssid.isEmpty() ? "未定" : secondary.ssid) : why;
+    }
+    if (!targetBssid.isEmpty()) {
+      // 链路已经建成时，"现在不在扫描缓存里"是必然的——建好之后守护就不扫了，
+      // 缓存自然会老化。这时候还照念这句话，就成了自相矛盾（上一行说已建成，
+      // 下一行说扫不到），正是契约里要杜绝的"陈述环失真"。
+      boolean settled = "ONLINE".equals(stage) || "CONNECTED".equals(stage) || "PORTAL".equals(stage);
+      if (settled) selDetail += "；已在这台接入点上建成链路";
+      else if (seen == null) selDetail += "；这台接入点此刻已不在扫描缓存里";
+      else selDetail += "；这台接入点 " + (seenAgeMs >= 0 ? (seenAgeMs / 1000) + " 秒前" : "曾")
+          + "扫到（" + seen.level + "dBm）";
+    }
+    segments.put(seg("select", "选网", selState, selDetail));
+
+    // ---- ② 系统受理：单子交出去了吗，系统给回答了吗 ----
+    String sysState, sysDetail;
+    if (!running) {
+      sysState = "unknown"; sysDetail = "守护没在跑，系统侧没人记录";
+    } else if ("REQUESTED".equals(stage)) {
+      // 45 秒内没有候选是常态失败：发单后系统要自己扫一轮，扫不到就静默等到超时。
+      sysState = "wait";
+      sysDetail = "请求已交给系统，正在等它把目标接入点扫进候选";
+      // 判据是"新鲜度"，不是"缓存里有没有"：缓存能留几分钟，系统选候选只用当轮扫描。
+      // 2026-12-06 16:25 就是这样——缓存里明明有 3b:e3，系统两轮扫描都没带回它，
+      // 白等满 45 秒。只看"在不在缓存"会给出"一切正常"的假安慰。
+      boolean staleTarget = !targetBssid.isEmpty()
+          && (seen == null || (seenAgeMs >= 0 && seenAgeMs > 60000L));
+      if (staleTarget) {
+        sysState = "fail";
+        sysDetail = "请求已交给系统，但目标接入点最近一分钟都没被扫到——"
+            + "系统每 20 秒扫一轮，扫不到它就没有候选，只能等超时";
+        verdict = "system_no_candidate";
+        advice = "换同 SSID 的另一个接入点，通常几秒就成；"
+            + "若这个频段整体只有这一台，就得靠近路由器或改用别的网络";
+      }
+    } else if ("BLOCKED".equals(stage)) {
+      sysState = "fail"; sysDetail = why;
+      verdict = why.contains("密码") ? "bad_credentials" : "system_rejected";
+    } else if ("SEARCHING".equals(stage)) {
+      sysState = "wait"; sysDetail = "还没发单：" + why;
+      if ("unknown".equals(verdict)) verdict = "no_candidate";
+    } else {
+      sysState = "ok"; sysDetail = "系统已建成第二条链路";
+    }
+    segments.put(seg("system", "系统受理", sysState, sysDetail));
+
+    // ---- ③ 链路：接口在不在，能不能通 ----
+    String linkState, linkDetail;
+    if (!secondary.present) {
+      linkState = "fail"; linkDetail = "没有第二条链路";
+      if ("unknown".equals(verdict)) verdict = "no_second_link";
+    } else if (Boolean.TRUE.equals(secondary.validated)) {
+      linkState = "ok";
+      linkDetail = bandName(secondary.band) + " " + secondary.ssid + "，已通过联网验证";
+    } else if (Boolean.FALSE.equals(secondary.validated)) {
+      linkState = "warn";
+      linkDetail = bandName(secondary.band) + " " + secondary.ssid + "，已连上但系统没验证通过";
+      if ("unknown".equals(verdict)) verdict = "not_validated";
+    } else {
+      linkState = "unknown";
+      linkDetail = "已连上，验证结果未知";
+    }
+    segments.put(seg("link", "链路", linkState, linkDetail));
+
+    // ---- ④ 门户：需不需要登录，归谁管 ----
+    String owner = readPortalOwner();
+    String result = stat.optString("portalResult", "");
+    String portalState, portalDetail;
+    if (!secondary.present) {
+      portalState = "skip"; portalDetail = "还没有第二条链路，暂时谈不上门户";
+    } else if (Boolean.TRUE.equals(secondary.portal)) {
+      portalState = "warn";
+      portalDetail = "需要网页登录，当前由" + ("module".equals(owner) ? "模块窗口" : "系统窗口") + "接管";
+      if ("online".equals(verdict) || "unknown".equals(verdict)) verdict = "needs_portal";
+      if (advice.isEmpty()) advice = "打开门户登录页完成认证";
+    } else if (Boolean.TRUE.equals(secondary.validated)) {
+      portalState = "ok"; portalDetail = "不需要登录（已通过验证）";
+      if ("unknown".equals(verdict)) verdict = "online";
+    } else {
+      portalState = "unknown"; portalDetail = "不知道需不需要登录：系统没给门户标记，链路也没通过验证";
+      if ("unknown".equals(verdict)) verdict = "not_validated";
+    }
+    if (!result.isEmpty()) portalDetail += "；上次打开结果：" + result;
+    segments.put(seg("portal", "门户", portalState, portalDetail));
+
+    JSONObject out = new JSONObject().put("ok", true);
+    out.put("running", running);
+    out.put("stale", alive && !running);
+    out.put("stage", stage);
+    out.put("why", why);
+    out.put("verdict", verdict);
+    out.put("advice", advice);
+    out.put("portalOwner", owner);
+    out.put("segments", segments);
+    // 链路摘要给面板直接用，免得它再从 status 里翻。
+    out.put("primary", new JSONObject().put("ssid", primary.ssid)
+        .put("band", primary.band).put("validated", primary.validated == null ? JSONObject.NULL : primary.validated));
+    out.put("secondary", new JSONObject().put("ssid", secondary.ssid)
+        .put("band", secondary.band).put("present", secondary.present)
+        .put("validated", secondary.validated == null ? JSONObject.NULL : secondary.validated)
+        .put("portal", secondary.portal == null ? JSONObject.NULL : secondary.portal));
+    return out;
   }
 
+  private static JSONObject seg(String id, String label, String state, String detail) throws Exception {
+    return new JSONObject().put("id", id).put("label", label)
+        .put("state", state).put("detail", detail);
+  }
+
+  private static String bandName(int band) {
+    return band == 1 ? "2.4G" : band == 2 ? "5G" : band == 3 ? "6G" : "未知频段";
+  }
+
+  /** 目标接入点此刻在不在系统扫描缓存里。这是「系统扫不扫得到」的等价证据。 */
+  private static ScanResult findInCache(String bssid) {
+    if (bssid == null || bssid.isEmpty()) return null;
+    try {
+      for (ScanResult ap : wifi().getScanResults()) {
+        if (bssid.equalsIgnoreCase(ap.BSSID)) return ap;
+      }
+    } catch (Throwable ignored) { }
+    return null;
+  }
+
+
+  /** 这条扫描结果离现在多久（毫秒，-1 = 系统没给时间戳）。
+   *  ScanResult.timestamp 是 elapsedRealtimeNanos/1000，单位微秒。 */
+  private static long cacheAgeMs(ScanResult ap) {
+    if (ap == null || ap.timestamp <= 0) return -1;
+    long nowUs = android.os.SystemClock.elapsedRealtimeNanos() / 1000L;
+    if (ap.timestamp > nowUs) return -1;
+    return (nowUs - ap.timestamp) / 1000L;
+  }
+
+
+  /** 主网在不在。走 linkOf，新旧两种形状在那里已经统一翻译过一次。 */
+  private static boolean hasPrimary(JSONObject stat) {
+    return linkOf(stat, "primary").present;
+  }
+
+  /** 守护没跑时的兜底：只能从系统问出主网是谁，问不出它验没验证。
+   *
+   *  `getConnectionInfo()` 只给 SSID/BSSID/频率，`VALIDATED` 与 `CAPTIVE_PORTAL`
+   *  挂在 NetworkCapabilities 上，而那些能力属于"当前默认网络"，双链路下
+   *  未必是主网那一张。所以这里宁可把 validated 写成 null（未知），
+   *  也不写 false——false 会让面板说"未联网，点此登录"，把好端端的网络说成待认证。
+   *  读方必须把 null 当第三态显示，契约文档里有这一条。 */
   private static void fillPrimaryFromSystem(JSONObject stat) throws Exception {
     WifiInfo info = wifi().getConnectionInfo();
     if (info == null) return;
     String ssid = displaySsid(info.getSSID());
     int band = frequencyBand(info.getFrequency());
     if (!validSsid(ssid) || ssid.isEmpty() || "<unknown ssid>".equals(ssid) || band == 0) return;
+    long now = System.currentTimeMillis();
     stat.put("primary", ssid).put("primaryBand", band).put("primaryBssid", info.getBSSID())
-        .put("primaryValidated", false);
+        .put("primaryValidated", false)
+        // 同时补契约形状：面板只读 primaryLink，不必为"守护在/不在"写两套读法。
+        .put("primaryLink", new JSONObject()
+            .put("present", true).put("ssid", ssid).put("band", band)
+            .put("bssid", info.getBSSID())
+            .put("validated", JSONObject.NULL).put("portal", JSONObject.NULL)
+            .put("ts", now).put("source", "system"));
   }
 
   /** 守护是不是"在干活"。进程在 ≠ 在干活：2026-11-28 那个守护卡在一条 su 通知命令上，
@@ -175,7 +398,9 @@ public final class WebUiCli {
 
   private static JSONObject scan() throws Exception {
     JSONObject stat = daemonRunning() ? readJson(STATUS) : null;
-    boolean requestActive = stat != null && "REQUESTING".equals(stat.optString("state"));
+    // phase 是契约字段名；state 只在 v1.12 的旧快照里才有，一并认。
+    boolean requestActive = stat != null
+        && "REQUESTING".equals(stat.optString("phase", stat.optString("state", "")));
     if (!requestActive) {
       // 息屏或刚唤醒时扫描缓存会被系统清空，而单次扫描要 3～6 秒才回填。
       // 原来固定等 1.5 秒就返回，于是"已连接"与"未发现附近网络"同时出现。
@@ -238,13 +463,44 @@ public final class WebUiCli {
           || (stat == null && matchesPrimary(primary, ap.SSID, bssid, band));
       String role = isPrimary ? "primary"
           : matchesStatus(stat, "secondary", ap.SSID, bssid, band) ? "secondary" : "";
-      boolean portal = !role.isEmpty() && matchesStatus(stat, role, ap.SSID, bssid, band)
-          && needsPortal(stat, role);
+      // 门户标记直接读契约字段。原来这里调 needsPortal()，它在 UP/CHECKING 时也返回
+      // true，等于把"已验证或刚连上"也说成"门户认证中"——面板上那句"门户认证中"
+      // 因此经常是假的。守护已经明确写了 portal 真假，读方不该再自己推。
+      boolean portal = !role.isEmpty() && Boolean.TRUE.equals(linkOf(stat, role).portal);
       networks.put(new JSONObject().put("ssid", ap.SSID).put("band", band).put("rssi", ap.level)
           .put("bssid", bssid).put("security", security).put("saved", saved)
           .put("connected", !role.isEmpty()).put("portal", portal).put("role", role));
     }
     return networks;
+  }
+
+  /** 在当前扫描缓存里找这台 AP。allowSibling=true 时同 SSID 同频段的兄弟接入点也算。 */
+  private static ScanResult findAp(WifiManager wifi, Target t, boolean allowSibling) {
+    ScanResult best = null;
+    try {
+      for (ScanResult ap : wifi.getScanResults()) {
+        if (!t.ssid.equals(ap.SSID)) continue;
+        if (frequencyBand(ap.frequency) != t.band) continue;
+        if (!allowSibling && !t.bssid.equalsIgnoreCase(ap.BSSID)) continue;
+        if (best == null || ap.level > best.level) best = ap;
+      }
+    } catch (Exception ignored) { }
+    return best;
+  }
+
+  /** 主动发起一次扫描，最多等约 3 秒。系统的扫描缓存随时可能被清，
+   *  缓存空不等于网络不存在——这时该模块自己重扫，而不是叫用户回去点刷新。
+   *  前 1.4 秒只认原来那台接入点（尽量别换），之后同 SSID 的兄弟接入点也接受：
+   *  多 AP 环境下系统自己也会换，换到同 SSID 的另一台对用户毫无区别。
+   *  放宽只发生在"找哪台 AP"，SSID 不同绝不顶替。 */
+  private static ScanResult rescanAp(WifiManager wifi, Target t) {
+    try { wifi.startScan(); } catch (Exception ignored) { }
+    for (int i = 0; i < 7; i++) {
+      try { Thread.sleep(450); } catch (InterruptedException e) { return null; }
+      ScanResult hit = findAp(wifi, t, i >= 3);
+      if (hit != null) return hit;
+    }
+    return null;
   }
 
   private static JSONObject connect() throws Exception {
@@ -253,13 +509,19 @@ public final class WebUiCli {
     String security = fields[3], password = fields[4];
     if (!supportsSecurity(security)) throw new IllegalArgumentException("unsupported security");
     WifiManager wifi = wifi();
-    ScanResult selected = null;
-    for (ScanResult ap : wifi.getScanResults()) {
-      if (target.ssid.equals(ap.SSID) && target.bssid.equalsIgnoreCase(ap.BSSID)
-          && target.band == frequencyBand(ap.frequency)
-          && (selected == null || ap.timestamp > selected.timestamp)) selected = ap;
-    }
+    // 面板上那一条来自几十秒前的扫描快照，而这里读的是系统**当前**的扫描缓存。
+    // 缓存被系统清掉（或刚好刷过一轮）时这条就不在表里——2026-12-06 实测，用户点了
+    // 一条明明在列表里的网络，得到的就是 "access point not found"。
+    // 处理顺序：精确匹配 → 主动重扫再匹配 → 同 SSID 兄弟接入点 → 还不够才算真没了。
+    ScanResult selected = findAp(wifi, target, false);
+    if (selected == null) selected = rescanAp(wifi, target);
     if (selected == null) throw new IllegalStateException("access point not found; rescan");
+    if (!target.bssid.equalsIgnoreCase(selected.BSSID)) {
+      // 同一 SSID 的兄弟接入点是同一个网络（同子网、用户无感），系统自己在多 AP
+      // 环境下也会这么换。既然扫描里只剩它，就按它建链，别把用户挡回去重扫。
+      // 注意这只放宽"找哪台 AP"，SSID 仍然必须一致——不同 SSID 绝不会互相顶替。
+      target = new Target(target.ssid, selected.BSSID, String.valueOf(target.band));
+    }
     // 安全类型以后端刚扫到的这一条为准，不拿前端那份快照做相等比较。
     // 开放型校园网（WHUT-DORM 就是）同一接入点会同时广播 open 与 OWE，
     // 两次扫描取到哪一个都正常；当成"已变化"会把正常连接挡在门外——
@@ -275,11 +537,15 @@ public final class WebUiCli {
         : matchesStatus(stat, "secondary", target.ssid, target.bssid, target.band) ? "secondary"
         : matchesPrimary(primary, target.ssid, target.bssid, target.band) ? "primary" : "";
     if (!role.isEmpty()) {
-      return connectResult(true, networkId >= 0, matchesStatus(stat, role, target.ssid, target.bssid, target.band)
-          && needsPortal(stat, role), role);
+      // portal 只报"守护明确说需要登录"，不知道就报 false：
+      // 原来这里用 needsPortal()，而它在 UP 时也返回 true，等于告诉面板
+      // "已验证的链路还需登录"。面板当前没消费这个字段，但错值留着迟早误导人。
+      return connectResult(true, networkId >= 0,
+          Boolean.TRUE.equals(linkOf(stat, role).portal), role);
     }
     // 双链路下 getConnectionInfo() 可能返回副链：主网频段以守护写入的 status 为准。
-    int knownPrimaryBand = stat != null ? stat.optInt("primaryBand", 0) : 0;
+    Link knownPrimary = linkOf(stat, "primary");
+    int knownPrimaryBand = knownPrimary.present ? knownPrimary.band : 0;
     boolean validPrimary = primary != null && primary.getNetworkId() >= 0
         && validSsid(displaySsid(primary.getSSID())) && !"<unknown ssid>".equals(primary.getSSID());
     boolean sameBandAsPrimary = stat != null && knownPrimaryBand != 0
@@ -323,17 +589,80 @@ public final class WebUiCli {
         && bssid.equalsIgnoreCase(primary.getBSSID()) && ssid.equals(displaySsid(primary.getSSID()));
   }
 
+  /** 契约形状的链路视图。`validated` / `portal` 用 Boolean，null 表示"不知道"——
+   *  这不是偷懒，是第三种事实：守护没跑时只能向系统问到 SSID，问不到验证状态。
+   *  把"未知"写成 false，面板就会说"未联网，点此登录"，把正常的网络说成待认证。
+   *
+   *  全仓所有"从 status.json 读一条链路"的地方都必须经过 linkOf()。
+   *  原来每个读点多自己拼一遍平铺键，schema 一变就有的人读到了、有的人没读到——
+   *  2026-12-06 那四个症状全部是这么产生的。 */
+  private static final class Link {
+    boolean present;
+    String ssid = "";
+    String bssid = "";
+    int band;
+    Boolean validated;
+    Boolean portal;
+  }
+
+  /** 唯一的状态翻译点：契约字段优先，没有就按 v1.12 的平铺键还原。
+   *  读方不许在别处再写第二套。 */
+  private static Link linkOf(JSONObject stat, String role) {
+    Link link = new Link();
+    if (stat == null) return link;
+    boolean primary = "primary".equals(role);
+    JSONObject nested = stat.optJSONObject(primary ? "primaryLink" : "secondaryLink");
+    if (nested != null) {
+      link.present = nested.optBoolean("present", false);
+      link.ssid = nested.optString("ssid", "");
+      link.bssid = nested.optString("bssid", "");
+      link.band = nested.optInt("band", 0);
+      link.validated = nested.isNull("validated") ? null : Boolean.valueOf(nested.optBoolean("validated", false));
+      link.portal = nested.isNull("portal") ? null : Boolean.valueOf(nested.optBoolean("portal", false));
+      return link;
+    }
+    // ---- 以下只服务 schema<3 的旧状态文件，v1.14 随兼容键一起删 ----
+    if (primary) {
+      link.ssid = stat.optString("primary", "");
+      link.bssid = stat.optString("primaryBssid", "");
+      link.band = stat.optInt("primaryBand", 0);
+      link.present = !link.ssid.isEmpty() && link.band != 0;
+      link.validated = Boolean.valueOf(stat.optBoolean("primaryValidated", false));
+      link.portal = Boolean.valueOf(stat.optBoolean("primaryPortal", false));
+    } else {
+      link.ssid = stat.optString("ssid", "");
+      link.bssid = stat.optString("secondaryBssid", "");
+      link.band = stat.optInt("band", 0);
+      // 旧文件从来没有写过"副链在不在"：只能按阶段推。这是唯一一处允许推断的地方，
+      // 因为旧文件确实没这个字段，别无选择；schema>=3 之后不再走这条分支。
+      String phase = stat.optString("state", "");
+      link.present = !link.ssid.isEmpty() && link.band != 0
+          && ("UP".equals(phase) || "CHECKING".equals(phase) || "PORTAL".equals(phase));
+      link.validated = Boolean.valueOf("UP".equals(phase));
+      link.portal = Boolean.valueOf("PORTAL".equals(phase));
+    }
+    return link;
+  }
+
   private static boolean matchesStatus(JSONObject stat, String role, String ssid, String bssid, int band) {
     if (stat == null) return false;
-    boolean primary = "primary".equals(role);
-    return ssid.equals(stat.optString(primary ? "primary" : "ssid"))
-        && bssid.equalsIgnoreCase(stat.optString(primary ? "primaryBssid" : "secondaryBssid"))
-        && band == stat.optInt(primary ? "primaryBand" : "band");
+    Link have = linkOf(stat, role);
+    if (!have.present) return false;
+    if (!ssid.equals(have.ssid)) return false;
+    if (band != 0 && have.band != 0 && band != have.band) return false;
+    // 副链的 BSSID 来自能力回调，系统同步查能力时常常脱敏成空串。空值不能拿来否决，
+    // 否则每次点"网页登录"都回"接入点已变化、请刷新"，而实际什么都没变。
+    if (!bssid.isEmpty() && !have.bssid.isEmpty() && !bssid.equalsIgnoreCase(have.bssid)) return false;
+    return true;
   }
 
   private static boolean needsPortal(JSONObject stat, String role) {
-    return "primary".equals(role) ? stat.optBoolean("primaryPortal", false)
-        : "PORTAL".equals(stat.optString("state", ""));
+    // 门户能力位是系统验证结果的瞬时快照，用户从看到"需要登录"到点下按钮之间经常已经变过。
+    // 这里只挡"这条链路根本不在这"的情况——用户主动点了"网页登录"就是明确意图，
+    // 门户到底有没有、是哪一页，由浏览器里的探测去回答。
+    // 所以判据只有一条：这条链路在不在。不要再往里加"系统说需不需要"。
+    if (stat == null) return false;
+    return linkOf(stat, role).present;
   }
 
   private static int frequencyBand(int freq) {
@@ -402,6 +731,80 @@ public final class WebUiCli {
     File trigger = new File(STATE, "portal-" + side + "-" + mode);
     writeAtomic(trigger, expected == null ? "" : expected.json().toString());
     return new JSONObject().put("ok", true).put("queued", true);
+  }
+
+  /** 系统那个门户登录窗。ZUXOS 上它记不住密码、没有一键填充，每次都要手打。 */
+  private static final String CAPTIVE_PKG = "com.android.captiveportallogin";
+  private static final File PORTAL_OWNER = new File(STATE, "portal-owner");
+
+  /** 门户登录交给谁：system = 系统登录窗（默认，原样不动）；module = 模块自带浏览器。
+   *
+   *  模块浏览器不只能记住密码，它一打开就把保险箱里的账号填进表单（只填不代点）。
+   *  要让它真正接手，必须把系统那个包禁掉：系统检测到门户会自己弹窗，两个窗口
+   *  抢前台，用户最后还是落在记不住密码的那个里。禁用单包、可逆（pm enable）。
+   *  不改 captive_portal_mode：检测和安全判定照旧，失去的只是那个弹窗。 */
+  private static JSONObject portalOwner(String wanted) throws Exception {
+    String owner = readPortalOwner();
+    if (wanted != null) {
+      if (!"module".equals(wanted) && !"system".equals(wanted)) {
+        throw new IllegalArgumentException("owner must be module or system");
+      }
+      applyPortalOwner(wanted);
+      writeAtomic(PORTAL_OWNER, wanted);
+      owner = wanted;
+    }
+    return new JSONObject().put("ok", true).put("owner", owner)
+        .put("systemDisabled", systemPortalDisabled());
+  }
+
+  static String readPortalOwner() {
+    try {
+      if (!PORTAL_OWNER.isFile()) return "system";
+      String s = new String(java.nio.file.Files.readAllBytes(PORTAL_OWNER.toPath()),
+          StandardCharsets.UTF_8).trim();
+      return "module".equals(s) ? "module" : "system";
+    } catch (Exception e) { return "system"; }
+  }
+
+  static void applyPortalOwner(String owner) throws Exception {
+    boolean module = "module".equals(owner);
+    Result r = module
+        ? run("/system/bin/pm", "disable-user", "--user", "0", CAPTIVE_PKG)
+        : run("/system/bin/pm", "enable", CAPTIVE_PKG);
+    // 结论只认真实状态，不看退出码：2026-12-06 面板报「设备拒绝了请求」，
+    // 同一条命令在终端里手跑却成功——到底是 pm 的退出码不可靠，还是错误句被
+    // message() 抹成了泛泛一句话，两边都查不出来。现在两件事一起断：
+    //   · 成败只认 `pm list packages -d` 里有没有这个包；
+    //   · pm 的原始输出落到 portal-owner.log，面板不看，排障的人能看。
+    // 顺带解决一个更坏的不一致：pm 已经生效、写状态文件失败时，面板会显示
+    // 「还是系统窗口」而系统窗其实已被禁掉，用户找不到登录页。
+    boolean nowDisabled = systemPortalDisabled();
+    logPortalOwner(owner + " code=" + r.code + " disabled=" + nowDisabled + " out="
+        + r.out.replace('\n', ' ').trim());
+    if (nowDisabled != module) {
+      // 不要把这行原始输出交给面板：里面有包名和路径，用户看不懂也帮不上忙。
+      throw new IllegalStateException("portal_owner_change_failed");
+    }
+  }
+
+  /** 只留最近若干行，别让排障日志无限长。 */
+  private static void logPortalOwner(String line) {
+    try {
+      File f = new File(STATE, "portal-owner.log");
+      if (f.length() > 16 * 1024) f.delete();
+      Files.createDirectories(STATE.toPath());
+      Files.write(f.toPath(),
+          (new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(new Date())
+              + " " + line + "\n").getBytes(StandardCharsets.UTF_8),
+          StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    } catch (Exception ignored) { }
+  }
+
+  static boolean systemPortalDisabled() {
+    try {
+      Result r = run("/system/bin/pm", "list", "packages", "-d");
+      return r.out.contains(CAPTIVE_PKG);
+    } catch (Exception e) { return false; }
   }
 
   private static void writeAtomic(File file, String text) throws IOException {
@@ -605,7 +1008,16 @@ public final class WebUiCli {
   }
   private static JSONObject readJson(File f) { try { if(!f.isFile())return null; byte[] b=Files.readAllBytes(f.toPath()); return new JSONObject(new String(b,StandardCharsets.UTF_8)); } catch(Throwable t){return null;} }
   private static JSONObject error(String s) { try { return new JSONObject().put("ok",false).put("error",s); } catch (JSONException e) { return new JSONObject(); } }
-  private static String message(Throwable t) { return t instanceof IllegalArgumentException || t instanceof IllegalStateException ? String.valueOf(t.getMessage()) : "operation failed"; }
+  /** 只有这两种异常的消息是写给用户看的（都是我们自己抛的短码）。
+   *  其它异常原来一律压成 "operation failed"，面板再包一层「设备拒绝了请求」——
+   *  一层层抹下来，用户和开发者都无从下手（2026-12-06 就这样卡了半天）。
+   *  现在至少带出异常类名，能分清是 IO、权限还是别的。 */
+  private static String message(Throwable t) {
+    if (t instanceof IllegalArgumentException || t instanceof IllegalStateException)
+      return String.valueOf(t.getMessage());
+    String n = t.getClass().getSimpleName();
+    return "internal:" + (n.isEmpty() ? "error" : n);
+  }
   private static Result run(String... args) throws Exception { Process p=new ProcessBuilder(args).redirectErrorStream(true).start(); ByteArrayOutputStream b=new ByteArrayOutputStream();try(InputStream in=p.getInputStream()){byte[] x=new byte[4096];int n;while((n=in.read(x))!=-1)b.write(x,0,n);}int c=p.waitFor();return new Result(new String(b.toByteArray(),StandardCharsets.UTF_8),c); }
   private static final class Result { final String out;final int code;Result(String o,int c){out=o;code=c;} }
 }

@@ -4,7 +4,14 @@
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
   <application android:label="DualWiFi Portal" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="true">
-    <activity android:name="dualwifi.portal.PortalActivity" android:exported="true" android:excludeFromRecents="true" android:launchMode="singleTask" android:permission="android.permission.DUMP" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+    <!-- configChanges 必须写全。这台设备的 display 被 override 成 3179x5075@735dpi，
+         全局配置的序列号一直在跳（s.5127 ↔ s.5335），只要有一个配置位没声明，
+         系统就会 relaunch 这个 Activity：WebView 连同正在填的登录表单一起销毁重建，
+         用户看到的就是"点一下登录闪一下、一直点一直闪"，而且登录请求每次都发不完。
+         2026-12-07 的 logcat 证据：wm_relaunch_resume_activity（同 taskId、15 秒内两次）
+         → wm_on_destroy_called → wm_on_create_called。那是重建，不是页面刷新。
+         WebView 容器（Chrome、系统 CaptivePortalLogin）同样声明全量，理由相同。 -->
+    <activity android:name="dualwifi.portal.PortalActivity" android:exported="true" android:excludeFromRecents="true" android:launchMode="singleTask" android:permission="android.permission.DUMP" android:windowSoftInputMode="adjustResize" android:configChanges="mcc|mnc|locale|layoutDirection|fontScale|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|touchscreen">
       <intent-filter><action android:name="dualwifi.portal.OPEN" /><category android:name="android.intent.category.DEFAULT" /></intent-filter>
     </activity>
   </application>

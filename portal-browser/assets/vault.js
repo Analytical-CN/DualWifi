@@ -1,7 +1,7 @@
 /*
  * 门户登录表单回填（注入到系统 WebView 的脚本，替代原来的 WebExtension）。
  *
- * 只做两件事：把宿主加密保存的账号填进当前页面的登录表单；用户改动/提交时
+ * 只做两件事：把宿主加密保存的账号填进当前页面的登录表单；用户改完/提交时
  * 把表单里的账号密码交回宿主保存。判断依据一律是"这一个页面上有没有唯一的
  * 密码输入框"，不按域名猜门户、不按字段名猜语义——门户改版只要仍是单密码框
  * 的登录表单就继续可用。
@@ -11,21 +11,41 @@
  *
  * 与 WebExtension 版的唯一差别是通信层：sendNativeMessage 换成宿主注入的
  * CFPortalVault 对象（pull/save/filled 三个同步方法），其余判断一字未改。
+ *
+ * 排障：window.__cfPortalVaultState 记录最后一次判断的结论，宿主会在页面加载后
+ * 读它打进 logcat。用户报"没自动填"时，看这一条就知道卡在哪一步：
+ *   no-api     宿主没注入 CFPortalVault（APK 版本太旧）
+ *   no-form    页面上没有唯一的可见密码框（还没渲染 / 多框 / 在跨域 iframe 里）
+ *   user-typing 光标就在密码框里，用户正在自己打
+ *   user-typed  密码框已有内容，不覆盖
+ *   no-vault   保险箱里没有这个站点的账号
+ *   filled     已经填好了
  */
 (() => {
   "use strict";
   if (window.__cfPortalVault) return;
   window.__cfPortalVault = true;
 
-  const api = window.CFPortalVault;
-  if (!api || typeof api.pull !== "function") return;
+  let lastState = "";
+  function state(s) {
+    if (s === lastState) return;
+    lastState = s;
+    try { window.__cfPortalVaultState = s; } catch (e) { }
+  }
 
-  const FILL_WINDOW_MS = 30000;
-  const startedAt = Date.now();
-  let filled = false;
+  const api = window.CFPortalVault;
+  if (!api || typeof api.pull !== "function") { state("no-api"); return; }
+
+  // 填过的表单最少隔这么久才会再填一次。页面校验失败后常把 value 清空但留下同一个
+  // DOM 节点，间隔太短会跟页面自己抢；太长又让用户的第二次尝试等太久。
+  const REFILL_AFTER_MS = 5000;
+  // 输入停止多久才落盘。早先是"每敲一个字 700ms 后存"，用户在密码打到第 4 位时
+  // 就存了一次半截密码，之后哪怕没打完也被当成"已记住"。
+  const SAVE_IDLE_MS = 1500;
+
+  let cachedCreds;
   let saveTimer = 0;
-  let saving = false;
-  let lastFillAt = 0;
+  let lastAttempt = 0;
 
   function visible(el) {
     if (!el || el.disabled || el.readOnly) return false;
@@ -36,15 +56,41 @@
     return s.visibility !== "hidden" && s.display !== "none";
   }
 
+  /** 主文档 + 能访问到的同源 iframe。跨域 iframe 拿 contentDocument 会抛异常，
+   *  这里直接跳过——填不了就是填不了，但至少不会把整段脚本弄崩。
+   *  不少校园网关把登录框放在同源 iframe 里，只查主文档会永远 no-form。 */
+  function documents() {
+    const docs = [document];
+    let frames;
+    try { frames = document.querySelectorAll("iframe, frame"); } catch (e) { frames = []; }
+    for (let i = 0; i < frames.length && docs.length < 6; i++) {
+      try {
+        const d = frames[i].contentDocument;
+        if (d && d.documentElement) docs.push(d);
+      } catch (e) { /* 跨域 */ }
+    }
+    return docs;
+  }
+
   // 唯一密码框才算登录表单：出现两个及以上多半是注册 / 改密页，不去猜哪个是登录。
   function passwordField() {
-    const list = Array.prototype.filter.call(
-      document.querySelectorAll('input[type="password"]'), visible);
-    return list.length === 1 ? list[0] : null;
+    const docs = documents();
+    let found = null;
+    let count = 0;
+    for (let d = 0; d < docs.length; d++) {
+      let list;
+      try { list = docs[d].querySelectorAll('input[type="password"]'); } catch (e) { continue; }
+      for (let i = 0; i < list.length; i++) {
+        if (!visible(list[i])) continue;
+        count++;
+        found = list[i];
+      }
+    }
+    return count === 1 ? found : null;
   }
 
   function userField(pwd) {
-    const scope = pwd.form || pwd.closest("form") || document;
+    const scope = pwd.form || pwd.closest("form") || pwd.ownerDocument || document;
     const inputs = Array.prototype.filter.call(scope.querySelectorAll("input"), visible);
     let picked = null;
     for (let i = 0; i < inputs.length; i++) {
@@ -58,11 +104,13 @@
   }
 
   // React / Vue 的表单值不认 el.value 赋值，必须走原型上的 setter 再派发事件。
+  // 事件构造器用字段自己那个 window 的，iframe 里的字段不能拿顶层 Event 派发。
   function setValue(el, value) {
     const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value");
     if (desc && desc.set) desc.set.call(el, value); else el.value = value;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    el.dispatchEvent(new win.Event("input", { bubbles: true }));
+    el.dispatchEvent(new win.Event("change", { bubbles: true }));
   }
 
   function currentForm() {
@@ -72,68 +120,118 @@
     return { user: userEl && userEl.value ? userEl.value : "", pass: pwd.value };
   }
 
+  /** 保险箱里这个站点的账号。首次读之后就地缓存——宿主侧虽然也已经缓存了解密结果，
+   *  但跨进程的同步 JS→Java 调用本身就有成本，没必要每次都问。 */
+  function credentials() {
+    if (cachedCreds !== undefined) return cachedCreds;
+    try {
+      const raw = api.pull();
+      cachedCreds = raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      cachedCreds = null;
+    }
+    return cachedCreds;
+  }
+
   function save() {
-    if (saving) return;
     const form = currentForm();
     if (!form) return;
-    saving = true;
     try {
       api.save(form.user, form.pass);
+      cachedCreds = { user: form.user, pass: form.pass };
     } catch (e) {
       /* 宿主没接住就退回手动输入，不影响门户本身 */
     }
-    saving = false;
-  }
-
-  function scheduleSave() {
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 700);
   }
 
   function fill() {
-    if (filled) return;
     const now = Date.now();
-    // 门户页的表单可能晚十几秒才渲染：30 秒窗口内持续观察，之后不再打扰页面。
-    if (now - startedAt > FILL_WINDOW_MS) return;
-    if (now - lastFillAt < 700) return;
-    lastFillAt = now;
+    if (now - lastAttempt < 500) return;
+    lastAttempt = now;
+
     const pwd = passwordField();
-    if (!pwd) return;
-    let res = null;
-    try {
-      const raw = api.pull();
-      res = raw ? JSON.parse(raw) : null;
-    } catch (e) {
-      res = null;
+    if (!pwd) { state("no-form"); return; }
+    // 光标在框里说明用户正在自己打，绝不跟他抢。
+    if (pwd.ownerDocument.activeElement === pwd) { state("user-typing"); return; }
+    if (pwd.value) { state("user-typed"); return; }
+    if (pwd.__cfFilledAt && now - pwd.__cfFilledAt < REFILL_AFTER_MS) { state("filled"); return; }
+
+    const res = credentials();
+    if (!res || !res.pass) { state("no-vault"); return; }
+
+    const userEl = userField(pwd);
+    if (res.user && userEl && !userEl.value && userEl.ownerDocument.activeElement !== userEl) {
+      setValue(userEl, res.user);
     }
-    if (!res || !res.pass || filled) return;
-    const target = passwordField();
-    if (!target || target.value) return; // 用户已经自己打了，不覆盖
-    const userEl = userField(target);
-    if (res.user && userEl && !userEl.value) setValue(userEl, res.user);
-    setValue(target, res.pass);
-    filled = true;
+    setValue(pwd, res.pass);
+    pwd.__cfFilledAt = now;
+    state("filled");
     try { api.filled(); } catch (e) { }
   }
 
+  // 只认用户真正动过的输入框：账号框、密码框、邮箱/手机号框。
+  function isCredentialInput(t) {
+    if (!t || t.tagName !== "INPUT") return false;
+    return t.type === "password" || t.type === "text" || t.type === "email" || t.type === "tel";
+  }
+
   document.addEventListener("input", (e) => {
-    const t = e.target;
-    if (!t || t.tagName !== "INPUT") return;
-    if (t.type === "password" || t.type === "text" || t.type === "email" || t.type === "tel") scheduleSave();
+    if (!isCredentialInput(e.target)) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(save, SAVE_IDLE_MS);
   }, true);
-  document.addEventListener("submit", save, true);
+
+  // 排障上报：用户点登录时，把"submit 到底有没有发生、表单要提交到哪里"写进宿主的
+  // 文件日志。这台设备的 logcat 缓冲只有 256KiB、被厂商日志冲掉，只有文件留得住；
+  // 没有这一条，"点了没反应"只能靠猜。
+  function report(what) {
+    try { api.log(what); } catch (e) { }
+  }
+
+  document.addEventListener("submit", (e) => {
+    const f = e.target;
+    let d = "submit";
+    try {
+      d += " action=" + (f.action || "") + " method=" + (f.method || "")
+        + " target=" + (f.target || "") + " inFrame=" + (window !== window.top);
+    } catch (err) { }
+    report(d);
+    save();
+  }, true);
   document.addEventListener("click", (e) => {
     const t = e.target;
     if (!t) return;
-    if (t.tagName === "BUTTON" || (t.tagName === "INPUT" && /submit|button/i.test(t.type))) save();
+    if (t.tagName === "BUTTON" || (t.tagName === "INPUT" && /submit|button/i.test(t.type))) {
+      report("click " + t.tagName + " inFrame=" + (window !== window.top));
+      save();
+    }
   }, true);
 
-  // 门户页常见"表单晚于 document_idle 渲染"，先按时间点试几次，再用观察器兜住。
-  setTimeout(fill, 200);
-  setTimeout(fill, 1200);
-  setTimeout(fill, 3000);
-  if (document.documentElement) {
-    new MutationObserver(() => fill())
-      .observe(document.documentElement, { childList: true, subtree: true });
+  function watch(doc) {
+    if (!doc || !doc.documentElement) return;
+    try {
+      new MutationObserver(fill).observe(doc.documentElement, { childList: true, subtree: true });
+    } catch (e) { }
   }
+
+  // 门户页常见"表单晚于 document_idle 渲染"，也常见"用户点了一下才展开登录框"。
+  // 早先只观察前 30 秒，过了窗口表单一出现也永远不填；现在一直观察，
+  // 靠 500ms 节流 + 凭据缓存压住开销，没有理由提前收手。
+  watch(document);
+  const frames = documents();
+  for (let i = 1; i < frames.length; i++) watch(frames[i]);
+
+  setTimeout(fill, 150);
+  setTimeout(fill, 600);
+  setTimeout(fill, 1500);
+  setTimeout(fill, 3500);
+
+  // 页面结构摘要：登录框是否在 iframe 里、页面有几个 frame。
+  // 「点了没反应」有一半是这种结构问题，先看这一行再谈别的。
+  setTimeout(() => {
+    let frames = 0;
+    try { frames = document.querySelectorAll("iframe, frame").length; } catch (e) { }
+    report("page " + location.href + " frames=" + frames
+      + " top=" + (window === window.top) + " state=" + lastState);
+  }, 900);
 })();

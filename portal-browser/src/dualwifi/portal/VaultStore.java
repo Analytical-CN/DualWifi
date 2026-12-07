@@ -6,7 +6,6 @@ import android.provider.Settings;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -31,6 +30,7 @@ import javax.crypto.spec.SecretKeySpec;
  * 不存门户 URL、不存 cookie、不存令牌——只保存用户自己打的这一组账号密码。
  */
 final class VaultStore {
+  private static final String TAG = "PortalVault";
   private static final String FILE = "portal_vault.bin";
   private static final String PASS = "currentfish-portal-vault-v2";
   private static final int IV_LEN = 12;
@@ -38,6 +38,12 @@ final class VaultStore {
 
   private final Context context;
   private final File file;
+
+  /** 解密结果的缓存。`pull()` 是从页面 JS 主线程同步调过来的，而 PBKDF2 两万轮在
+   *  手机上要几十毫秒——每次填表尝试都现解一遍，门户页会明显卡顿（实测 MutationObserver
+   *  下每秒最多试两次，等于每秒卡两个几十毫秒）。文件没变就直接回缓存。 */
+  private JSONObject cached;
+  private long cachedStamp = Long.MIN_VALUE;
 
   VaultStore(Context context) {
     this.context = context.getApplicationContext();
@@ -72,6 +78,7 @@ final class VaultStore {
       byte[] plain = root.toString().getBytes(StandardCharsets.UTF_8);
       FileOutputStream out = new FileOutputStream(file, false);
       try { out.write(encrypt(plain)); } finally { out.close(); }
+      cachedStamp = Long.MIN_VALUE;   // 刚写过，下次读取重新解（同时刷新 mtime 判据）
     } catch (Exception ignored) {
       // 存不进去就不存：宁可下次再问一次，也不能把明文落盘。
     }
@@ -96,28 +103,39 @@ final class VaultStore {
     if (hosts == null || !hosts.has(host)) return;
     hosts.remove(host);
     try {
-      if (hosts.length() == 0) { file.delete(); return; }
+      if (hosts.length() == 0) { file.delete(); cached = null; cachedStamp = Long.MIN_VALUE; return; }
       byte[] plain = new JSONObject().put("hosts", hosts).toString().getBytes(StandardCharsets.UTF_8);
       FileOutputStream out = new FileOutputStream(file, false);
       try { out.write(encrypt(plain)); } finally { out.close(); }
+      cachedStamp = Long.MIN_VALUE;
     } catch (Exception ignored) { }
   }
 
   synchronized void clear() {
     file.delete();
+    cached = null;
+    cachedStamp = Long.MIN_VALUE;
   }
 
   private JSONObject hosts() {
-    if (!file.isFile() || file.length() == 0) return null;
+    if (!file.isFile() || file.length() == 0) { cached = null; cachedStamp = Long.MIN_VALUE; return null; }
+    // mtime 精度只到秒：同一秒内连写两次靠 size 也未必分得清，所以写入方会主动把
+    // cachedStamp 置成 MIN_VALUE 强制失效，这里的 mtime 判据只兜"外部改过文件"。
+    long stamp = file.lastModified() * 1000L + file.length();
+    if (stamp == cachedStamp) return cached;
     try {
-      byte[] all = new byte[(int) file.length()];
-      FileInputStream in = new FileInputStream(file);
-      try {
-        int n = in.read(all);
-        if (n != all.length) all = Arrays.copyOf(all, n);
-      } finally { in.close(); }
-      return new JSONObject(new String(decrypt(all), StandardCharsets.UTF_8)).optJSONObject("hosts");
+      // 必须读满：InputStream.read(byte[]) 不保证一次读完，旧实现按"读到的长度"截断，
+      // 短读时密文被砍掉尾巴 → GCM 校验失败 → 整个保险箱静默变空。
+      byte[] all = java.nio.file.Files.readAllBytes(file.toPath());
+      cached = new JSONObject(new String(decrypt(all), StandardCharsets.UTF_8)).optJSONObject("hosts");
+      cachedStamp = stamp;
+      return cached;
     } catch (Exception e) {
+      // 解不开只有两种可能：换过签名（ANDROID_ID 变了）或文件损坏。两者都救不回来，
+      // 但必须留下痕迹——否则用户只会看到"账号怎么又没了"，查无可查。
+      android.util.Log.w(TAG, "vault unreadable: " + e.getClass().getSimpleName());
+      cached = null;
+      cachedStamp = Long.MIN_VALUE;
       return null;
     }
   }

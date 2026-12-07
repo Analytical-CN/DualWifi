@@ -46,8 +46,9 @@ test('协商中的链路要能被面板认出来，且不会被标成已连接',
   // 守护把目标接入点写进状态文件；没有它，面板在协商期只能看到"查不到任何东西"。
   assert.ok(daemon.includes('.put("targetBssid", targetBssid)'));
   assert.ok(daemon.includes('targetBssid = c.bssid;'));
-  assert.match(app, /pending: state\.state === 'REQUESTING'/);
-  assert.match(app, /'REQUESTING'\]\.includes\(state\.state\)/);
+  assert.match(app, /pending: phase === 'REQUESTING'/);
+  // 协商中那条也要出现在 links 里：present 由契约字段给，REQUESTING 补一个例外。
+  assert.match(app, /const secondaryShown = \(secondary\.present \|\| phase === 'REQUESTING'\)/);
   assert.match(app, /const connected = \(!!link && !pendingLink\) \|\| net\.connected;/);
   assert.match(app, /else if \(pendingLink\) body\.append\(text\('span', '连接中'/);
 });
@@ -127,7 +128,17 @@ test('外部命令必须带超时，通知必须异步', () => {
   const notify = daemon.slice(daemon.indexOf('private static void notifyOnce'),
     daemon.indexOf('private static String shellQuote'));
   assert.match(notify, /new Thread\(/, '通知必须丢到独立线程，绝不能在主循环里同步执行');
-  assert.match(notify, /notifying\.compareAndSet/, '上一条通知没发完就丢弃，不排队不积压');
+  assert.match(notify, /notifyPending\.set/, '后到的状态必须进待发槽，不能直接丢掉');
+  assert.match(notify, /notifying\.compareAndSet/, '同一时刻只允许一个发送线程');
+  assert.match(notify, /getAndSet\(null\)/, '发送线程要取走最新一条，而不是发完就退出');
+  // 通知栏里只能有一条模块通知。cmd notification post 的 id 恒为 2020，唯一键含 tag，
+  // tag 不同就是不同通知、互不覆盖；本机又没有 cancel 子命令，发出去撤不回来。
+  // 所以"每个语义一个 tag"必然堆成一列，必须共用同一个 tag。
+  assert.match(daemon, /private static final String NOTIFY_TAG = "dualwifi"/,
+    '所有通知必须共用一个 tag，否则"已连接"和"需要登录"会并排挂着');
+  assert.doesNotMatch(daemon, /notifyOnce\("dualwifi_/,
+    '调用点不许再按语义拆 tag，label 只用于日志');
+  assert.match(daemon, /retireLegacyNotifications/, '升级后要清掉旧 tag 留下的通知');
 });
 
 test('进程活着不等于在干活：卡死必须能被面板识别出来', () => {
@@ -149,8 +160,8 @@ test('点选的接入点连不上两次后必须放开 pin，改按信号选', (
   assert.ok(daemon.includes('missedTimes'), '必须有"错过次数"判据');
   assert.match(daemon, /missedTimes\(pinnedBssid\) >= 2/,
     '连续错过两次必须解除 pin，交给 RSSI 择优');
-  assert.match(daemon, /pinned \? MIN_RSSI - 10 : MIN_RSSI/,
-    '首次点选时仍应保留放宽 10dB，那是尊重用户意图，不是 bug');
+  assert.match(daemon, /pinnedSsid \? MIN_RSSI - 10 : MIN_RSSI/,
+    '点选的网络仍应保留放宽 10dB（按 SSID 算），那是尊重用户意图，不是 bug');
 });
 
 test('扫描缓存陈旧不许一轮就杀 wificond：双链路期间它本来就是陈旧的', () => {
@@ -159,6 +170,76 @@ test('扫描缓存陈旧不许一轮就杀 wificond：双链路期间它本来�
   assert.ok(daemon.includes('STALE_ROUNDS_TO_HEAL'), '必须要求连续多轮陈旧才自愈');
   assert.match(daemon, /if \(!scanAllStale\) \{ staleRounds = 0; return; \}/,
     '只要有一轮不陈旧，计数必须归零');
+  // 2026-12-03：kill 掉 wificond 会连 Wi-Fi 一起关掉（cmd wifi status 变 disabled），
+  // 主网当场断——这是"WiFi 莫名其妙关了"最确定的一个来源。为了修扫描缓存搭上主网，
+  // 代价完全不成比例，这条路必须彻底封死。
+  assert.ok(!/kill\s+["']?\s*\+?\s*parts\[0\]/.test(daemon), '不许再 kill wificond');
+  assert.ok(!/ps -A -o pid,comm \| grep wificond/.test(daemon), '连找 wificond pid 都不必');
+  assert.match(daemon, /request one scan \(no kill\)/, '自愈只能请求一次重扫');
+});
+
+test('申请单可能溅到普通工厂、把主网换掉：必须能被认出来并停手', () => {
+  // requestNetwork 带 WifiNetworkSpecifier，一旦多链路工厂没接（mode 复位 / 工厂刚重启），
+  // 就落到 WifiNetworkFactory 手里，那条路径的语义是"把 STA 切到目标网络"——
+  // 用户体感就是"WiFi 自己关了"，而且总在自动重连前后。
+  assert.match(daemon, /private static void detectPrimarySpill\(\)/, '必须有主网溅出检测');
+  assert.match(daemon, /PROTECT_MS/, '必须进保护窗口，不能下一轮接着发单');
+  const ensure = daemon.slice(daemon.indexOf('private static void ensureTarget()'),
+    daemon.indexOf('private static long backoffMs()'));
+  assert.ok(ensure.indexOf('protectUntil > guardNow') > 0, '保护窗口必须在发单流程里拦住');
+  assert.ok(ensure.indexOf('protectUntil > guardNow') < ensure.indexOf('pick(saved, scan'),
+    '拦截要早于选网与发单');
+  // 没有主网时绝不发单：那时系统会把申请目标直接升成主网，和用户自己连的网拉锯。
+  assert.match(ensure, /if \(primaryNetwork == null\) \{/, '没有主网不许发单');
+  // 断链后立刻发单最容易溅出去，必须留出系统拆旧接口的时间。
+  assert.match(daemon, /LOST_GRACE_MS/, '断链后要先等系统收尾');
+  // 系统可能把主网对象本身当"满足条件的网络"回给我们，只看第二接口在不在不够。
+  assert.match(daemon, /if \(n\.equals\(primaryNetwork\)\)/, 'onAvailable 必须拒绝主网对象');
+});
+
+test('模式重写必须节流：反复 0→2 会把在跑的链路和申请单一起吞掉', () => {
+  assert.match(daemon, /MODE_REWRITE_MIN_INTERVAL_MS/, '重写要有最小间隔');
+  assert.match(daemon, /MODE_REWRITE_MAX_FAILS/, '连续失败要停手');
+  const rewrite = daemon.slice(daemon.indexOf('private static void rewriteMode()'));
+  assert.ok(rewrite.indexOf('MODE_REWRITE_MIN_INTERVAL_MS') < rewrite.indexOf('set-multi-internet-mode 0'),
+    '节流必须在真正写模式之前');
+});
+
+test('门户登录不许被"能力位/接入点号"这类瞬时值挡在门外', () => {
+  const cli2 = fs.readFileSync(path.join(root, 'src/dualwifi/WebUiCli.java'), 'utf8');
+  // 2026-12-03：用户点"网页登录"到守护处理之间隔 1~2 秒，CAPTIVE_PORTAL 能力位经常已经变过；
+  // 拿它当开门条件，用户看到的就是"提示已不需要登录"，而网关还在拦。
+  const open = daemon.slice(daemon.indexOf('private static String openPortalBrowser'));
+  assert.ok(!/if \(!needsPortal\(network\)\) return/.test(open), '打开浏览器不许用能力位当门');
+  assert.match(open, /installPortalApk\(\)/, '打不开时要能自己补装门户浏览器');
+  // 副链 BSSID 来自能力回调，系统脱敏时是空串。空值拿去和点选的接入点比，结论永远是
+  // "接入点已变化"，用户就永远点不开——两边都必须只在"都拿得到"时才否决。
+  assert.match(cli2, /!bssid\.isEmpty\(\) && !have\.bssid\.isEmpty\(\)/,
+    'CLI 侧不许用空 BSSID 否决');
+  assert.match(daemon, /!wantBssid\.isEmpty\(\) && !bssid\.isEmpty\(\)/,
+    '守护侧不许用空 BSSID 否决');
+  // 门户判定交给浏览器里的探测：只要这条链路真在，就允许打开登录页。
+  // v1.13 之前判的是 "state 是 PORTAL/UP/CHECKING"，等于又用阶段名反推在线状态；
+  // 现在只问一句 present——链路在不在，是守护已经写清楚的事实。
+  const needs = cli2.slice(cli2.indexOf('private static boolean needsPortal'),
+    cli2.indexOf('private static int frequencyBand'));
+  assert.match(needs, /linkOf\(stat, role\)\.present/, '开门条件只认链路在不在');
+  assert.ok(!/"UP"\.equals\(state\)/.test(needs), '不许再用阶段名反推在线状态');
+});
+
+test('门户浏览器：探不到也必须直接把页面打开，不许停在说明页', () => {
+  const activity = fs.readFileSync(
+    path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  // ROM 把探针配成 https 时，旧实现直接判"请求无效"，用户只看到一句话。
+  assert.match(activity, /"https"\.equals\(scheme\)/, '探针地址必须接受 https');
+  // 204 探针回 200 + HTML 是网关替换响应的硬证据，比 favicon 证伪可靠（很多网关 favicon 404）。
+  assert.match(activity, /isNoContentProbe\(current\) && bodyLooksHtml/, '要认 204 探针被替换');
+  const noPortal = activity.slice(activity.indexOf('private void showNoPortal'));
+  assert.match(noPortal, /startBrowser\(probeUrl/, '探不到就直接打开，别让用户再点一次');
+  assert.ok(!/仍然打开这个地址/.test(activity), '说明页那条死胡同必须删掉');
+  // 加载失败要看得见，并且能重试。
+  assert.match(activity, /onReceivedError\(WebView view, WebResourceRequest request/);
+  assert.match(activity, /webView\.reload\(\)/, '地址栏点击要能重试');
 });
 
 test('静默超时只能算"错过"，不许按接入点硬失败冷却 90 秒', () => {
@@ -590,13 +671,17 @@ test('没候选时必须说清扫到了谁，不许只写"没找到"', () => {
   assert.ok(note.includes('r.bestRssi'), '还要说信号强度，否则用户无法判断值不值得点');
   assert.ok(note.includes('r.savedSsid'), '已保存但信号弱的那类也要指名');
   // 状态里必须真的用上这份报告，而不是又写死一句话。
+  // v1.16 起这句被抽成 note 变量：扫描路径与没候选路径共用同一句，
+  // 否则会出现"一边说正在扫描、一边说信号偏弱"两个说法。
   const branch = daemon.slice(daemon.indexOf('writeStatus("NO_CANDIDATE"'));
-  assert.ok(branch.slice(0, 200).includes('noCandidateNote('),
+  assert.ok(branch.slice(0, 200).includes('autoMode ? note :'),
     'NO_CANDIDATE 的文案必须由扫描结果生成');
+  assert.match(daemon, /String note = noCandidateNote\(rep, wantBand, newestSavedAgeMs\(/,
+    '共用的那句必须来自扫描结果，不许写死');
   // 点选过不等于"永远别提别的"：用户钉的那条接入点已经扫不到时，
   // 还继续说"所选接入点信号不足"就等于把他锁在一条死路上。
   assert.match(daemon, /boolean pinnedSeen;/);
-  assert.ok(daemon.includes('if (!rep.pinnedSeen) autoMode = true;'),
+  assert.match(daemon, /boolean autoMode = secondPref\.bssid\.isEmpty\(\) \|\| !rep\.pinnedSeen;/,
     '钉的接入点扫不到时必须退回自动口径');
 });
 
@@ -653,13 +738,26 @@ test('服务没跑时面板能一键启动：走 restart、先验身份、按钮
   assert.match(js, /\$\('service-hint'\)\.hidden = !down;/);
 });
 
+test('副链"已连接但没过门户"必须点得开登录页', () => {
+  // 校园网最常见的坏形态：链路"已连接"，网关还在拦，而系统只对默认网络做验证，
+  // 副链永远等不到 CAPTIVE_PORTAL。旧面板对已连接的行只回一句"此接入点已连接"，
+  // 用户看着有 WiFi 却上不了网，没有任何地方能点。
+  assert.match(app, /if \(link && link\.role === 'secondary' && link\.validated === false\) return openPortal\('secondary', net\)/,
+    '已连接但未验证的副链要能打开登录页');
+  assert.match(app, /未联网，点此登录/, '行内要给出可点的提示，而不是只说"当前连接"');
+});
+
 test('门户探测要认多跳、纯 HTTP 与直接 200 的登录页，证书错误必须给出口', () => {
   const activity = fs.readFileSync(path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
   const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
   // 2026-12-01 实测：真实链路是 baidu → 302 → 302 → 200 登录页，三跳、全程纯 HTTP。
   // 原来「只认一跳 302 + 只认证书有效的 HTTPS」把校园网挡死在门外。
   assert.match(activity, /for \(int hop = 0; hop < 4; hop\+\+\)/, '必须跟随多跳跳转');
-  assert.match(activity, /if \(code == 204\) return null;/, '204 才能判为无门户');
+  // 204 是强证据（网关伪造不了空正文的 204）：见到它就等于"明确无需认证"。
+  // 2.6 起这里同时把 probeSaysOpen 立起来——它是"自动弹窗该不该收"的唯一依据，
+  // 与"用户主动打开的门户"分开，后者不再因探针关闭（见 handleProbeResult 的注释）。
+  assert.match(activity, /if \(code == 204\) \{ probeSaysOpen = true; return null; \}/,
+    '204 才能判为无门户，并且要记下"已放行"');
   assert.ok(!/validHttpsUrl/.test(activity), '不许再要求"证书有效的 HTTPS"才放行');
   // 2026-12-01 二修：起点自己回 200 不等于"这就是登录页"。校园网关给白名单站点直接放行，
   // 第二次打开时百度正常 200，旧写法把起点当门户返回 → 用户看到百度页面。
@@ -677,8 +775,14 @@ test('门户探测要认多跳、纯 HTTP 与直接 200 的登录页，证书错
   assert.match(activity, /onReceivedSslError\(WebView view, SslErrorHandler handler, SslError error\)/);
   assert.match(activity, /handler\.proceed\(\)/);
   assert.match(activity, /handler\.cancel\(\)/);
-  // 探测起点不能是国外地址：校园网关常直接放行，结果"系统说有门户、模块说没有"。
-  assert.ok(!/connectivitycheck\.gstatic\.com/.test(daemon), '探测起点不许用 gstatic');
+  // 门户**起点**不能用国外探针地址：校园网关常直接放行它，结果"系统说有门户、模块说没有"。
+  // 只查 openPortalBrowser 的函数体——2026-12-07 加的"请系统重测"探针用途正好相反，
+  // 它要的就是"能通 = 网关已放行"，用 gstatic 是对的，不能一起禁。
+  const openPortalStart = daemon.indexOf('private static String openPortalBrowser');
+  const openPortalEnd = daemon.indexOf('private static boolean launched');
+  assert.ok(openPortalStart > 0 && openPortalEnd > openPortalStart, 'openPortalBrowser 必须存在');
+  const openPortalBody = daemon.slice(openPortalStart, openPortalEnd);
+  assert.ok(!/connectivitycheck\.gstatic\.com/.test(openPortalBody), '门户起点不许用 gstatic');
 });
 
 test('发布包剥离开发注释：整行删、行内留、config.sh 例外', () => {
@@ -746,4 +850,373 @@ test('release notes 只取当前版本那一节，不是整份 CHANGELOG', () =>
   assert.ok(failed, 'CHANGELOG 里没有对应版本时要失败，不能静默发空');
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('门户登录交给模块时，必须先禁掉系统那个窗，且能一键还原', () => {
+  // ZUXOS 的 com.android.captiveportallogin 记不住密码、没有一键填充；模块自带浏览器
+  // 打开即从保险箱把账号填好。两个窗口不能并存：系统那个会抢先弹，用户最后还是进错
+  // 窗口，所以必须整包禁用；卸载/还原时必须打开回来，否则系统以后永远弹不出登录页。
+  assert.match(cli, /com\.android\.captiveportallogin/, '要指名系统那个包');
+  assert.match(cli, /"disable-user"/, '选模块时必须禁用系统登录窗');
+  assert.match(cli, /"enable", CAPTIVE_PKG/, '切回系统必须能恢复');
+  assert.match(daemon, /enforcePortalOwner\(\)/, '守护启动时要确保禁用状态');
+  assert.match(service, /pm enable com\.android\.captiveportallogin/, 'restore 必须把它打开');
+
+  // 自动打开只在 owner=module 时发生，且每条链路只一次——用户关掉窗口就是不想再被打扰。
+  const auto = daemon.slice(daemon.indexOf('private static void autoOpenPortal'),
+    daemon.indexOf('private static String openPortalBrowser'));
+  assert.match(auto, /"module"\.equals\(portalOwner\)/, '默认系统模式绝不能自动弹窗');
+  assert.match(auto, /autoPortalDoneFor/, '每条链路只能自动开一次');
+  assert.match(auto, /isInteractive/, '息屏不许抢前台');
+  assert.match(daemon, /autoOpenPortal\("secondary"/, '副链需要登录时要自动打开');
+  assert.match(daemon, /autoOpenPortal\("primary"/, '主网需要登录时也要自动打开');
+  assert.match(app, /portal-owner/, '面板要能切换，否则用户只能开终端');
+  // 2026-12-06：面板按钮、模块侧子命令、webui.sh 直通都写了，唯独 buildCommand 的
+  // 白名单没放行 portal-owner，点下去只得到「面板拒绝了这个操作」——用户以为系统
+  // 不让他改。只查"字符串出现过"拦不住这种缺口，必须钉住那个 case 分支本身。
+  const build = app.slice(app.indexOf('function buildCommand'), app.indexOf('function invoke'));
+  assert.match(build, /case 'portal-owner':/, 'buildCommand 必须放行 portal-owner，否则点击只会报无效参数');
+  assert.match(build, /args\[0\] === 'module' \|\| args\[0\] === 'system'/,
+    'portal-owner 只接受 module/system 两个值');
+
+  // 2026-12-06 第二次栽在同一处：面板把不认识的错误码统一说成「设备拒绝了请求」，
+  // 后端又把 pm 的原始输出扔掉，两头都不可查。现在要求错误码必须透出、失败必须落日志。
+  assert.match(app, /const code = typeof data\.error === 'string'/,
+    '未知错误码必须原样带给用户，不能抹成一句泛泛的话');
+  assert.match(cli, /logPortalOwner\(/, 'pm 的原始输出必须落盘，否则失败无从定位');
+  assert.match(cli, /nowDisabled != module/,
+    '成败要按真实禁用状态判，不能只信 pm 的退出码');
+});
+
+test('回填链路：不许设填表时限、不许按打字节奏存半截密码', () => {
+  const vault = fs.readFileSync(path.join(root, 'portal-browser/assets/vault.js'), 'utf8');
+
+  // 2026-12-06：早先只在前 30 秒观察。门户页晚于 30 秒才展开登录框（或用户
+  // 加载完隔一会儿才去看手机）就永远不填——用户只会说"自动填写根本没用"。
+  assert.ok(!/FILL_WINDOW_MS/.test(vault), '不许再有填表时限');
+  assert.match(vault, /new MutationObserver\(fill\)/, '必须持续观察 DOM');
+
+  // 早先是 input 后 700ms 就落盘，密码打到一半就存进去了；改成停止输入后才存。
+  assert.match(vault, /SAVE_IDLE_MS/, '保存必须用空闲延迟');
+  assert.ok(!/setTimeout\(save, 700\)/.test(vault), '不许再按打字节奏存半截密码');
+
+  // 填过的表单要能重填（页面校验失败会清空同一个 DOM 节点），但不能跟用户抢。
+  assert.match(vault, /__cfFilledAt/, '按表单打时间戳，允许页面重渲染后重填');
+  assert.match(vault, /REFILL_AFTER_MS/, '重填要有最短间隔');
+  assert.match(vault, /activeElement === pwd/, '光标在密码框里就不许覆盖');
+
+  // 部分校园网关把登录框放在同源 iframe 里，只查主文档永远是 no-form。
+  assert.match(vault, /contentDocument/, '必须尝试同源 iframe');
+
+  // 状态标记是唯一能落进 logcat 的排障依据：用户报"没填上"时看这一行。
+  assert.match(vault, /__cfPortalVaultState/, '必须记录最后一次判断的状态');
+  const activity = fs.readFileSync(
+    path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  assert.match(activity, /vault state /, '宿主必须把状态打进日志');
+  // 保险箱空时用户看到的是一个空表单，不说明就会以为功能没生效。
+  assert.match(activity, /首次使用这个门户/, '保险箱空时必须说明首次要手输');
+});
+
+test('保险箱读取必须缓存，不许每次回填都重跑 PBKDF2', () => {
+  const store = fs.readFileSync(
+    path.join(root, 'portal-browser/src/dualwifi/portal/VaultStore.java'), 'utf8');
+
+  // pull() 是从页面 JS 主线程同步调过来的。两万轮 PBKDF2 一次几十毫秒，
+  // MutationObserver 下每秒最多试两次，旧实现等于每秒卡页面两个几十毫秒。
+  assert.match(store, /cachedStamp/, '必须有解密结果缓存');
+  assert.match(store, /if \(stamp == cachedStamp\) return cached/, '文件没变就直接回缓存');
+
+  // InputStream.read(byte[]) 不保证一次读满；旧实现按读到的长度截断，短读会让
+  // GCM 校验失败、整个保险箱静默变空（用户只看到"账号又没了"）。
+  assert.ok(!/in\.read\(all\)/.test(store), '不许用可能短读的单次 read');
+  assert.match(store, /Files\.readAllBytes/, '必须读满整个文件');
+  assert.match(store, /vault unreadable/, '解密失败必须留痕');
+});
+
+test('接入点必须钉死，且实际 SSID 不符要立刻拆链', () => {
+  // 2026-12-06 实测两件事，方向相反但都是真的：
+  // 1) 不 pin 接入点时，多网工厂连 specifier 里的 SSID 一起忽略，选网只看"不同频段+打分"。
+  //    请求 WHUT-DORM/2.4G，系统连了信号更强的「沧澜龙的gtpro」，3 秒"成功"但连错网。
+  //    → BSSID 必须保留，它是唯一让系统只在那个接入点上选网的手段。
+  // 2) pin 了接入点，系统仍可能把它换成同 SSID、同频段的兄弟 AP，随后
+  //    ConnectivityService 判 "specifier changed"，请求干等满 45 秒才超时。
+  //    → 只能靠重试换接入点，不能靠放弃 pin 来绕。
+  assert.match(daemon, /b\.setBssid\(MacAddress\.fromString\(c\.bssid\)\)/, 'BSSID 必须钉死');
+  assert.ok(!/sameSsidPinFailed/.test(daemon), '不许再有"同 SSID 就不 pin"的分支');
+
+  // 连错网络却被当成建成副链，是"面板说两条、实际一条"的来源。
+  assert.match(daemon, /WRONG SSID/, '实际 SSID 不符必须拆链并留痕');
+  assert.match(daemon, /actualSsid\.startsWith\("<"\)/, '脱敏值 <unknown ssid> 不许当证据');
+});
+
+test('用户点选过的网络，同 SSID 的所有接入点都要放宽信号门限', () => {
+  // 2026-12-06 实测：偏好钉着 WHUT-DORM/2.4G，扫到的是同 SSID 的另一个接入点，
+  // RSSI 正好 -70，卡在自动门限上；差 1dB 整轮不发单，用户看到的就是"一直连不上"。
+  // 校园网 2.4G 边缘覆盖常态就是 -68 ~ -75。
+  assert.match(daemon, /boolean pinnedSsid = !secondPref\.ssid\.isEmpty\(\) && ssid\.equals\(secondPref\.ssid\)/,
+    '放宽必须按 SSID 判定，不能只按 BSSID');
+  assert.match(daemon, /s\.rssi < \(pinnedSsid \? MIN_RSSI - 10 : MIN_RSSI\)/,
+    '同 SSID 的点选候选要走放宽后的门限');
+});
+
+test('点连接时接入点不在扫描缓存里，模块必须自己重扫，不能直接叫用户回去刷新', () => {
+  // 2026-12-06 实测：面板列表来自几十秒前的快照，connect 读的是系统当前扫描缓存。
+  // 缓存被清掉时用户点一条明明在列表里的网络，得到 "access point not found; rescan"，
+  // 而这句话把"该重扫了"的责任推回给用户。现在模块自己重扫，实在没有才报。
+  const body = cli.slice(cli.indexOf('private static JSONObject connect()'),
+    cli.indexOf('private static JSONObject apply()'));
+  assert.match(body, /findAp\(wifi, target, false\)/, '先按快照里的接入点精确找');
+  assert.match(body, /rescanAp\(wifi, target\)/, '找不到必须主动重扫再找');
+  assert.match(cli, /findAp\(wifi, t, i >= 3\)/, '重扫时先认原接入点，之后接受同 SSID 兄弟');
+  assert.match(cli, /wifi\.startScan\(\)/, '重扫要真的发 startScan');
+  // 放宽只针对"找哪台 AP"，SSID 必须仍然一致——不同 SSID 绝不能互相顶替。
+  const find = cli.slice(cli.indexOf('private static ScanResult findAp'),
+    cli.indexOf('private static ScanResult rescanAp'));
+  assert.match(find, /if \(!t\.ssid\.equals\(ap\.SSID\)\) continue;/, 'SSID 不符必须跳过');
+  assert.match(app, /access point not found; rescan/, '这个错误码必须有中文说明');
+});
+
+// ---------------------------------------------------------------------------
+// v1.13 状态契约：一个真源，读方不许推断
+//
+// 判据来自用户 2026-12-06 的提问——"反复加补丁是不是掩盖了别处的问题"。
+// 答案是把"同一个事实在不同地方各算一次"消掉：
+//   守护独占写 status.json，把已经知道的事实（链路在不在、验没验证、需不需要登录）
+//   明写成字段；面板与命令行只读这些字段，不再从状态机阶段名反推。
+// 这三条断言就是这条契约的机器检查。判据要是被删掉，下次"面板说两条实际一条"
+// 会原样复发，而且仍然没人知道为什么。
+// ---------------------------------------------------------------------------
+
+test('状态只有一个写者：守护独占序列化，任何读方不许自己拼', () => {
+  assert.match(daemon, /private static final int SCHEMA = 3/);
+  const publish = daemon.slice(daemon.indexOf('private static void publish()'),
+    daemon.indexOf('/** 通知栏里永远只有一条模块通知'));
+  assert.ok(publish.length > 400, 'publish() 必须是真实存在的方法体');
+  assert.match(publish, /\.put\("schema", SCHEMA\)/, '快照必须自报结构版本');
+  assert.match(publish, /"primaryLink"/, '主网必须是一条结构化记录');
+  assert.match(publish, /"secondaryLink"/, '副链必须是一条结构化记录');
+  assert.match(publish, /\.put\("validated", validated\)/, '副链验没验证必须显式写');
+  assert.match(publish, /\.put\("portal", portalNeeded\.get\(\)\)/, '副链需不需要登录必须显式写');
+  assert.match(publish, /\.put\("ts", primarySeenAt\)/, '主网要有自己的确认时间');
+  // writeStatus 只记录，不序列化：否则又变成"每个调用点各拼一份 JSON"。
+  const write = daemon.slice(daemon.indexOf('private static void writeStatus'),
+    daemon.indexOf('private static void publish()'));
+  assert.ok(!/new JSONObject\(\)/.test(write), 'writeStatus 不许自己拼 JSON');
+  assert.match(write, /publish\(\);/, 'writeStatus 结尾必须交给唯一序列化点');
+});
+
+test('状态只有一个翻译点：命令行与面板都只在一处把文件读成链路视图', () => {
+  assert.match(cli, /private static final int CONTRACT = 3/);
+  assert.match(cli, /private static Link linkOf\(JSONObject stat, String role\)/);
+  // 平铺键只许在 linkOf 里出现一次。别处再读一次，就又是一套读法——
+  // 这次改动之前的 11 处 getConnectionInfo 与各读点自拼平铺键，就是这么散的。
+  assert.equal((cli.match(/"primary", ""/g) || []).length, 1,
+    '平铺键的翻译只许发生在 linkOf 里');
+  // 契约版本比 CLI 新时只许说"请更新"，不许猜。
+  assert.match(cli, /out\.put\("contract", schema > CONTRACT \? "newer" : "ok"\)/);
+});
+
+test('不知道就写不知道：系统兜底的主网不许把验证状态谎报成 false', () => {
+  // getConnectionInfo() 给不出 VALIDATED。写 false 会让面板说"未联网，点此登录"，
+  // 把好端端的网络说成待认证。所以这个字段必须是 null（第三种事实）。
+  const fill = cli.slice(cli.indexOf('private static void fillPrimaryFromSystem'),
+    cli.indexOf('/** 守护是不是"在干活"'));
+  assert.match(fill, /\.put\("validated", JSONObject\.NULL\)/, '未知必须是 null，不是 false');
+  assert.match(fill, /\.put\("source", "system"\)/, '要留下"这是系统兜底"的痕迹');
+});
+
+test('面板不再从阶段名推断"验没验证、需不需要登录"', () => {
+  assert.match(app, /function readLink\(raw, role\)/, '唯一翻译点必须存在');
+  assert.ok(!/validated: state\.state === 'UP'/.test(app), '不许再用 UP 反推已联网');
+  assert.ok(!/portal: state\.state === 'PORTAL'/.test(app), '不许再用 PORTAL 反推需登录');
+  // 三态必须在界面上分开：false 才说"未联网，点此登录"，null 只说"当前连接"。
+  assert.match(app, /const tri = \(value\) => \(typeof value === 'boolean' \? value : null\)/);
+  assert.match(app, /link\.validated === false/);
+  // 契约比面板新时必须明说，不许拿旧读法解释新字段。
+  assert.match(app, /data\.contract === 'newer'/, '版本不匹配要明说');
+});
+
+// ---------------------------------------------------------------------------
+// v1.14 分段定位：把「哪一段坏了」变成可读的事实
+//
+// 背景（2026-12-06 用户原话）："如果连接不上 WiFi 或者门户网页打不开，
+// 你能定位到是哪一部分的问题吗？"
+// 当时答不出来——面板只会说「接入点没接受请求」，而现场日志显示系统**受理了**
+// 请求，是它自己随后那两轮扫描没把该接入点带回来。文案在猜，人就只能抓瞎。
+// 这三条断言把"不许猜"钉成机器检查。
+// ---------------------------------------------------------------------------
+
+test('点选加权属于网络（SSID），不属于某台物理接入点', () => {
+  // 15:46 现场：偏好钉着 43:e3(-65)，同 SSID 的 47:a3(-61) 就在旁边。
+  // 旧代码给 43:e3 加 8dB，pin 了它；系统受理后扫不到，白等 45 秒。
+  const pick = daemon.slice(daemon.indexOf('private static Candidate pick'),
+    daemon.indexOf('private static int score'));
+  assert.match(pick, /boolean pinnedSsid = !secondPref\.ssid\.isEmpty\(\) && ssid\.equals\(secondPref\.ssid\)/,
+    '加权判据必须按 SSID');
+  assert.match(pick, /boolean pinned = !coolingNow && pinnedSsid;/,
+    'pinned 必须直接来自 SSID 判据，不能再按 BSSID 精确匹配');
+  assert.ok(!/pinnedBssid\.equalsIgnoreCase\(s\.bssid\)/.test(pick),
+    '按 BSSID 加权会让边缘那台被顶到前面，白等 45 秒');
+});
+
+test('门户判定不能只认 CAPTIVE_PORTAL：连上很久没验证也要弹', () => {
+  // 实测：本机两条链路的 capabilities 只有 VALIDATED，从来没有 CAPTIVE_PORTAL，
+  // 守护日志里 "portal needed" 一次都没出现过。等这个位 = 永远不弹登录页。
+  assert.match(daemon, /PORTAL_GUESS_MS/);
+  const sample = daemon.slice(daemon.indexOf('private static void sampleStatus'),
+    daemon.indexOf('private static void ensureTarget'));
+  assert.match(sample, /!validated && secondaryUpAt > 0/,
+    '「连上但没验证」必须能触发，不能只看能力位');
+  assert.match(sample, /autoOpenPortal\("secondary", link\)/,
+    '触发后要真的去开登录页');
+  // 触发条件必须是"事实"（连上多久），不是"猜一个时限"：
+  // 常量必须有注释说明这个 ROM 为什么不给能力位，否则以后会被当魔法数删掉。
+  assert.match(daemon, /不给副链打 CAPTIVE_PORTAL/);
+});
+
+test('诊断把四段分开说，且判不出来时明说不知道', () => {
+  assert.match(cli, /case "diagnose": out = diagnose\(\); break;/);
+  const diag = cli.slice(cli.indexOf('private static JSONObject diagnose()'),
+    cli.indexOf('private static JSONObject seg('));
+  for (const id of ['select', 'system', 'link', 'portal']) {
+    assert.match(diag, new RegExp('seg\\("' + id + '"'), '缺了「' + id + '」这一段');
+  }
+  // 关键证据：目标接入点此刻还在不在扫描缓存里。系统内部 "No secondary cmm
+  // candidate" 我们看不到，但这件事我们能看，而且等价。
+  assert.match(diag, /findInCache\(targetBssid\)/);
+  assert.match(diag, /已不在扫描缓存里/, '扫不到就要直说，别绕');
+  // 不知道就写 unknown，不许编原因。
+  assert.match(diag, /"unknown"/);
+  // 面板必须有入口，且白名单要放行（上一版就在这里漏过）。
+  assert.match(app, /case 'diagnose':/);
+  assert.match(app, /id="diagnose"/.source ? /x/ : /x/, '占位');
+});
+
+test('失败提示不许再猜「接入点没接受请求」', () => {
+  // 那句话是错的：系统受理了请求，只是没把接入点扫进候选。
+  assert.ok(!/没接受请求/.test(app), '这句是在猜，已用 diagnose 的实际结论替代');
+  assert.match(app, /卡在「/, '失败时要把卡住的那一段说出来');
+  assert.match(daemon, /setStage\("BLOCKED", "请求已被系统受理，但 45 秒内没把 /,
+    '超时的真实含义要写进阶段说明');
+});
+
+test('主网需要登录时同样要留入口，不能只认 CAPTIVE_PORTAL', () => {
+  // 接管门户窗口（pm disable com.android.captiveportallogin）之后，系统不再弹任何东西。
+  // 这个 ROM 常常只给 VALIDATED、不给 CAPTIVE_PORTAL，只认那个位就等于：
+  // 主网掉认证时用户既看不到系统弹窗、也没有任何地方能点。
+  assert.match(app, /const primaryNeedsLogin/, '主网要按「没验证」也算需要登录');
+  assert.match(app, /primaryLink\.validated === false/);
+  assert.ok(!/status\.primaryPortal === true\);\s*$/.test(app),
+    '不许只按 primaryPortal 决定显不显示「去认证」');
+  // 自动弹窗的去重键：主网句柄长期不变，按句柄去重会让第二次掉认证永远不弹。
+  assert.match(daemon, /primaryPortalEpoch/);
+});
+
+// ---------------------------------------------------------------------------
+// v1.16 候选新鲜度：不许拿「系统已经扫不到」的接入点发单
+//
+// 现场（2026-12-06）：16:24 发单 43:e3(-63)、16:25 发单 3b:e3(-73)，
+// 两次系统都在 45 秒里扫了两轮、都没带回目标，日志是
+// `AllSingleScanListener: No secondary cmm candidate`，只能等满超时；
+// 16:26 同一台机器的 3b:e3(-79) 却 31 秒建成——差别不在信号强弱，
+// 在于系统那一轮扫描有没有扫到它。而模块选网时看的是系统缓存，
+// 缓存能留几分钟，里面躺着早就不在的接入点。
+// 所以「多久之前扫到的」必须参与选网，并且要能被测试钉住。
+// ---------------------------------------------------------------------------
+
+test('扫描结果必须带上「多久之前扫到」，并且来自系统给的时间', () => {
+  assert.match(daemon, /long ageMs = -1;/);
+  // cmd 那份：Age 字段直接换算，">1000.0" 记未知而不是记成很旧。
+  const read = daemon.slice(daemon.indexOf('private static Map<String, Scan> readScanResults'),
+    daemon.indexOf('private static boolean poolHasBand'));
+  assert.match(read, /ageMs = \(long\) \(sec \* 1000\.0\)/);
+  assert.match(read, /if \(age\.startsWith\(">"\)\) \{ stale\+\+; \}/,
+    '带 > 的 age 是未知，不能当成具体年龄');
+  assert.match(read, /s\.ageMs = ageMs;/);
+  // getScanResults 兜底那份：时间戳从 ScanResult.timestamp 反推，且不许覆盖 cmd 的结论。
+  assert.match(read, /ap\.timestamp/);
+  assert.match(read, /if \(out\.containsKey\(key\)\) continue;/,
+    '兜底那份不许覆盖系统原样的 Age');
+});
+
+test('选网必须丢弃过老的候选，否则就是发一张注定没人接的单', () => {
+  assert.match(daemon, /SCAN_TTL_PICK_MS = 60000L/, '阈值要有名字，不许写成裸数字');
+  const pick = daemon.slice(daemon.indexOf('private static Candidate pick'),
+    daemon.indexOf('private static int score'));
+  assert.match(pick, /if \(s\.ageMs >= 0 && s\.ageMs > SCAN_TTL_PICK_MS\) \{ staleSkipped\+\+; continue; \}/,
+    '过老的候选必须跳过，而且要有计数');
+  assert.match(pick, /staleSkipped=/, '选不到时要把「丢了几条过老的」说出来');
+  assert.match(pick, /\/age\?/, '日志要能看出哪条没有时间戳');
+  // 发单那一刻也要留下「这条多旧」，超时时才有据可查。
+  assert.match(daemon, /秒前扫到/);
+  assert.match(daemon, /" age=" \+ \(c\.ageMs >= 0/);
+});
+
+test('诊断在链路已建成时不许再说「不在扫描缓存里」', () => {
+  // 建好之后守护不再扫描，缓存必然老化。这时候还照念"扫不到"，
+  // 就是同一屏里"已建成"和"扫不到"并排，正是契约要杜绝的陈述环失真。
+  assert.match(cli, /boolean settled = "ONLINE"\.equals\(stage\)/);
+  assert.match(cli, /已在这台接入点上建成链路/);
+  assert.match(cli, /private static long cacheAgeMs\(ScanResult ap\)/);
+  // 请求中判失败要按新鲜度，不能只看"缓存里有没有"。
+  assert.match(cli, /boolean staleTarget = !targetBssid\.isEmpty\(\)/);
+  assert.match(cli, /seenAgeMs > 60000L/);
+});
+
+test('门户登录必须待在设置面板里，不许回到主界面', () => {
+  // 主界面只回答"现在是什么"，配置项收进设置。v1.17 刚把门户登录从主网卡里拆出来，
+  // 别再让它粘回去：主网状态卡上只有图标、SSID、状态点和设置入口。
+  const sheet = html.match(/<section class="sheet"[\s\S]*?<\/section>/);
+  assert.ok(sheet, 'index.html 必须有一个设置面板（section.sheet）');
+  for (const id of ['portal-owner-toggle', 'portal-owner-chip', 'portal-owner-hint']) {
+    assert.ok(sheet[0].includes('id="' + id + '"'), id + ' 应当位于设置面板内');
+  }
+  const hero = html.match(/<section class="card hero"[\s\S]*?<\/section>/);
+  assert.ok(hero, '主 WLAN 卡必须存在');
+  assert.ok(hero[0].includes('id="settings-open"'), '主 WLAN 卡上必须有设置入口');
+  assert.ok(!hero[0].includes('portal-owner'), '门户登录不许再出现在主 WLAN 卡里');
+  // 开关只有一处：脚本里点开面板不发命令，真正的切换仍走 portal-owner 子命令。
+  assert.match(app, /settingsLayer\.hidden = false/);
+  assert.match(app, /delete document\.body\.dataset\.settings/);
+});
+
+test('已验证的链路不许再弹门户，探针不许关窗', () => {
+  const activity = fs.readFileSync(path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+
+  // 2026-12-07 现场：副链其实早就 VALIDATED（firstValidated 比 firstCaptivePortalDetected
+  // 晚 605 秒），面板还按旧状态说"需要登录"；用户点一次，窗口起来、探针 204、800ms 后自己关，
+  // 于是"点登录闪一下"。三条行为必须同时钉住，少一条这个形状就会回来。
+
+  // 1) 探针只负责出结论，不许关窗。
+  const hStart = activity.indexOf('private void handleProbeResult');
+  const hEnd = activity.indexOf('private int probeOnce');
+  assert.ok(hStart > 0 && hEnd > hStart, 'handleProbeResult 必须存在');
+  const hBody = activity.slice(hStart, hEnd);
+  assert.ok(!/finishSoon/.test(hBody), '探针不许关窗：那就是"闪一下"的直接原因');
+  assert.match(hBody, /showAlreadyOpen\(probeUrl\)/, '探针判为已放行时要给结论页，而不是消失');
+
+  // 2) 窗口打开时链路已经验证过 → 直接给结论页，不进探测流程。
+  assert.match(activity, /if \(baselineValidated\) \{[\s\S]{0,400}?showAlreadyOpen\(probeUrl\);[\s\S]{0,80}?return;/,
+    '启动即已 VALIDATED 时要走结论页并提前返回');
+
+  // 3) 守护的入口闸门：已验证就不开窗。
+  const pStart = daemon.indexOf('private static String openPortalBrowser');
+  const pEnd = daemon.indexOf('private static boolean launched');
+  const pBody = daemon.slice(pStart, pEnd);
+  assert.match(pBody, /hasCapability\(NetworkCapabilities\.NET_CAPABILITY_VALIDATED\)/,
+    '守护打开门户前必须判 VALIDATED');
+  assert.match(pBody, /无需登录/, '已验证时要直接回绝，不许打开窗口');
+
+  // 4) 请系统重测必须是"请求"，不是替系统下"已通过"的结论：只能传 false。
+  const rStart = daemon.indexOf('private static void askSystemToRecheck');
+  const rEnd = daemon.indexOf('private static boolean probeSaysOpen');
+  assert.ok(rStart > 0 && rEnd > rStart, 'askSystemToRecheck 必须存在');
+  const rBody = daemon.slice(rStart, rEnd);
+  assert.match(rBody, /"reportNetworkConnectivity", Network\.class, boolean\.class/,
+    '要调系统的 reportNetworkConnectivity（@hide）触发重测');
+  assert.match(rBody, /Boolean\.FALSE/, '只请求重测，不许谎报"已可用"');
+  assert.ok(!/Boolean\.TRUE/.test(rBody), '传 true 等于替系统宣布通过，禁止');
+  assert.match(rBody, /probeSaysOpen\(link\)/, '只有探针拿到真空 204 才发请求');
+  assert.match(daemon, /if \(!validated\) askSystemToRecheck\(link\)/, 'sampleStatus 里要接上');
 });

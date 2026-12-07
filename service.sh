@@ -77,6 +77,12 @@ restore() {
   stop_daemon
   # 只有卸载/还原才清 PID 文件：模块都不要了，别在状态目录里留凭据。
   rm -f /data/adb/dualwifi/pid
+  # 用户把门户登录交给模块时，系统那个登录窗是被禁用的，还原必须打开。
+  # 不打开的话，系统以后永远弹不出门户登录页，用户只会以为"Wi-Fi 坏了"。
+  if pm list packages -d 2>/dev/null | grep -qx 'package:com.android.captiveportallogin'; then
+    pm enable com.android.captiveportallogin >> /data/local/tmp/dualwifi-service.log 2>&1 \
+      && log "system captive portal app enabled"
+  fi
   # 模块自带的门户浏览器也一并卸掉：留着它没人能用（入口只在面板里），
   # 而且里面存着门户账号，模块都不要了就该清干净。
   if pm list packages 2>/dev/null | grep -qx 'package:dualwifi.portal'; then

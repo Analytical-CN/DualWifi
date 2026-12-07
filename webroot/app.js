@@ -55,15 +55,21 @@
   let pending = null;
   let portalMinTs = 0;
   let lastPortalTs = 0;
+  let portalOwner = 'system';
 
   const errorMessages = new Map([
     ['CLI unavailable', '模块执行组件不可用，请重新安装或更新模块。'],
+    ['portal_owner_change_failed', '系统拒绝了这个操作。请重启模块后再试；仍不行就先用「系统窗口」。'],
+    ['owner must be module or system', '门户登录窗口只有「系统」和「模块」两种，请刷新面板后重试。'],
+    ['invalid portal target', '这个网络不支持从面板登录，请刷新后重试。'],
+    ['expected one action', '面板与模块版本不匹配，请重新安装模块。'],
     ['band must be 1 or 2', '请选择支持的 2.4 GHz 或 5 GHz 接入点。'],
     ['password required', '请输入对应网络的 Wi-Fi 密码。'],
     ['unsupported security', '暂不支持该 Wi-Fi 的安全类型。'],
     ['Android scan cache unavailable', 'Android 无法读取扫描结果，请确认已开启 Wi-Fi。'],
     ['unknown action', '模块版本不支持点选连接，请更新模块。'],
     ['access point or security changed; rescan', '接入点或安全类型已变化，请重新扫描。'],
+    ['access point not found; rescan', '这个网络现在扫不到了。模块已经自己重扫过一遍，请刷新列表后再点一次。'],
     ['portal access point changed; rescan', '接入点已变化，请刷新连接状态。'],
     ['invalid Wi-Fi password length', 'Wi-Fi 密码长度无效，请检查后重试。'],
     ['Android rejected network profile', 'Android 拒绝了网络配置，请检查 Wi-Fi 名称、安全类型和密码。'],
@@ -72,9 +78,9 @@
     ['daemon status unavailable', '服务状态不可用，请稍候刷新面板。'],
     ['daemon is not running', '模块服务未运行，请检查模块状态。'],
     ['primary band; switch it in system settings', '这是主网络的频段，面板不负责切换主网；请在系统 Wi-Fi 设置里更换主网络。'],
-    ['portal login is not currently required', '当前连接未检测到需要网页登录。'],
-    ['primary portal login is not currently required', '主 Wi-Fi 当前未检测到需要网页登录。'],
-    ['secondary portal login is not currently required', '副 Wi-Fi 当前未检测到需要网页登录。']
+    ['portal login is not currently required', '这条链路当前不在线，请刷新后重试。'],
+    ['primary portal login is not currently required', '主 Wi-Fi 当前不在线，请刷新后重试。'],
+    ['secondary portal login is not currently required', '副 Wi-Fi 当前不在线，请刷新后重试。']
   ]);
 
   const quote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
@@ -91,6 +97,18 @@
       case 'scan':
         if (!args.length) return command + ' scan';
         if (args.length === 1 && args[0] === 'fresh') return command + ' scan fresh';
+        break;
+      // 门户登录窗口归属。这里漏掉过：面板能点、模块侧也认，唯独这条白名单没放行，
+      // 点下去只得到「面板拒绝了无效参数」，用户以为系统拒绝了他（2026-12-06）。
+      case 'portal-owner':
+        if (args.length === 1 && (args[0] === 'module' || args[0] === 'system')) {
+          return command + ' portal-owner ' + args[0];
+        }
+        break;
+      // 诊断：只读，把「选网 / 系统受理 / 链路 / 门户」四段分开说。
+      // 面板在连接超时后调它，把"卡在哪一段"直接讲出来，不再靠猜。
+      case 'diagnose':
+        if (!args.length) return command + ' diagnose';
         break;
       case 'portal':
         if (args.length === 5 && sides.includes(args[0]) && args[1] === 'browser'
@@ -195,12 +213,30 @@
       || data.status === 'password_required' || data.password_required === true;
     if (action === 'connect' && passwordRequired) return { passwordRequired: true };
     // Never display raw module errors, shell arguments or stderr.
-    if (!data.ok) throw new Error(errorMessages.get(data.error) || '设备拒绝了请求。请刷新连接状态或重新扫描后重试。');
+    if (!data.ok) {
+      // 后端每一个 ok:false 都必须能被说清楚。原来不认识的错误码统一变成
+      // 「设备拒绝了请求」——用户只能说"它不让我改"，开发者只能猜（2026-12-06
+      // 就这样白查半天）。现在把码原样带出来，不认识的也知道该查什么。
+      const code = typeof data.error === 'string' ? data.error : '';
+      if (code.indexOf('internal:') === 0) {
+        throw new Error('模块内部出错（' + code + '），请重启模块后再试。');
+      }
+      throw new Error(errorMessages.get(code)
+        || ('设备拒绝了请求（' + (code || '无错误码') + '）。请把括号里这段告诉开发者。'));
+    }
     if (Number(reply.code) !== 0) throw new Error('模块命令异常结束，请刷新状态确认。');
     return data;
   }
 
   const bssidOf = (value) => typeof value === 'string' && mac.test(value) ? value.toLowerCase() : '';
+  /** 把毫秒差说成人话。只用于"这份记录多久以前"这类说明，不参与任何判断。 */
+  function humanAge(ms) {
+    const sec = Math.round(ms / 1000);
+    if (sec < 90) return sec + ' 秒';
+    const min = Math.round(sec / 60);
+    if (min < 90) return min + ' 分钟';
+    return Math.round(min / 60) + ' 小时';
+  }
   function feedback(text, error = false) {
     $('feedback').textContent = text;
     $('feedback').dataset.tone = error ? 'error' : '';
@@ -210,13 +246,19 @@
     $('device-state').dataset.tone = tone;
   }
   function controls() {
+    // 扫描进度条由 body 上的一枚标记驱动：扫描状态存在脚本里，样式表读不到，
+    // 所以每次进 controls() 同步一次。它只是个视觉提示，不承担任何判定。
+    document.body.dataset.scanning = scanning ? '1' : '0';
     // 扫描期间也禁用「刷新」：开屏首扫是静默跑的，不禁用的话用户点一下就会
     // 和正在跑的那一轮并发，设备上同时起两个扫描，谁的结果先回来都不一定。
     $('scan').disabled = busy || !ready || scanning;
+    // 诊断只读，扫描时也能问：它看的是阶段与扫描缓存，不会打断任何流程。
+    $('diagnose').disabled = busy || !ready;
     for (const el of document.querySelectorAll('[data-network-action]')) {
       el.disabled = busy || !ready || el.dataset.networkAction === 'unavailable';
     }
     $('primary-portal').disabled = busy || !ready;
+    $('portal-owner-toggle').disabled = busy || !ready;
     $('connect-password').disabled = busy || !ready;
     $('password').disabled = busy || !ready;
     $('cancel-password').disabled = busy;
@@ -241,43 +283,138 @@
 
   const portalOutcomes = new Set(['该链路已断开或已不需要登录', '已请求打开系统登录页',
     '系统未能打开登录页，请在 Android Wi-Fi 设置中尝试', '已请求打开内置门户浏览器',
-    '未能打开门户浏览器，请确认已安装独立 APK，或改用系统登录', '未能处理门户登录请求，请重试', '所选 Wi-Fi 已切换或断开，请刷新后重试']);
+    '已更新门户浏览器并打开', '该链路已断开，请刷新后重试',
+    '系统此时没有把这条链路标为待登录，请改用网页登录（内置浏览器）',
+    '未能打开门户浏览器，请确认已安装独立 APK，或改用系统登录',
+    '未能打开门户浏览器，请重启模块后再试，或改用系统登录',
+    '未能处理门户登录请求，请重试', '所选 Wi-Fi 已切换或断开，请刷新后重试']);
+  /** 门户登录交给谁。只改本地显示，真正的开关在守护+CLI 那侧（禁用/启用系统那个包）。 */
+  function renderPortalOwner(value) {
+    const mine = value === 'module';
+    portalOwner = mine ? 'module' : 'system';
+    $('portal-owner-chip').textContent = mine ? '模块窗口' : '系统窗口';
+    // 归属同时写进 dataset：文字只是标签，颜色/描边由样式表按状态决定。
+    $('portal-owner-chip').dataset.owner = portalOwner;
+    $('portal-owner-toggle').dataset.owner = portalOwner;
+    $('portal-owner-toggle').textContent = mine ? '改回系统' : '改用模块';
+    $('portal-owner-toggle').disabled = busy || !ready;
+    $('portal-owner-hint').hidden = !mine;
+    $('portal-owner-hint').textContent = mine
+      ? '需要登录时自动打开模块自带浏览器：它从密码保险箱里把账号填好，点一下登录即可。系统那个登录窗已禁用（卸载模块自动恢复）。'
+      : '';
+  }
+
+  /** 把 status.json 翻译成面板统一的链路视图。**整个面板只有这一处翻译。**
+   *
+   *  schema>=3 的文件自带 primaryLink / secondaryLink，原样用；更旧的文件
+   *  （v1.12 及以前）只有平铺键，而且从来没有写过"副链在不在、验没验证"，
+   *  只能按阶段推。这是唯一允许推断的地方——旧文件确实没这个字段，别无选择。
+   *
+   *  validated / portal 是 true / false / null 三态。null 表示"不知道"：
+   *  守护没跑时只能向系统问到 SSID，问不到验证状态。把 null 当 false
+   *  会让面板把好端端的网络说成"未联网，点此登录"。 */
+  function readLink(raw, role) {
+    const nested = raw && raw[role === 'primary' ? 'primaryLink' : 'secondaryLink'];
+    const tri = (value) => (typeof value === 'boolean' ? value : null);
+    if (nested && typeof nested === 'object') {
+      return {
+        present: nested.present === true,
+        ssid: typeof nested.ssid === 'string' ? nested.ssid : '',
+        band: String(Number.isSafeInteger(nested.band) ? nested.band : 0),
+        bssid: bssidOf(nested.bssid),
+        targetBssid: bssidOf(nested.targetBssid),
+        validated: tri(nested.validated),
+        portal: tri(nested.portal),
+        ts: Number.isSafeInteger(nested.ts) ? nested.ts : 0,
+        source: typeof nested.source === 'string' ? nested.source : 'daemon'
+      };
+    }
+    const empty = { present: false, ssid: '', band: '0', bssid: '', targetBssid: '',
+      validated: null, portal: null, ts: 0, source: 'none' };
+    if (!raw) return empty;
+    if (role === 'primary') {
+      const ssid = typeof raw.primary === 'string' ? raw.primary : '';
+      const band = Number.isSafeInteger(raw.primaryBand) ? raw.primaryBand : 0;
+      return { present: !!ssid && !!band, ssid, band: String(band),
+        bssid: bssidOf(raw.primaryBssid), targetBssid: '', ts: 0, source: 'legacy',
+        validated: raw.primaryValidated === true, portal: raw.primaryPortal === true };
+    }
+    // 旧文件里副链的 ssid/band 无论建没建成都写着，只有 state 能区分。
+    const ssid = typeof raw.ssid === 'string' ? raw.ssid : '';
+    const band = Number.isSafeInteger(raw.band) ? raw.band : 0;
+    const phase = typeof raw.state === 'string' ? raw.state : '';
+    const present = !!ssid && !!band && ['UP', 'CHECKING', 'PORTAL'].includes(phase);
+    return { present, ssid, band: String(band),
+      bssid: bssidOf(raw.secondaryBssid), targetBssid: bssidOf(raw.targetBssid), ts: 0, source: 'legacy',
+      validated: phase === 'UP' ? true : (present ? false : null),
+      portal: phase === 'PORTAL' ? true : (present ? false : null) };
+  }
+
   function renderStatus(data) {
     if (typeof data.running !== 'boolean' || !(data.status === null || (data.status && typeof data.status === 'object'))) {
       throw new Error('设备状态不完整，请更新模块后重试。');
     }
+    const raw = data.status && typeof data.status === 'object' ? data.status : {};
+    // 契约版本比面板新：字段含义可能已经变了，旧读法会把新字段解释错。
+    // 这种情况只许明说"请更新"，不许猜——猜出来的结果比空白更坏。
+    if (data.contract === 'newer') {
+      throw new Error('面板与模块版本不一致（状态结构 v' + (data.schema || '?') + '），请重新安装模块后再打开面板。');
+    }
     ready = true;
     // A fresh status snapshot supersedes connected/portal flags from an older scan.
     rows.forEach((row) => { row.connected = false; row.portal = false; row.role = ''; });
-    const raw = data.status && typeof data.status === 'object' ? data.status : {};
-    // 守护没跑时只信主网那几项：旧状态文件里的副链记录不能继续当真。
-    status = data.running ? raw : {
-      primary: raw.primary, primaryBand: raw.primaryBand, primaryBssid: raw.primaryBssid,
-      primaryPortal: raw.primaryPortal, primaryValidated: raw.primaryValidated
-    };
+    const primary = readLink(raw, 'primary');
+    const secondary = readLink(raw, 'secondary');
+    const phase = typeof raw.phase === 'string' ? raw.phase : (typeof raw.state === 'string' ? raw.state : '');
+    // 保留快照里的其余键（note / portalResult / portalTs / portalOwner），只覆盖
+    // 归一化过的那几项——原来直接 status = raw，现在换形状时最容易漏的就是它们。
+    status = Object.assign({}, raw, {
+      primary: primary.present ? primary.ssid : '',
+      primaryBand: primary.present ? primary.band : '',
+      primaryBssid: primary.bssid,
+      primaryPortal: primary.portal === true, primaryValidated: primary.validated === true,
+      state: phase, ssid: secondary.ssid, band: secondary.band
+    });
+    // 守护没跑时只信主网：旧状态文件里的副链记录不能继续当真（它可能几小时前就断了）。
+    if (!data.running) { status.state = ''; status.ssid = ''; status.band = ''; }
     const state = status;
     // "卡死"和"没启动"必须分开说：进程活着但心跳停了，重启一下就好；
     // 进程根本不在，才要去查模块有没有装上。两者都显示"服务未运行"会把人引向错的方向。
     // 两种情况下都给出「启动服务」按钮——这是用户唯一不用开终端就能恢复的路径。
     const down = !data.running;
+    // 关闭态下 status 被裁成只剩主网几项，开关状态要从原始快照读，
+    // 否则"服务停了"会把用户刚选的模块窗口显示回系统窗口。
+    renderPortalOwner((raw.portalOwner || status.portalOwner) === 'module' ? 'module' : 'system');
     $('service-hint').hidden = !down;
     if (down) {
       badge(data.stale ? '服务无响应' : '服务未运行', 'error');
+      // 守护不在时主网那几项是"最后一次记录"。多久以前记的必须说出来，
+      // 否则用户会把它当成现在的事实——这正是"改了十几版都不知道在改什么"的根源。
+      const age = data.primaryAge;
+      $('service-age').textContent = Number.isSafeInteger(age) && age >= 0
+        ? '主网信息是 ' + humanAge(age) + '前的记录。' : '';
       if (data.stale) feedback('扩展连接服务没有响应（进程还在但已停止工作），点「启动服务」即可。');
     } else {
+      $('service-age').textContent = '';
       badge('服务运行中', 'ready');
     }
+    // 链路列表直接由契约字段构造，不再从阶段名反推"验没验证"。
+    // REQUESTING 时链路还不存在，但目标接入点已定：把这一条当"协商中"放进来，
+    // 面板才分得清"我点的那条正在建"和"根本没发出去"。
+    const primaryShown = primary.present && bands.includes(primary.band);
+    const secondaryShown = (secondary.present || phase === 'REQUESTING') && bands.includes(secondary.band);
     links = [
-      { role: 'primary', ssid: state.primary, band: String(state.primaryBand),
-        bssid: bssidOf(state.primaryBssid), portal: state.primaryPortal === true, validated: state.primaryValidated === true },
-      // REQUESTING 时链路还不存在，但目标接入点已定：把这一条当"协商中"放进来，
-      // 面板才分得清"我点的那条正在建"和"根本没发出去"。
-      { role: 'secondary', ssid: state.ssid, band: String(state.band),
-        bssid: bssidOf(state.secondaryBssid || state.targetBssid || state.bssid),
-        pending: state.state === 'REQUESTING',
-        portal: state.state === 'PORTAL' || state.secondaryPortal === true, validated: state.state === 'UP' }
-    ].filter((link) => typeof link.ssid === 'string' && link.ssid && bands.includes(link.band) &&
-      (link.role === 'primary' || ['UP', 'CHECKING', 'PORTAL', 'REQUESTING'].includes(state.state)));
+      primaryShown ? {
+        role: 'primary', ssid: primary.ssid, band: primary.band, bssid: primary.bssid,
+        pending: false, portal: primary.portal === true, validated: primary.validated
+      } : null,
+      secondaryShown ? {
+        role: 'secondary', ssid: secondary.ssid, band: secondary.band,
+        bssid: secondary.bssid || secondary.targetBssid,
+        pending: phase === 'REQUESTING',
+        portal: secondary.portal === true, validated: secondary.validated
+      } : null
+    ].filter(Boolean);
     const ts = state.portalTs;
     const outcome = state.portalResult;
     lastPortalTs = Number.isSafeInteger(ts) ? ts : 0;
@@ -328,11 +465,20 @@
     return node;
   }
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  function wifiIcon() {
+  /** 信号强度分档，只用于画图标：3 满格 / 2 中 / 1 弱 / 0 未知（脱敏或不在扫描缓存里）。
+   *  分档阈值只影响观感，不参与任何连接判定——别拿它当门限用。 */
+  function signalLevel(rssi, ghost) {
+    if (ghost || !Number.isFinite(rssi)) return '0';
+    if (rssi >= -60) return '3';
+    if (rssi >= -72) return '2';
+    return '1';
+  }
+  function wifiIcon(level) {
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('class', 'net-icon');
     svg.setAttribute('aria-hidden', 'true');
+    svg.dataset.level = level || '3';
     for (const d of ['M3 9A13.4 13.4 0 0 1 21 9',
       'M6.4 12.6A8.5 8.5 0 0 1 17.6 12.6',
       'M9.4 15.6A4.3 4.3 0 0 1 14.6 15.6']) {
@@ -372,7 +518,21 @@
     const primaryChip = $('primary-chip');
     primaryChip.hidden = !hasPrimary;
     if (hasPrimary) primaryChip.textContent = bandShort[String(status.primaryBand)];
-    $('primary-portal').hidden = !(hasPrimary && status.primaryPortal === true);
+    // 主网需要登录时也必须留一个入口：选了「模块窗口」之后系统那个登录 app 是禁用的，
+    // 而这个 ROM 常常不给 CAPTIVE_PORTAL 位（只有 VALIDATED）。只认那个位的话，
+    // 主网掉认证时用户既看不到系统弹窗、也没有任何地方能点——就是「门户网页都不弹出」。
+    // 放宽到「连上但没验证」，与副链的判据一致。
+    const primaryLink = links.find((item) => item.role === 'primary');
+    const primaryNeedsLogin = !!primaryLink
+      && (primaryLink.portal === true || primaryLink.validated === false);
+    $('primary-portal').hidden = !(hasPrimary && primaryNeedsLogin);
+    // 状态点只画"确定的事实"：不知道就整个不画（删掉属性，样式表因此隐藏它），
+    // 不许把"不知道"画成"正常"——这正是上一版把好网络说成待认证的老毛病。
+    const dotState = !hasPrimary ? 'off'
+      : primaryNeedsLogin ? 'warn'
+        : primaryLink && primaryLink.validated === true ? 'ok' : '';
+    if (dotState) $('primary-dot').dataset.state = dotState;
+    else delete $('primary-dot').dataset.state;
     $('ext-title').textContent = '扩展 WLAN（' + bandNames[extBand] + '）';
 
     const list = $('list');
@@ -398,7 +558,10 @@
       hint.hidden = false;
       hint.textContent = '未检测到主 WLAN。请先在系统 Wi-Fi 设置里连上主网络，再回到这里选择扩展网络。';
     } else if (note && ['SCANNING', 'REQUESTING', 'CHECKING', 'BACKOFF', 'NO_CANDIDATE',
-      'TIMEOUT', 'FAILED', 'PORTAL', 'SCREEN_OFF', 'NEED_PASSWORD'].includes(status.state)) {
+      'TIMEOUT', 'FAILED', 'PORTAL', 'SCREEN_OFF', 'NEED_PASSWORD',
+      // 2026-12-03 新增：保护主网、等主网、模式被拒、断链收尾，都是"守护在做事但没连上"，
+      // 不把 note 透出来，用户只看到列表不动。
+      'PROTECTED', 'WAIT_PRIMARY', 'MODE_BLOCKED', 'RECONNECTING'].includes(status.state)) {
       // 守护自己知道"第几次失败、正在重试"，把这些话透出来，
       // 否则用户只看到列表不动，体感是卡死。
       hint.hidden = false;
@@ -424,11 +587,18 @@
       body.append(text('bdi', net.ssid || '隐藏网络'));
       if (bands.includes(net.band)) body.append(chip(bandShort[net.band]));
       if (portal) body.append(text('span', '门户认证中', 'net-state portal'));
-      else if (connected) body.append(text('span', link?.validated ? '已联网' : '当前连接', 'net-state'));
+      else if (connected) {
+        // validated 三态：true=已联网，false=未联网（该去登录），null=不知道。
+        // 原来写的是 !link.validated，把"不知道"也算成"未联网，点此登录"——
+        // 守护没跑时主网那半边正是"不知道"，于是好网络被说成待认证。
+        const needsLogin = !!link && link.role === 'secondary' && link.validated === false;
+        body.append(text('span', needsLogin ? '未联网，点此登录' : (link?.validated === true ? '已联网' : '当前连接'),
+          needsLogin ? 'net-state portal' : (link?.validated === true ? 'net-state ok' : 'net-state')));
+      }
       // pending 是"这一条 BSSID 已发单、系统还没回话"，比拿 status 的 ssid 猜更准。
       else if (pendingLink) body.append(text('span', '连接中', 'net-state'));
       else if (net.saved) body.append(text('span', '已保存', 'net-state'));
-      pick.append(wifiIcon(), body);
+      pick.append(wifiIcon(signalLevel(net.rssi, net.ghost)), body);
       if (!net.ghost) pick.append(text('span', '', 'chevron'));
       const item = text('li', '');
       item.append(pick);
@@ -483,8 +653,17 @@
   function select(net, pick, portal, connected, pendingNow) {
     if (busy) return;
     closePassword();
-    if (portal) return openPortal('secondary', net);
-    if (connected) { feedback('此接入点已连接。'); return; }
+    const link = linkFor(net);
+    if (portal) return openPortal(link && link.role === 'primary' ? 'primary' : 'secondary', net);
+    if (connected) {
+      // 连上 ≠ 能上网。校园网这条链路常常"已连接"但网关还在拦，而系统不一定把它标成
+      // 需要登录（验证只对默认网络做）。面板必须永远留一个主动打开登录页的出口，
+      // 否则用户看着"已连接"却上不了网，没有任何地方能点。
+      // 只在"明确知道没联网"时自动弹登录页；不知道就老实说"已连接"，别抢用户。
+      if (link && link.role === 'secondary' && link.validated === false) return openPortal('secondary', net);
+      feedback('此接入点已连接。');
+      return;
+    }
     if (pendingNow) { feedback('这条接入点正在建立链路，请稍候，别重复提交。'); return; }
     if (!net.saved && secure(net.security)) {
       passwordPrompt(net, pick);
@@ -553,10 +732,26 @@
     }
     if (reads > 0) render();
     // 三种"没等到"要分开说：读不到状态、链路起来了但没验证、系统压根没回话。
+    // 第四种（最常见）是"单子发出去了，系统没扫到那台接入点"——这件事模块自己有记录，
+    // 所以不猜：问一次 diagnose，把「卡在哪一段」原话说出来。
+    // 旧文案把责任推给接入点本身（说它不理会这次申请），实测那句是错的：系统受理了请求，
+    // 是它自己随后那两轮扫描没把该接入点带回来（2026-12-06 15:46 现场）。
+    let where = '';
+    if (reads && !matched) {
+      try {
+        const diag = await request('diagnose');
+        const seg = (diag.segments || []).find((s) => s.state === 'fail')
+          || (diag.segments || []).find((s) => s.state === 'wait');
+        if (seg) where = '卡在「' + seg.label + '」：' + seg.detail + '。';
+        else if (diag.advice) where = diag.advice + '。';
+      } catch (_) { /* 诊断本身失败不该盖住主提示 */ }
+    }
     feedback(!reads ? '暂时无法读取连接状态，请刷新后确认结果。'
       : matched ? '已连接到所选接入点；在等待时间内未检测到网页认证提示。请刷新状态。'
-        : sawPending ? '请求已交给系统，但 40 秒内没有建成第二条链路。多半是这个接入点没接受请求，换同频段的另一个接入点通常几秒就成。'
-          : '请求已提交，但状态里一直没出现这条链路。请先刷新状态；若仍没有，说明扩展连接服务没在跑。', true);
+        : sawPending ? '请求已交给系统，但 40 秒内没有建成第二条链路。'
+            + (where || '多半是发单时那台接入点系统扫不到；换同频段的另一台，通常几秒就成。')
+          : '请求已提交，但状态里一直没出现这条链路。'
+            + (where || '请先刷新状态；若仍没有，说明扩展连接服务没在跑。'), true);
   }
   function submitPassword() {
     if (busy || !pending) return;
@@ -647,6 +842,31 @@
     }
     loadScan();
   }
+  /** 「诊断」：把四段结论一次说清——选网 / 系统受理 / 链路 / 门户。
+   *  这不是给开发者看的日志，是回答用户唯一那个问题：「现在卡在哪」。
+   *  内容全部来自模块自己记下的阶段（stage/stageWhy）和此刻的扫描缓存，
+   *  不做推断；判不出来的段位会明说「不知道」，不会编一个原因。 */
+  async function diagnoseNow() {
+    const btn = $('diagnose');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    feedback('正在诊断…');
+    try {
+      const diag = await request('diagnose', [], 30000);
+      const rows = Array.isArray(diag.segments) ? diag.segments : [];
+      if (!rows.length) { feedback('诊断没有返回内容，请更新模块后再试。', true); return; }
+      const mark = (state) => state === 'ok' ? '✓' : state === 'fail' ? '✗'
+        : state === 'warn' ? '!' : '…';
+      const text = rows.map((s) => mark(s.state) + ' ' + s.label + '：' + s.detail).join('　');
+      feedback(text + (diag.advice ? '　→ ' + diag.advice : ''), diag.verdict !== 'online');
+    } catch (error) {
+      feedback(error.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+
   /** 「启动服务」。只在守护确实没跑时才出现，是一次人工修复动作，不是看门狗。
    *  接口回 ok 只代表"重启动作已提交"，app_process 起来还要一两秒，所以必须自己轮询；
    *  轮询期间不重绘，成功后才整体刷新一次，避免列表被反复清空。 */
@@ -681,7 +901,40 @@
   }
 
   $('scan').addEventListener('click', scan);
+  $('diagnose').addEventListener('click', diagnoseNow);
   $('start-service').addEventListener('click', startService);
+  /* 设置面板：门户登录这类「定一次就不动」的选项都收在这里，主界面只留状态。
+     打开/关闭只改本地 DOM，不发任何命令——真正的开关仍在下面那个按钮上。 */
+  const settingsLayer = $('settings-layer');
+  function openSettings() {
+    settingsLayer.hidden = false;
+    document.body.dataset.settings = '1';
+    // 焦点移进浮层，读屏和实体键盘都不会还停在被挡住的列表上。
+    $('settings-close').focus();
+  }
+  function closeSettings() {
+    if (settingsLayer.hidden) return;
+    settingsLayer.hidden = true;
+    delete document.body.dataset.settings;
+    $('settings-open').focus();
+  }
+  $('settings-open').addEventListener('click', openSettings);
+  $('settings-close').addEventListener('click', closeSettings);
+  $('settings-scrim').addEventListener('click', closeSettings);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !settingsLayer.hidden) closeSettings();
+  });
+  /** 切换门户登录窗口。这一步会真的禁用/启用系统那个包，所以先告诉用户代价。 */
+  $('portal-owner-toggle').addEventListener('click', () => {
+    operate('正在切换门户登录窗口…', async () => {
+      const next = portalOwner === 'module' ? 'system' : 'module';
+      const data = await request('portal-owner', [next]);
+      renderPortalOwner(data.owner === 'module' ? 'module' : 'system');
+      feedback(next === 'module'
+        ? '已改用模块登录窗口：系统那个登录窗已禁用，下次需要登录会自动打开模块浏览器，账号会预先填好。'
+        : '已改回系统登录窗口，系统那个 app 已恢复。');
+    });
+  });
   $('primary-portal').addEventListener('click', () => {
     const link = links.find((item) => item.role === 'primary');
     if (link) openPortal('primary', link);

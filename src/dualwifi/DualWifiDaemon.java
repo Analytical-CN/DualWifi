@@ -44,6 +44,32 @@ public final class DualWifiDaemon {
   // 放到 /data/adb 下，模块版本怎么换都不动它；卸载由 uninstall.sh 清理。
   private static final String STATE_DIR = "/data/adb/dualwifi";
 
+  /**
+   * status.json 的结构版本。改任何字段语义都必须 +1，并在 `文档/状态契约.md` 里同步。
+   *
+   * 为什么要有版本号：2026-12-06 之前，面板靠 `state == 'UP'` 推"已联网"、
+   * 靠 `state == 'PORTAL'` 推"需要登录"。守护其实一直知道自己是不是已联网
+   * （`validated` 字段）、需不需要登录（`portalNeeded`），但没写出来，
+   * 于是面板只能从阶段名反推。同一条事实在两个地方各算一次，只要有一处改动
+   * 不同步，面板就开始说谎——当天的"面板说两条实际一条"就是这么来的。
+   *
+   * 现在契约是：**守护把已经知道的事实原样写下来，读方不许推断**。
+   */
+  private static final int SCHEMA = 3;
+
+  // ---- 门户登录由谁处理（/data/adb/dualwifi/portal-owner，由面板写）----
+  // system = 系统那个登录窗（默认）；module = 模块自带浏览器。
+  // 模块浏览器会从保险箱里把账号密码直接填进表单，系统那个在 ZUXOS 上每次都要手打。
+  // 选 module 时会禁掉 com.android.captiveportallogin——不禁的话系统照样自己弹窗，
+  // 两个窗口抢前台，用户最后还是落在记不住密码的那个里。禁用单包、可逆。
+  private static final File PORTAL_OWNER_FILE = new File(STATE_DIR, "portal-owner");
+  private static final String CAPTIVE_PKG = "com.android.captiveportallogin";
+  private static volatile String portalOwner = "system";
+  /** 已经为哪一条链路自动开过登录页（role:handle）。用户关掉窗口后不再纠缠，
+   *  直到这条链路断开重连。 */
+  private static volatile String autoPortalDoneFor = "";
+  private static volatile long lastAutoPortalAt = 0;
+
   // 内置规则（不对外开放，避免两份真源）：
   // 频段: 1=2.4G, 2=5G；RSSI 门槛从 config 由 shell 传入系统属性，读不到用默认。
   private static final int BAND_2G = 1;
@@ -53,6 +79,15 @@ public final class DualWifiDaemon {
   // 点选过的接入点只加这么多 dB 权重，不做绝对第一：实测点选的那条会衰减、甚至时有时无，
   // 绝对优先会拿 -73 的发单白等 25 秒超时，而同一 SSID、同一频段、-59 的那条要等冷却结束才轮上。
   private static final int PINNED_BONUS_DB = 8;
+  // 候选的「新鲜度上限」：超过这么久的扫描结果不许拿来发单。
+  // 判据来自现场：系统受理申请后只用它自己那轮扫描的结果选候选，缓存里留着的旧条目
+  // 一概不算。2026-12-06 16:24 发单 43:e3(-63)，模块是从缓存里读到的它，
+  // 系统随后两轮扫描（16:25:18 / 16:25:38）都没带回这台 → "No secondary cmm candidate"
+  // → 白等满 45 秒；而 16:26 同一台机器的 3b:e3(-79) 31 秒就建成了，区别只是
+  // 系统那次扫描扫到了它。所以"这条多久之前扫到的"是必须看的，不是形容词。
+  // 取 60 秒 = 系统扫描周期(20s) × 3：三轮都没再出现，基本等于已经扫不到。
+  // age 读不到（老机型恒为 >1000.0）记 -1，不当陈旧——否则从"选错"变成"完全不选"。
+  private static final long SCAN_TTL_PICK_MS = 60000L;
   private static final long SCAN_MS = readIntConf("DUALWIFI_SCAN_INTERVAL", 20) * 1000L;
   private static final boolean NOTIFY = "1".equals(readConf("DUALWIFI_NOTIFY", "1"));
   // 建链等待上限 45 秒——等的不是"协商"，是"系统扫够两轮"。
@@ -121,6 +156,20 @@ public final class DualWifiDaemon {
   private static int capsGoneRounds = 0;
   private static final int CAPS_GONE_ROUNDS = 2;
   private static final long CAPS_GRACE_MS = 20000L;
+  /** 副链连上后多久还没通过验证，就当成"网关可能在拦"，主动打开登录页。
+   *
+   *  这条判据用的是"连上多久还没验证"这个事实，不是能力位：本机的
+   *  NET_CAPABILITY_CAPTIVE_PORTAL 来得晚、留得短，等它就是干等。
+   *
+   *  2026-12-07 用 dumpsys connectivity 修正了原来的结论（之前写的是
+   *  "多链路工厂从来不给副链打 CAPTIVE_PORTAL"）：两条链路都有
+   *  firstCaptivePortalDetected，而 firstValidated 比它晚 **605 / 606 秒**。
+   *  也就是说系统判了 captive 之后，要等退避周期（实测 600 秒）才重验一次。
+   *  这段时间网关可能早就放行了，面板却只能照实说"需要登录"，
+   *  用户于是反复点登录、窗口每次闪一下。配套处理见 askSystemToRecheck()。 */
+  private static final long PORTAL_GUESS_MS = 10000L;
+  /** 请系统重测的最小间隔。sampleStatus 每 2 秒一轮，不节流就成了连续轰炸。 */
+  private static final long RECHECK_MIN_GAP_MS = 15000L;
   private static final AtomicReference<ConnectivityManager.NetworkCallback> heldCb =
       new AtomicReference<ConnectivityManager.NetworkCallback>();
   private static final AtomicReference<String> currentSsid = new AtomicReference<String>("");
@@ -128,14 +177,51 @@ public final class DualWifiDaemon {
   // 门户登录会过期：过期时链路对象还在，只是 capability 从 VALIDATED 变成 CAPTIVE_PORTAL。
   private static final AtomicBoolean portalNeeded = new AtomicBoolean(false);
   private static final AtomicBoolean requesting = new AtomicBoolean(false);
+  /** 上次请系统重测的时刻 + 是否已有一轮在跑。两个都要，前者节流、后者防并发。 */
+  private static volatile long lastRecheckAt = 0;
+  private static final AtomicBoolean rechecking = new AtomicBoolean(false);
+
+  /** 副链现在卡在哪一段——给人和面板看的，不参与任何分支判断。
+   *
+   *  `lastState` 是状态机的状态名（UP / NO_CANDIDATE / BACKOFF …），它服务代码逻辑，
+   *  同一个 lastState 可能对应完全不同的处境；而用户问的是「到底哪一段出了问题」，
+   *  那是四个问题：① 有没有选出目标接入点 ② 系统受理并扫到候选了吗
+   *  ③ 链路通了、验证过了吗 ④ 门户网页弹出来了吗。
+   *  所以单独一路记录，四个值一一对应，`stageWhy` 里写当时的证据。
+   *
+   *  这不是又一份状态：它不从别的字段反推，由产生事实的那一步直接写入。 */
+  private static volatile String stage = "IDLE";
+  private static volatile long stageSince = 0;
+  private static volatile String stageWhy = "";
+  /** 主网"需要登录"事件计数。它只用来给自动弹窗做去重键：
+   *  主网的 Network 句柄长期不变，按句柄去重会让第二次掉认证永远不弹。 */
+  private static volatile int primaryPortalEpoch = 0;
+
+  private static void setStage(String s, String why) {
+    if (!s.equals(stage)) {
+      stage = s;
+      stageSince = System.currentTimeMillis();
+    }
+    stageWhy = why;
+  }
   // 成功提醒去重：一次建链只提醒一次；断开后清掉，下次重连再提醒。
   private static final AtomicBoolean upNotified = new AtomicBoolean(false);
-  // wificond 僵死自愈：扫描缓存全是 >1000s 时说明扫描服务卡死，杀掉让它自启。
-  private static long lastWificondKill = 0;
+  // wificond 僵死判据：扫描缓存全是 >1000s。
+  // 扫描缓存"救一次"的最小间隔。救 = 请求一次重扫，不是杀进程：
+  // 早先这里是 kill wificond，实测会连 Wi-Fi 一起关掉（见 healScanIfStale）。
+  private static long lastHealAt = 0;
+  private static final long HEAL_COOLDOWN_MS = 10 * 60 * 1000L;
   private static String primarySsid = "", primaryBssid = "", secondaryBssid = "";
+  /** 主网身份最后一次被成功读到的时刻（毫秒）。主网几小时不变是正常的，
+   *  所以这里记的是"确认时间"而不是"变化时间"——读到了就是又确认了一次。
+   *  读方（面板/CLI）用它判断主网那一半信息是不是已经过期，不许拿整个文件的
+   *  ts 当主网的新鲜度：副链每轮都在写，主网可能十分钟前就没读到了。 */
+  private static volatile long primarySeenAt = 0;
   // 已发单、系统还没回话的目标接入点。面板要能在"协商中"这一段时间里认出
   // "我等的是不是你点的那一条"，否则只能看到一个查不到任何东西的状态文件。
   private static String targetBssid = "";
+  /** 上一次为「申请点 ≠ 实际连上的接入点」打过日志时的那张申请单，避免每条 capability 回调都刷一遍。 */
+  private static String lastMismatchLogged = "";
   private static int primaryBand = 0;
   private static int failStreak = 0;
   // 接入点冷却必须分两种，混成一个就会自己把自己锁死：
@@ -166,6 +252,31 @@ public final class DualWifiDaemon {
   private static long lastScanAt = 0;
   // 上次常规节奏跑 cycle 的时刻，用于让"亮屏立刻重连"不要在定时器刚跑完后重复排一次。
   private static long lastTickCycleAt = 0;
+  // ---- 主网保护（2026-12-03）----
+  // requestNetwork 带的是 WifiNetworkSpecifier。只要多链路工厂没接这张单（mode 被系统复位、
+  // 工厂刚重启、形状判定临时不满足），它就会落到普通 WifiNetworkFactory 手里——那条路径的
+  // 语义是"把 STA 切到你要的网络"，系统会先拆掉当前主网再去连目标。用户看到的就是
+  // "WiFi 自己关了 / 主网掉了"，而且正好发生在自动重连前后。
+  // 我们没法保证百分百不溅出去，能做的是立刻认出来并停手：
+  //   发单后 30 秒内主网 SSID 变了，或主网变成了我们申请的那个 SSID+频段 → 判定溅出，
+  //   5 分钟内不再发单（已建成的副链照旧保持），并发一条通知说明原因。
+  private static long lastRequestAt = 0;
+  private static String reqPrimarySsid = "";
+  private static String reqTargetSsid = "";
+  private static String reqTargetBssid = "";
+  private static int reqTargetBand = 0;
+  private static long protectUntil = 0;
+  private static final long PROTECT_MS = 5 * 60 * 1000L;
+  private static final long SPILL_WINDOW_MS = 30000L;
+  // 模式重写保护：写完一次至少等 90 秒；连续 3 次没让运行时变成 2 就不再写。
+  // 反复 0→2 本身会把系统的多链路状态刷乱，而每次写都会把正在协商的申请单静默吞掉。
+  private static long lastModeRewriteAt = 0;
+  private static int modeRewriteFails = 0;
+  private static final long MODE_REWRITE_MIN_INTERVAL_MS = 90000L;
+  private static final int MODE_REWRITE_MAX_FAILS = 3;
+  // 副链刚掉时的短暂等待：那一刻系统正在拆旧接口，立刻发单最容易溅到普通工厂。
+  private static long lastLostAt = 0;
+  private static final long LOST_GRACE_MS = 5000L;
   // 候选池：扫描是采样不是快照，单轮结果必然残缺（见 readScanResults 里的说明）。
   // 扫到过就记住，超过 TTL 没再出现才淘汰，选网一律从池里取。
   private static final Map<String, Scan> pool = new HashMap<String, Scan>();
@@ -190,6 +301,9 @@ public final class DualWifiDaemon {
       power = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
       holdWifiLock();
       registerScreenOn(ctx);
+      refreshPortalOwner();
+      enforcePortalOwner();
+      retireLegacyNotifications();
       handler.post(checkPortal);
       log("daemon start uid=" + android.os.Process.myUid()
           + " minRssi=" + MIN_RSSI + " scanMs=" + SCAN_MS + " notify=" + NOTIFY
@@ -233,6 +347,9 @@ public final class DualWifiDaemon {
         @Override public void onReceive(Context c, android.content.Intent intent) {
           failStreak = 0;          // 休眠期间的失败不算数，立刻解除退避
           lastFailAt = 0;
+          // 亮屏是唯一能确认"用户在场"的时刻，模式重写的失败计数在这里归零重来：
+          // 系统可能只是当时没接受，不该因为那几次就把这一整段会话判死。
+          modeRewriteFails = 0;
           // 注册监听时系统可能立刻回放一次亮屏，和常规定时器撞在 1 秒内，
           // 结果是同一个周期连跑两遍、连排两张申请单。刚跑过就不要再排。
           long now = android.os.SystemClock.elapsedRealtime();
@@ -325,10 +442,12 @@ public final class DualWifiDaemon {
     currentBand.set(0);
     secondaryBssid = "";
     targetBssid = "";
+    autoPortalDoneFor = "";
     portalNeeded.set(false);
     upNotified.set(false);
     validated = false;
     requesting.set(false);
+    setStage("SEARCHING", "");
   }
 
   /** 副链没了的统一收尾：回调报 onLost 和"巡检发现系统已经不认它"都走这里。
@@ -337,9 +456,10 @@ public final class DualWifiDaemon {
    *  heldCb 还指向它，于是又判一次丢失、再弹一次"已断开"，用户看到的就是反复。 */
   private static void markLost(String why) {
     releaseCurrent();
+    lastLostAt = android.os.SystemClock.elapsedRealtime();
     log("link lost: " + why);
     // 通知栏里那条"已连接"必须跟着改口，否则断链后它还会骗人说两条都在。
-    notifyOnce("dualwifi_up", "双WiFi已断开", "第二条链路已断开，正在自动重连");
+    notifyOnce("lost", "双WiFi已断开", "第二条链路已断开，正在自动重连");
     writeStatus("LOST", "", 0, "");
   }
 
@@ -368,15 +488,32 @@ public final class DualWifiDaemon {
     }
     capsGoneRounds = 0;
     validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    // 还没通过验证：看一眼网关是不是其实已经放行，是的话请系统立刻重测一次。
+    // 不这么做就得等 NetworkMonitor 的退避周期（本机实测 600 秒），
+    // 那段时间面板只能说"需要登录"，用户就会反复点登录、每次窗口闪一下。
+    if (!validated) askSystemToRecheck(link);
     if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
       portalNeeded.set(true);
+      setStage("PORTAL", currentSsid.get() + " 的网关要求网页登录");
       writeStatus("PORTAL", currentSsid.get(), currentBand.get(), "second link needs portal login");
     } else if (portalNeeded.get() && !validated) {
       // Keep a known captive session stable while Android capabilities are temporarily incomplete.
+      setStage("PORTAL", currentSsid.get() + " 的网关要求网页登录");
       writeStatus("PORTAL", currentSsid.get(), currentBand.get(), "second link needs portal login");
     } else {
       portalNeeded.set(false);
       writeStatus(validated ? "UP" : "CHECKING", currentSsid.get(), currentBand.get(), "");
+      setStage(validated ? "ONLINE" : "CONNECTED",
+          validated ? "" : currentSsid.get() + " 已连上，系统还没验证通过");
+      // 副链连上了、系统也跑过验证，却一直没通过 —— 那就是有东西在拦。
+      // 这个 ROM 不给副链打 CAPTIVE_PORTAL（见 PORTAL_GUESS_MS 的注释），等那个位
+      // 就是永远不弹；这里改成按「连上多久还没验证」这个事实来触发，由浏览器里的
+      // 探测回答「是哪一页」。autoOpenPortal 自带三道闸（每条链路一次 / 60 秒窗口 /
+      // 非模块接管不动），不会变成反复弹窗。
+      if (!validated && secondaryUpAt > 0
+          && android.os.SystemClock.elapsedRealtime() - secondaryUpAt > PORTAL_GUESS_MS) {
+        autoOpenPortal("secondary", link);
+      }
     }
   }
 
@@ -384,13 +521,37 @@ public final class DualWifiDaemon {
   private static void ensureTarget() {
     // 一次申请未出结果前不要重复发单；超时由 request() 自己撤回。
     if (requesting.get()) return;
+    long guardNow = android.os.SystemClock.elapsedRealtime();
+    // 只断了不到 5 秒：系统还在拆旧接口，这时候发单最容易被普通工厂接走、顺手把主网也换了。
+    if (lastLostAt > 0 && guardNow - lastLostAt < LOST_GRACE_MS) {
+      writeStatus("RECONNECTING", "", 0, "链路刚断开，等系统收尾后再重连");
+      scheduleCycle(LOST_GRACE_MS);
+      return;
+    }
+    // 上一次发单把主网带走了：这段时间一条单都不发，宁可不建副链。
+    if (protectUntil > guardNow) {
+      long minutes = (protectUntil - guardNow) / 60000L + 1;
+      writeStatus("PROTECTED", "", 0, "为保护主网络，已暂停建链约 " + minutes + " 分钟");
+      scheduleCycle(30000);
+      return;
+    }
     // 模式位先摆正，跟屏幕亮不亮无关：重启后它复位成 0，摆正要真的走一遍 0→2 再等 5 秒。
     // 等到亮屏时才做，用户拿起手机看到的就是"亮屏后还要干等十几秒才连上"——
     // 开机时屏幕本来就是灭的，等于每次都白等。息屏这里只是摆正模式位，不发任何建链请求。
     // （下面发单前还会再确认一次：中间隔着扫描，模式可能被 Wi-Fi 关开或别的东西复位。）
     final int bootMode = systemMode();
     if (bootMode >= 0 && bootMode != TARGET_MODE) {
-      log("system mode=" + bootMode + " ≠ " + TARGET_MODE + " → rewrite, retry after settle");
+      if (modeRewriteFails >= MODE_REWRITE_MAX_FAILS) {
+        // 连写三次运行时还是不是 2：停手。继续 0→2 只会把系统的多链路状态越搅越乱，
+        // 而每一次写都可能把已经建好的链路和正在协商的申请单一起吞掉。
+        log("mode still " + bootMode + " after " + modeRewriteFails + " rewrites → stop rewriting");
+        writeStatus("MODE_BLOCKED", "", 0, "系统未接受双链路模式，稍后自动重试");
+        scheduleCycle(60000);
+        return;
+      }
+      modeRewriteFails++;
+      log("system mode=" + bootMode + " ≠ " + TARGET_MODE
+          + " → rewrite (attempt " + modeRewriteFails + ")");
       rewriteMode();
       return;
     }
@@ -414,7 +575,7 @@ public final class DualWifiDaemon {
     if (lastScanAt > 0 && now - lastScanAt < 6000) return;
     Saved saved = readSavedNetworks();
     Map<String, Scan> scan = readScanResults();// cmd wifi list-scan-results（顺带更新 scanAllStale）
-    healWificondIfStale();                    // 扫描缓存全 >1000s 说明 wificond 卡死，自愈
+    healScanIfStale();                        // 扫描缓存长时间没更新 → 只请求重扫，绝不杀进程
     log("cycle saved=" + saved.ssids.size() + " scan=" + scan.size()
         + " primary=" + primarySsid + "/" + primaryBand + " secondary=-");
 
@@ -444,10 +605,13 @@ public final class DualWifiDaemon {
           + " → use complementary band " + wantBand + " and drop pinned bssid");
       pinnedBssid = "";
     }
+    setStage("SEARCHING", "在 " + bandName(wantBand) + " 里找 "
+        + (secondPref.ssid.isEmpty() ? "已保存网络" : secondPref.ssid) + " 的接入点");
     final Candidate best = pick(saved, scan, wantBand, pinnedBssid);
     if (best == null) {
       if (pickBlockedByCooldown) {
         // 这一轮没得连（唯一候选刚失败），不用每 6 秒去读一次缓存，等冷却快过去再试。
+        setStage("SEARCHING", bandName(wantBand) + " 的候选刚失败过，正在等它冷却");
         writeStatus("BACKOFF", "", 0, "接入点刚失败，冷却后再试");
         scheduleCycle(15000);
         return;
@@ -457,10 +621,27 @@ public final class DualWifiDaemon {
       // 扫描与多链路模式无关（mode=2 下实测一次扫描 2.4G/5G 同时返回），
       // 这里不降 mode：频繁改模式会让系统内部状态刷新不过来、把申请单静默吞掉。
       boolean seenRecently = poolHasBand(wantBand, saved);
-      if (now - lastScanAt > 15000) {
+      // 这两句话必须分开说：一个是"扫描器采样漏了，再等一会"，一个是
+      // "这个频段上现在真的没有这个网络"——后者用户该做的是换个网络，
+      // 一直等下去不会有结果。2026-12-06 16:01 实测就是这样：2.4G 上只剩
+      // 「沧澜龙的gtpro」，WHUT-DORM 的 47:a3 整轮都不在，而此时面板若只说
+      // "正在扫描"，用户会以为是模块坏了。
+      String want = secondPref.ssid.isEmpty() ? "已保存网络" : secondPref.ssid;
+      setStage("SEARCHING", seenRecently
+          ? "最近一分钟扫到过 " + bandName(wantBand) + " 的 " + want + "，这一轮采样漏了，正在重扫"
+          : "最近一分钟内 " + bandName(wantBand) + " 频段上没有 " + want + " 的信号");
+      // 「这一轮有什么、目标最后一次扫到是多久前」只算一次，扫描与没候选两条路径共用同一句。
+      // 原来扫描那条写的是"正在扫描，稍后自动连接"，比没候选那条还含糊——
+      // 用户看到的正是"一直在扫描"，却不知道目标已经几十秒没被扫到了。
+      BandReport rep = bandReport(scan, wantBand, saved, secondPref.bssid);
+      boolean autoMode = secondPref.bssid.isEmpty() || !rep.pinnedSeen;
+      String note = noCandidateNote(rep, wantBand, newestSavedAgeMs(scan, wantBand, saved));
+      // 30 秒一次，不是 15 秒：双接口同时在线时全信道扫描抢不到射频，扫一次必被驱动掐断
+      // （error -7），扫得越勤越容易让主网的连接跟着抖。少扫一次的代价只是晚建十几秒。
+      if (now - lastScanAt > 30000) {
         lastScanAt = now;
         runCmd("cmd wifi start-scan");
-        writeStatus("SCANNING", "", 0, "正在扫描 " + bandName(wantBand) + "，稍后自动连接");
+        writeStatus("SCANNING", "", 0, note);
         log("scan for band " + wantBand + (seenRecently ? " (missed in this sample)" : " (nothing seen)"));
         scheduleCycle(6000);
         return;
@@ -470,15 +651,11 @@ public final class DualWifiDaemon {
         failStreak++;
         lastFailAt = now;
       }
-      boolean autoMode = secondPref.bssid.isEmpty();
-      BandReport rep = bandReport(scan, wantBand, saved, secondPref.bssid);
       // 只有"用户点的那条还在扫描结果里"才算他明确在等它。它已经扫不到了还继续说
       // "所选接入点信号不足"，用户就永远不知道旁边还有一条能用的——
       // 2026-11-29 02:16 实测：偏好里钉着 43:e3（早已扫不到），而 -59 的 a3 就在旁边，
       // 面板却只说"信号不足"。扫不到就退回自动口径，把"附近有什么"说出来。
-      if (!rep.pinnedSeen) autoMode = true;
-      writeStatus("NO_CANDIDATE", "", 0, autoMode
-          ? noCandidateNote(rep, wantBand) : "所选接入点当前信号不足，已暂停重试");
+      writeStatus("NO_CANDIDATE", "", 0, autoMode ? note : "所选接入点当前信号不足，已暂停重试");
       if (autoMode) maybeHintUsable(rep, wantBand);
       return;
     }
@@ -522,6 +699,7 @@ public final class DualWifiDaemon {
     final int sysMode = systemMode();
     if (sysMode >= 0 && sysMode != TARGET_MODE) {
       // 直接把 2 再写一遍系统不刷新（实测），必须真的走一遍 0→2 才生效。
+      modeRewriteFails++;
       log("system mode=" + sysMode + " ≠ " + TARGET_MODE + " → rewrite, retry after settle");
       // 不在这里排下一轮：rewriteMode 要先把 0 写下去、等 5 秒、再写 2，
       // 从"发现不是 2"算 7 秒等于写完后只等 2 秒就发单——系统还没刷新，单被静默吞掉
@@ -532,6 +710,15 @@ public final class DualWifiDaemon {
     // sysMode=-1 = 没读到。没读到不等于不是 2：不能据此去重写模式，
     // 那会变成"读失败 → 反复 0→2 → 申请单被吞"的死循环（实测发生过）。直接发单。
     if (sysMode < 0) log("system mode unreadable, proceed with request");
+    // 没有主网时绝不发单：requestNetwork 的语义是"给我一个满足条件的网络"，
+    // 在没有任何 Wi-Fi 主链路的情况下，系统会把申请目标直接升成主网——
+    // 用户随后在系统设置里连自己的网，看到的就是"连上又掉"的拉锯。
+    if (primaryNetwork == null) {
+      log("no primary wifi network resolved → wait, skip request (band=" + wantBand + ")");
+      writeStatus("WAIT_PRIMARY", "", 0, "主网未连接，先不建副链，等主网回来");
+      scheduleCycle(10000);
+      return;
+    }
     log("sta settle " + STA_READY_MS + "ms before request bssid=" + best.bssid);
     handler.postDelayed(new Runnable() {
       @Override public void run() {
@@ -554,10 +741,24 @@ public final class DualWifiDaemon {
    *  形状由 MultiInternetWifiNetworkFactory.isWifiMultiInternetRequest 决定，缺一项就退回普通工厂被拒。 */
   private static void request(final Candidate c, final int mode) {
     releaseCurrent(); // 先撤掉旧的（若有），一次只持有一张申请单
+    // 记下发单时刻与当时的主网：detectPrimarySpill() 靠这两个值判断这张单有没有
+    // 溅到普通工厂、把主网换掉。
+    lastRequestAt = android.os.SystemClock.elapsedRealtime();
+    reqPrimarySsid = primarySsid;
+    reqTargetSsid = c.ssid;
+    reqTargetBssid = c.bssid;
+    reqTargetBand = c.band;
+    lastMismatchLogged = "";
     try {
       WifiNetworkSpecifier.Builder b = new WifiNetworkSpecifier.Builder();
       b.setSsid(c.ssid);
       b.setBand(c.band);
+      // 2026-12-06 又试过一次"同 SSID 时不 pin 接入点"，结论是**不许**：
+      // 多网工厂（mode 2）会把 specifier 里的 SSID 一起忽略，选网只看"与主网不同频段 + 打分"。
+      // 实测请求 WHUT-DORM/2.4G，系统连了信号更强的「沧澜龙的gtpro」，3 秒"成功"但连错了网。
+      // 所以 BSSID 必须钉死——它是唯一让系统只在这个接入点上选网的手段。
+      // 代价（已知，接受）：目标 AP 必须出现在系统自己的扫描结果里，否则这张单无人接，
+      // 只能等满超时再换下一个接入点重试。见 request timeout 那段。
       if (!"1".equals(readProp("persist.cf.nobssid", ""))) {
         b.setBssid(MacAddress.fromString(c.bssid));
       }
@@ -587,6 +788,11 @@ public final class DualWifiDaemon {
           .setNetworkSpecifier(spec)
           .build();
       log("request spec=" + spec);
+      // 第②段开始：单子交给系统了，等它扫到候选并关联。
+      // 把"这条扫描结果多旧"写进阶段说明：超时的时候这一项直接回答
+      // "是发出去的单没人接，还是我发的时候它就已经扫不到了"。
+      setStage("REQUESTED", c.ssid + " " + c.bssid + " " + c.rssi + "dBm"
+          + (c.ageMs >= 0 ? "（" + (c.ageMs / 1000) + " 秒前扫到）" : "（扫描时间未知）"));
 
       final ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback(
           ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO) {
@@ -603,11 +809,24 @@ public final class DualWifiDaemon {
           markBssidFailed(c.bssid);
           failStreak++;
           lastFailAt = android.os.SystemClock.elapsedRealtime();
+          setStage("BLOCKED", "系统判定没有任何工厂能满足这张单（形状或权限不对）");
           writeStatus("FAILED", c.ssid, c.band, "系统拒绝了这次申请，稍后换个接入点重试");
         }
 
         @Override public void onAvailable(final Network n) {
           if (heldCb.get() != this) return;
+          // 系统把**主网本身**当"满足条件的网络"直接回给我们。requestNetwork 的语义就是
+          // "给我一个满足条件的网络"，主网自己当然满足。判"有没有第二个 wlan 接口"还不够：
+          // 双链路期间 wlan1 本来就在，拿主网对象当副链会让面板显示两条、实际只有一条。
+          if (n.equals(primaryNetwork)) {
+            log("onAvailable is the primary network → reject");
+            releaseCurrent();
+            markBssidFailed(c.bssid);
+            failStreak++;
+            lastFailAt = android.os.SystemClock.elapsedRealtime();
+            writeStatus("FAILED", "", 0, "系统返回的是主网络，未建立第二条链路");
+            return;
+          }
           // 假成功：requestNetwork 的语义是"给我一个满足条件的网络"，已有网络满足时
           // 立刻回调，一条新链路都不会建（实测请求与主网同频段时 86ms 就返回，
           // 而 ip addr 里仍然只有一个 wlan）。不校验接口就报"已连接"，
@@ -625,6 +844,8 @@ public final class DualWifiDaemon {
             return;
           }
           log("onAvailable " + n + " ssid=" + c.ssid);
+          // 第③段：链路通了，接下来是"系统验证 + 门户"。这两件事在 caps 回调里分开记。
+          setStage("CONNECTED", c.ssid + " " + c.bssid + " → 等系统验证");
           secondary.set(n);
           // 记下建成时刻：sampleStatus 判断"系统已经不认识这个句柄"时，
           // 刚建成的头 20 秒能力还没就绪，不能当成断链误杀。
@@ -636,6 +857,8 @@ public final class DualWifiDaemon {
           requesting.set(false);
           targetBssid = "";
           failStreak = 0;
+          modeRewriteFails = 0;       // 模式是好的，别把之前的失败记在它头上
+          lastRequestAt = 0;          // 真建成了，这张单没有溅出去，别再拿它当嫌疑
           credentialBlockRound = 0;   // 建起来了就说明凭据没问题，别再拿旧结论拦下一次
           clearBssidMarks(c.bssid);   // 之前那些"错过/失败"的账一笔勾销，别拿旧账挡下一次
           writeStatus("CHECKING", c.ssid, c.band, "");
@@ -650,20 +873,56 @@ public final class DualWifiDaemon {
           if (heldCb.get() != this || !n.equals(secondary.get())) return;
           if (nc != null && nc.getTransportInfo() instanceof WifiInfo) {
             WifiInfo actual = (WifiInfo) nc.getTransportInfo();
+            // 系统可能无视 specifier 里的 SSID（2026-12-06 实测：请求 WHUT-DORM，
+            // 系统给了打分更高的「沧澜龙的gtpro」）。不校验就会把"连错网络"当成"建成副链"：
+            // 面板显示两条链路，实际连的根本不是用户要的那个。
+            // 空串和 <unknown ssid> 是系统脱敏，不能当证据，只在拿到明确值时才否决。
+            String actualSsid = displaySsid(actual.getSSID());
+            if (!actualSsid.isEmpty() && !actualSsid.startsWith("<")
+                && !actualSsid.equals(c.ssid)) {
+              log("WRONG SSID: requested " + c.ssid + " actual " + actualSsid + " → release");
+              markBssidFailed(c.bssid);
+              failStreak++;
+              lastFailAt = android.os.SystemClock.elapsedRealtime();
+              writeStatus("FAILED", "", 0, "系统连到了别的网络，正在重试");
+              handler.post(new Runnable() {
+                @Override public void run() {
+                  if (n.equals(secondary.get())) releaseCurrent();
+                }
+              });
+              return;
+            }
             secondaryBssid = actualBssid(actual);
             if (!secondaryBssid.isEmpty()) {
               currentSsid.set(displaySsid(actual.getSSID()));
               currentBand.set(frequencyBand(actual.getFrequency()));
+            }
+            // 申请时 pin 了具体接入点，但多链路工厂并不总按它过滤。2026-12-04 实测：
+            // 请求 c4:69:f0:6c:43:e3(2412)，系统关联的是同 SSID、同频段的 47:a3，
+            // 随后 ConnectivityService 因「specifier changed」打一条 WTF（am_wtf 里可见）。
+            // 两个 AP 在同一个 10.78/15 子网、同一网关，用户完全无感，链路也照常 VALIDATED，
+            // 所以这不是故障，不改 BSSID pin（去掉它系统会连到别的 SSID，更糟）。
+            // 记一行日志，免得以后看到 WTF 又当成掉线去查。一次请求只记一次。
+            if (!targetBssid.isEmpty() && !secondaryBssid.isEmpty()
+                && !targetBssid.equalsIgnoreCase(secondaryBssid)
+                && !targetBssid.equalsIgnoreCase(lastMismatchLogged)) {
+              lastMismatchLogged = targetBssid;
+              log("bssid differs: requested " + targetBssid + " actual " + secondaryBssid
+                  + " (same ssid/band, system picked another AP)");
             }
           }
           validated = nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
           boolean needLogin = nc != null
               && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
           if (needLogin) {
+            setStage("PORTAL", c.ssid + " 的网关要求网页登录");
             if (portalNeeded.compareAndSet(false, true)) {
               log("portal needed ssid=" + c.ssid);
+              // 选了「模块接管」就直接把自家登录页推到前台：它带密码保险箱，
+              // 页面里的表单一出现就会被填好，用户只需点登录。
+              autoOpenPortal("secondary", n);
               if (NOTIFY) {
-                notifyOnce("dualwifi_portal", "双WiFi需要登录",
+                notifyOnce("portal", "双WiFi需要登录",
                     "第二链路 " + c.ssid + " 的门户登录已过期，请完成网页登录");
               }
             }
@@ -672,9 +931,11 @@ public final class DualWifiDaemon {
             // 登录完成后 capability 会回落；清掉标志，下次过期才能再提醒。
             portalNeeded.set(false);
             writeStatus(validated ? "UP" : "CHECKING", currentSsid.get(), currentBand.get(), "");
+            setStage(validated ? "ONLINE" : "CONNECTED",
+                validated ? "" : c.ssid + " 已连上，系统还没验证通过");
             if (validated && upNotified.compareAndSet(false, true)) {
               // 文案要让用户一眼看出"两条都在、各是什么"，而不是只说有个第二链路。
-              notifyOnce("dualwifi_up", "双WiFi已连接 · 两条链路同时在线",
+              notifyOnce("up", "双WiFi已连接 · 两条链路同时在线",
                   bandName(primaryBand) + " " + primarySsid + "  ＋  "
                       + bandName(c.band) + " " + c.ssid + "（已通过联网验证）");
             }
@@ -716,12 +977,16 @@ public final class DualWifiDaemon {
             // 用户会盯着"连接中"干等一分半才看到真正的原因（2026-11-28 实测 18:27:35 超时、
             // 18:29:17 才提示）。这里花 1 秒查一次，把话说到点上。
             if (targetDisabledByCredentials(c.ssid)) {
+              setStage("BLOCKED", "系统判定 " + c.ssid + " 的密码失效");
               writeStatus("NEED_PASSWORD", c.ssid, c.band,
                   "系统已判定这个网络的密码失效，请在下面重新输入密码");
               log("credentials disabled by system → ask password: " + c.ssid);
               return;
             }
-            writeStatus("TIMEOUT", "", 0, "副网连接超时，稍后自动重试");
+            // 超时的真实含义：这 45 秒里系统扫的那几轮都没带回这台接入点，请求本身是被受理的。
+            // 旧文案只说"连接超时"，用户就去查信号、查网络质量——方向全错。
+            setStage("BLOCKED", "请求已被系统受理，但 45 秒内没把 " + c.bssid + " 扫进候选");
+            writeStatus("TIMEOUT", "", 0, "系统没在 45 秒内把这台接入点扫进候选，换台重试");
             final int m = systemMode();
             if (failStreak >= 2 && m >= 0 && m != TARGET_MODE) {
               // 只有系统侧的模式确实被复位（Wi-Fi 关开、上次进程异常退出后都出现过）才重写，
@@ -731,7 +996,7 @@ public final class DualWifiDaemon {
               rewriteMode();
             }
             if (failStreak == 3) {
-              notifyOnce("dualwifi_fail", "双WiFi建链失败",
+              notifyOnce("fail", "双WiFi建链失败",
                   "连续 " + failStreak + " 次未建起第二链路，请检查信号");
             }
           }
@@ -741,7 +1006,8 @@ public final class DualWifiDaemon {
       targetBssid = c.bssid;
       writeStatus("REQUESTING", c.ssid, c.band, "已提交给系统，等待第二条链路建立");
       log("requestNetwork ssid=" + c.ssid + " bssid=" + c.bssid
-          + " band=" + c.band + " mode=" + mode + " rssi=" + c.rssi);
+          + " band=" + c.band + " mode=" + mode + " rssi=" + c.rssi
+          + " age=" + (c.ageMs >= 0 ? (c.ageMs / 1000) + "s" : "?"));
     } catch (Throwable t) {
       log("request err " + t);
       releaseCurrent();
@@ -804,6 +1070,17 @@ public final class DualWifiDaemon {
 
   /** 把模式真正走一遍 0→2。重复写同一个值系统不刷新内部状态，申请单会继续被静默丢弃。 */
   private static void rewriteMode() {
+    // 节流：一次 0→2 会让系统重建并发状态、把在跑的扫描和申请单一起清掉，
+    // 间隔太密等于每隔半分钟给 Wi-Fi 栈来一次急停。90 秒是"够修好一次、又不会来回折腾"。
+    long now = android.os.SystemClock.elapsedRealtime();
+    long since = now - lastModeRewriteAt;
+    if (lastModeRewriteAt > 0 && since < MODE_REWRITE_MIN_INTERVAL_MS) {
+      long wait = MODE_REWRITE_MIN_INTERVAL_MS - since;
+      log("mode rewrite throttled, next attempt in " + (wait / 1000) + "s");
+      scheduleCycle(wait);
+      return;
+    }
+    lastModeRewriteAt = now;
     runCmd("cmd wifi set-multi-internet-mode 0");
     handler.postDelayed(new Runnable() {
       @Override public void run() {
@@ -936,9 +1213,31 @@ public final class DualWifiDaemon {
 
   /** "这一轮没得连"的人话解释。必须指名道姓说扫到了谁、差在哪，
    *  否则用户对着"没有找到可用的已保存网络"只能自己去系统设置里翻。 */
-  private static String noCandidateNote(BandReport r, int band) {
+  /** 目标网络最新一条扫描结果有多旧（毫秒，-1 = 一条都没有）。
+   *  这是"信号弱"和"这轮没扫到"的唯一分界：前者该挪位置，后者只能再扫。 */
+  private static long newestSavedAgeMs(Map<String, Scan> scan, int band, Saved saved) {
+    long newest = -1;
+    for (Scan s : scan.values()) {
+      if (s.band != band || s.ageMs < 0) continue;
+      if (!saved.ssids.contains(s.ssid)) continue;
+      if (!secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;
+      if (newest < 0 || s.ageMs < newest) newest = s.ageMs;
+    }
+    return newest;
+  }
+
+  private static String noCandidateNote(BandReport r, int band, long newestAgeMs) {
     String b = bandName(band);
     if (r.total == 0) return b + " 这一频段暂时没扫到网络，正在自动重试";
+    // 「有记录」和「此刻扫得到」是两件事。缓存能留几分钟，里面躺着早就不在的接入点；
+    // 拿它去说「信号偏弱」，用户会跑去挪位置，而真正的原因是这一轮扫描没把它带回来。
+    // 2026-12-06 16:31 实测：缓存里那条 WHUT-DORM 2.4G 已经是 269 秒前的，
+    // 而同一时刻这台设备一轮全信道扫描只回 3 个 BSS（周围实际有 7 个以上）。
+    if (newestAgeMs >= 0 && newestAgeMs > SCAN_TTL_PICK_MS) {
+      String who = !r.savedSsid.isEmpty() ? r.savedSsid : r.bestSsid;
+      return "「" + who + "」最后一次扫到是 " + (newestAgeMs / 1000)
+          + " 秒前，这轮扫描没带回它，正在重扫";
+    }
     if (r.savedRssi != -127) {
       return "「" + r.savedSsid + "」信号 " + r.savedRssi + "dBm 偏弱（需 "
           + MIN_RSSI + " 以上），靠近路由器或在下方点选它";
@@ -974,11 +1273,11 @@ public final class DualWifiDaemon {
     if (r.savedRssi != -127) {
       // 有已保存的网络，说明模块自己能连，只是这次信号不够。提醒的价值在"挪位置"，
       // 而不是"你还有别的选择"——别的选择它自己会挑。
-      notifyOnce("dualwifi_hint", bandName(band) + " 信号偏弱，暂时连不上",
+      notifyOnce("hint", bandName(band) + " 信号偏弱，暂时连不上",
           "「" + r.savedSsid + "」当前 " + r.savedRssi + "dBm，靠近路由器，或点开面板选别的网络");
     } else {
       // 一条已保存的都没有：模块自己无路可走，用户手里还有牌。
-      notifyOnce("dualwifi_hint", "附近有可用的 " + bandName(band) + " 网络",
+      notifyOnce("hint", "附近有可用的 " + bandName(band) + " 网络",
           "「" + r.bestSsid + "」(" + r.bestRssi + "dBm) 不在已保存列表里，点开面板即可连接");
     }
   }
@@ -990,6 +1289,7 @@ public final class DualWifiDaemon {
     pickBlockedByCooldown = false;
     List<Candidate> list = new ArrayList<Candidate>();
     List<Candidate> cooling = new ArrayList<Candidate>();
+    int staleSkipped = 0;
     for (Map.Entry<String, Scan> e : scan.entrySet()) {
       Scan s = e.getValue();
       String ssid = s.ssid;                              // 键已是 SSID|频段，SSID 存在值里
@@ -997,15 +1297,26 @@ public final class DualWifiDaemon {
       if (s.band != wantBand) continue;                  // 只要与目标频段互补的
       if (!secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;
       if (ssid.equals(primarySsid) && primaryBand == s.band) continue;
+      // 新鲜度门（判据见 SCAN_TTL_PICK_MS）：系统发单后只认它自己那轮扫描，
+      // 缓存里留着、系统已经扫不到的接入点，发出去就是白等满 45 秒。
+      if (s.ageMs >= 0 && s.ageMs > SCAN_TTL_PICK_MS) { staleSkipped++; continue; }
       boolean coolingNow = bssidCooling(s.bssid);
-      // 用户点选过的接入点优先，但不是死磕：它衰减到扫不到时，同 SSID 同频段的
-      // 另一个接入点对用户是同一个网络，应该能顶上，否则永远 NO_CANDIDATE。
-      boolean pinned = !coolingNow && !pinnedBssid.isEmpty()
-          && pinnedBssid.equalsIgnoreCase(s.bssid);
+      // 用户点选的是「这个网络」，不是「这台路由器」。
+      // 2026-12-06 15:46 实测（这条改动就是那次失败换来的）：偏好里钉着 43:e3(-65)，
+      // 同 SSID 的 47:a3(-61) 就在旁边。旧代码按 BSSID 给 43:e3 加 8dB 加权，于是发单
+      // pin 了 43:e3；系统受理了请求，但发单后那两轮扫描没带回它（2.4G 边缘 + 扫描被
+      // 两条链路抢射频掐断），系统日志是 `AllSingleScanListener: No secondary cmm
+      // candidate`，白等满 45 秒才换台重试，用户看到的就是「第二条链路建不起来」。
+      // 加权改成按 SSID：选中同 SSID 里信号最好的那台，同一子网同一网关，用户无感；
+      // 「不连错 SSID」这条边界由发单后的 WRONG SSID 校验兜住，与这里无关。
+      boolean pinnedSsid = !secondPref.ssid.isEmpty() && ssid.equals(secondPref.ssid);
+      boolean pinned = !coolingNow && pinnedSsid;
       // 点选的放宽 10dB（用户明确要它）；自动挑的必须过门槛才发单，弱信号上发单只会超时。
-      if (s.rssi < (pinned ? MIN_RSSI - 10 : MIN_RSSI)) continue;
+      // 放宽也按**SSID**算：校园网 2.4G 边缘覆盖常态就是 -68 ~ -75，按 -70 卡等于把它挡在门外。
+      if (s.rssi < (pinnedSsid ? MIN_RSSI - 10 : MIN_RSSI)) continue;
       Candidate c = new Candidate();
       c.ssid = ssid; c.band = s.band; c.rssi = s.rssi; c.bssid = s.bssid;
+      c.ageMs = s.ageMs;
       c.noPortal = saved.noPortal.contains(ssid);
       c.pinned = pinned;
       if (coolingNow) cooling.add(c); else list.add(c);
@@ -1014,26 +1325,25 @@ public final class DualWifiDaemon {
     // （每次白等 30 秒）。让它冷却，期间靠重扫去发现同频段的其他接入点；
     // 真的只有这一个，冷却结束时它自然回到候选里。
     if (list.isEmpty()) {
+      // 选不到时必须说清"这个频段里到底有什么、各自多旧"——
+      // 否则只能在设备上重扫一遍靠猜，而这正是"改了十几版不知道在改什么"的来源。
+      StringBuilder inBand = new StringBuilder();
+      for (Map.Entry<String, Scan> e : scan.entrySet()) {
+        Scan s = e.getValue();
+        if (s.band != wantBand) continue;
+        inBand.append(s.ssid).append('@').append(s.rssi)
+            .append(s.ageMs >= 0 ? ("/" + (s.ageMs / 1000) + "s") : "/age?")
+            .append(saved.ssids.contains(s.ssid) ? "" : "#unsaved").append(' ');
+      }
       if (cooling.isEmpty()) {
         // 这个频段这一轮压根没有合格候选：交给 ensureTarget 的重扫分支去补扫，
         // 别按"等冷却"处理，否则扫描节奏会被拉到 15 秒一次。
-        log("pick null want=" + wantBand + " (no candidate in band)");
+        log("pick null want=" + wantBand + " (no fresh candidate, staleSkipped=" + staleSkipped
+            + ") in-band: " + inBand);
         return null;
       }
       log("pick: only cooling candidates for band " + wantBand + " → wait out cooldown");
       pickBlockedByCooldown = true;
-      return null;
-    }
-    if (list.isEmpty()) {
-      // 选不到时必须说清"这个频段里到底有什么"，否则只能在设备上重扫一遍靠猜。
-      StringBuilder same = new StringBuilder();
-      for (Map.Entry<String, Scan> e : scan.entrySet()) {
-        Scan s = e.getValue();
-        if (s.band != wantBand) continue;
-        same.append(s.ssid).append('@').append(s.rssi)
-            .append(saved.ssids.contains(s.ssid) ? "" : "#unsaved").append(' ');
-      }
-      log("pick null want=" + wantBand + " in-band: " + same);
       return null;
     }
     // 荣耀 getBestCandidateBssid() 的判据：异频段 + 30 秒内 + RSSI 最强。
@@ -1049,8 +1359,10 @@ public final class DualWifiDaemon {
     return list.get(0);
   }
 
-  /** 排序分 = 信号 + 点选加权。点选优先但不绝对：同 SSID 的另一条接入点对用户是同一个网络，
-   *  信号差 8dB 以上时让更强的那条先上，否则会一直卡在一条正在衰减的接入点上超时。 */
+  /** 排序分 = 信号 + 点选网络加权。
+   *  加权属于「这个 SSID」，不属于某一台物理接入点：同 SSID 的两台在同一个子网、
+   *  同一个网关，系统连哪台用户都无感；而给某一台加权重，只会把一条边缘 AP 顶到前面，
+   *  发出去的单系统扫不到，白等 45 秒（2026-12-06 15:46 实况）。 */
   private static int score(Candidate c) { return c.rssi + (c.pinned ? PINNED_BONUS_DB : 0); }
 
   // ---- 系统数据读取（只读命令，不改任何配置）----
@@ -1089,9 +1401,18 @@ public final class DualWifiDaemon {
       if (p.length < 5 || !p[0].matches("([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")) continue;
       total++;
       // Age 形如 "6.613" 或 ">1000.0"；带 > 或大于 600s 视为陈旧。
+      // 同一段顺带算成 ageMs 供选网用：这就是"这条结果离现在多久"的唯一来源。
+      // ">1000.0" 记 -1（未知）而不是记成很旧——有的机型这个字段恒为 >1000.0，
+      // 当陈旧处理会让 pick 永远没候选，从"选错"变成"完全不选"，更糟。
+      long ageMs = -1;
       try {
         String age = p[3];
-        if (age.startsWith(">") || Double.parseDouble(age) > 600.0) stale++;
+        if (age.startsWith(">")) { stale++; }
+        else {
+          double sec = Double.parseDouble(age);
+          if (sec > 600.0) stale++;
+          ageMs = (long) (sec * 1000.0);
+        }
       } catch (Throwable ignore) {}
       int freq;
       try { freq = Integer.parseInt(p[1]); } catch (Throwable t) { continue; }
@@ -1113,15 +1434,24 @@ public final class DualWifiDaemon {
       Scan cur = out.get(key);
       if (cur == null || rssi > cur.rssi) {
         Scan s = new Scan(); s.ssid = ssid; s.band = band; s.rssi = rssi; s.bssid = bssid;
+        s.ageMs = ageMs;
         out.put(key, s);
       }
     }
     if (wifi != null) try {
+      long nowUs = android.os.SystemClock.elapsedRealtimeNanos() / 1000L;
       for (ScanResult ap : wifi.getScanResults()) {
         int band = frequencyBand(ap.frequency);
         if (band == 0 || ap.SSID == null || ap.SSID.isEmpty() || ap.BSSID == null) continue;
+        String key = ap.SSID + "|" + band + "|" + ap.BSSID;
+        // 上面那份带的是系统原样的 Age，比这里反推的更可信：已经有就不覆盖。
+        // 原来这里是直接 put，会把刚扫到的新 RSSI/新时间冲成缓存里的旧值——
+        // 选网读到的永远是"看起来还行、其实早就不在"的那一条。
+        if (out.containsKey(key)) continue;
         Scan s = new Scan(); s.ssid = ap.SSID; s.band = band; s.rssi = ap.level; s.bssid = ap.BSSID;
-        out.put(s.ssid + "|" + s.band + "|" + s.bssid, s);
+        // ScanResult.timestamp 是 elapseRealtimeNanos/1000（微秒），只用来回答"多久之前"。
+        if (ap.timestamp > 0 && ap.timestamp <= nowUs) s.ageMs = (nowUs - ap.timestamp) / 1000L;
+        out.put(key, s);
       }
     } catch (RuntimeException e) { log("scan API unavailable " + e.getClass().getSimpleName()); }
     // 有条目且全部陈旧才算僵死；空列表（无网络）不算，避免误杀。
@@ -1162,33 +1492,36 @@ public final class DualWifiDaemon {
     return false;
   }
 
-  /** 扫描缓存全陈旧 → wificond 僵死 → 杀掉让其自启；带 5 分钟冷却，避免反复杀。 */
-  private static void healWificondIfStale() {
+  /** 扫描缓存长时间没更新 → 只"请求重扫 + 提示一次"，**绝不杀 wificond、绝不关开 Wi-Fi**。
+   *
+   *  旧实现在这里 `kill wificond` 让它自启。2026-12-03 核实：这条命令会**连带关掉整块 Wi-Fi**
+   *  （`cmd wifi status` 变 `Wifi is disabled`，模块自己的文档里也早写过），主网当场断掉。
+   *  为了修一份扫描缓存，把用户正在用的主网搭进去，代价完全不成比例——这正是
+   *  "WiFi 莫名奇妙关了、尤其自动重连前后"最确定的来源之一：双链路期间扫描必被射频掐断，
+   *  缓存 Age 一路涨到上千秒，副链一掉就连续三轮满足"全陈旧 + 无副链"，然后就把 Wi-Fi 杀了。
+   *  现在这条路只剩无损动作：一次 start-scan（带 10 分钟冷却）+ 一条通知。 */
+  private static void healScanIfStale() {
     if (!scanAllStale) { staleRounds = 0; return; }
     // "一轮全陈旧"不等于僵死。双链路正常工作期间扫描必被射频掐断（19:52 实测 Age 690
-    // 且一条不更新），副链一掉，那一刻正好满足"全陈旧 + 无副链"，去杀一个完全正常的
-    // wificond 只会白断一次连接。真正的僵死特征是"自己扫也救不回来"，所以要连续几轮
+    // 且一条不更新），副链一掉，那一刻正好满足"全陈旧 + 无副链"，去动一个完全正常的
+    // 扫描服务只会白断一次连接。真正的僵死特征是"自己扫也救不回来"，所以要连续几轮
     // 都全陈旧才算——中间只要有一轮 Age 变新，计数就归零。
     staleRounds++;
     if (staleRounds < STALE_ROUNDS_TO_HEAL) {
       log("scan cache stale (round " + staleRounds + "/" + STALE_ROUNDS_TO_HEAL + "), keep watching");
       return;
     }
-    long now = System.currentTimeMillis();
-    if (now - lastWificondKill < 5 * 60 * 1000L) return;
-    // 已有副链在跑就别动扫描服务，避免打断正常连接。
+    // 已有副链在跑就别动扫描节奏，避免打断正常连接。
     if (secondary.get() != null) return;
-    try {
-      String out = runCmd("ps -A -o pid,comm | grep wificond | grep -v grep");
-      String[] parts = out.trim().split("\\s+");
-      if (parts.length < 1 || !parts[0].matches("\\d+")) return;
-      runCmd("kill " + parts[0]);
-      lastWificondKill = now;
-      staleRounds = 0;
-      log("heal: killed stale wificond pid=" + parts[0]);
-      notifyOnce("dualwifi_heal", "双WiFi扫描已修复",
-          "WiFi 扫描服务卡死，已自动重启，正在重新建链");
-    } catch (Throwable t) { log("heal err " + t); }
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastHealAt < HEAL_COOLDOWN_MS) return;
+    lastHealAt = now;
+    staleRounds = 0;
+    lastScanAt = now;
+    runCmd("cmd wifi start-scan");
+    log("scan cache stale " + STALE_ROUNDS_TO_HEAL + " rounds → request one scan (no kill)");
+    notifyOnce("heal", "双WiFi正在恢复扫描",
+        "扫描结果长时间没更新，已请求系统重新扫描；Wi-Fi 连接不受影响");
   }
 
   private static int frequencyBand(int freq) {
@@ -1244,9 +1577,53 @@ public final class DualWifiDaemon {
     primarySsid = ssid;
     primaryBssid = actualBssid(info);
     primaryBand = frequencyBand(info.getFrequency());
+    boolean wasPortal = primaryPortal;
     primaryNetwork = resolved;
     primaryPortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
     primaryValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    // 读到即确认。主网身份会几小时不变，这里记的是"最后一次确认"的时间；
+    // 只有它才代表主网那半边信息还新鲜，文件整体的 ts 不能代替。
+    primarySeenAt = System.currentTimeMillis();
+    detectPrimarySpill();
+    // 主网刚进入"要登录"：owner=module 时自动开自家登录页。
+    // 只在 false→true 这一下动手，不然每一轮 2 秒的巡检都会试图再开一次。
+    // epoch 每跳变一次加一：主网的 Network 句柄长期不变，若按句柄去重，
+    // 第一次登录过期后就再也不会弹（同一张网第二次掉认证）。
+    if (!wasPortal && primaryPortal) {
+      primaryPortalEpoch++;
+      autoOpenPortal("primary", resolved);
+    }
+  }
+
+  /** 发单之后主网被换掉了吗——这是申请单溅到普通工厂的指纹。
+   *
+   *  正常的多链路工厂只增一条链路，主网一动不动。一旦这张单被 WifiNetworkFactory 接走，
+   *  它会先把 STA 切到目标网络：主网 SSID 直接变成我们申请的那个，或者干脆换成别的。
+   *  用户体感就是"Wi-Fi 自己关了/掉了"，而且总发生在自动重连前后。
+   *
+   *  我们没法阻止系统这么做，但必须立刻停手：5 分钟内不再发单（已建的副链照旧保持），
+   *  并告诉用户发生了什么，而不是让它一轮一轮地拆主网。 */
+  private static void detectPrimarySpill() {
+    if (lastRequestAt == 0 || primarySsid.isEmpty()) return;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastRequestAt > SPILL_WINDOW_MS) return;
+    // 「主网连着的是我们申请的那一个接入点」是唯一无歧义的证据。只看 SSID+频段不够：
+    // 同 SSID 双频时，主网自己被 MBB 挪到目标频段，长得一模一样，会把正常行为判成破坏。
+    // 同 SSID 双频时主网自己会被 MBB 挪到另一个频段的接入点，甚至正好挪到我们申请的那个——
+    // 它仍然是同一张网、同一个子网，用户完全无感，不能算"被抢走"。
+    boolean sameSsid = !reqPrimarySsid.isEmpty() && reqPrimarySsid.equals(reqTargetSsid);
+    boolean hijacked = !sameSsid && !reqTargetBssid.isEmpty()
+        && reqTargetBssid.equalsIgnoreCase(primaryBssid);
+    // 主网 SSID 在发单后 30 秒内被换成别的网络：同样是这张单把 STA 切走了。
+    boolean swapped = !reqPrimarySsid.isEmpty() && !primarySsid.equals(reqPrimarySsid);
+    if (!hijacked && !swapped) return;
+    lastRequestAt = 0;
+    protectUntil = now + PROTECT_MS;
+    log("PRIMARY SPILL: primary now " + primarySsid + "/" + primaryBand
+        + " (was " + reqPrimarySsid + "), our request was " + reqTargetSsid + "/" + reqTargetBand
+        + " → pause 5min");
+    notifyOnce("spill", "副链已暂停，保护主网络",
+        "检测到建链申请影响了主网络，已暂停 5 分钟；主网络连接已交还系统");
   }
 
   private static String actualBssid(WifiInfo info) {
@@ -1300,7 +1677,9 @@ public final class DualWifiDaemon {
           }
         }
       } catch (Throwable t) { log("portal check failed: " + t.getClass().getSimpleName()); }
-      finally { handler.postDelayed(this, 1000); }
+      // 2 秒一轮，不是 1 秒：这一轮里要读一次偏好、跑一遍 getAllNetworks + 反射，
+      // 一秒一次纯属拿系统服务换"点选快半秒"。2 秒对手点来说仍然是无感的。
+      finally { handler.postDelayed(this, 2000); }
     }
   };
 
@@ -1308,26 +1687,162 @@ public final class DualWifiDaemon {
     if (network == null) return false;
     NetworkCapabilities nc = cm.getNetworkCapabilities(network);
     if (nc == null || !nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return false;
+    String wantSsid = expected.optString("ssid");
+    String wantBssid = expected.optString("bssid");
+    int wantBand = expected.optInt("band");
+    String ssid;
+    String bssid;
+    int band;
     if (primary) {
-      return expected.optString("ssid").equals(primarySsid)
-          && !primaryBssid.isEmpty() && expected.optString("bssid").equalsIgnoreCase(primaryBssid)
-          && expected.optInt("band") == primaryBand;
+      ssid = primarySsid; bssid = primaryBssid; band = primaryBand;
+    } else {
+      ssid = currentSsid.get(); bssid = secondaryBssid; band = currentBand.get();
+      // 同步查能力时 WifiInfo 常被脱敏，那就用这个 Network 上一次未脱敏的回调结果。
+      if (nc.getTransportInfo() instanceof WifiInfo) {
+        WifiInfo actual = (WifiInfo) nc.getTransportInfo();
+        String actualB = actualBssid(actual);
+        if (!actualB.isEmpty()) {
+          bssid = actualB;
+          ssid = displaySsid(actual.getSSID());
+          band = frequencyBand(actual.getFrequency());
+        }
+      }
     }
-    // Capabilities queried synchronously may redact WifiInfo. In that case use the last
-    // unredacted callback for this exact Network, not the requested candidate's identity.
-    if (nc.getTransportInfo() instanceof WifiInfo) {
-      WifiInfo actual = (WifiInfo) nc.getTransportInfo();
-      String bssid = actualBssid(actual);
-      if (!bssid.isEmpty()) return expected.optString("bssid").equalsIgnoreCase(bssid)
-          && expected.optString("ssid").equals(displaySsid(actual.getSSID()))
-          && expected.optInt("band") == frequencyBand(actual.getFrequency());
+    if (!wantSsid.isEmpty() && !wantSsid.equals(ssid)) return false;
+    if (wantBand != 0 && band != 0 && wantBand != band) return false;
+    // BSSID 只在两边都拿得到时才拿来否决。系统脱敏时它会是空串，拿空串去和点选的
+    // 接入点比，结论永远是"所选 Wi-Fi 已切换"，用户就永远点不开登录页——
+    // 这正是"门户登录还是不行"里最憋屈的一种：明明什么都没变，却被告知变了。
+    if (!wantBssid.isEmpty() && !bssid.isEmpty() && !wantBssid.equalsIgnoreCase(bssid)) return false;
+    return true;
+  }
+
+  private static void refreshPortalOwner() {
+    try {
+      String s = PORTAL_OWNER_FILE.isFile()
+          ? new String(Files.readAllBytes(PORTAL_OWNER_FILE.toPath()), StandardCharsets.UTF_8).trim()
+          : "";
+      String owner = "module".equals(s) ? "module" : "system";
+      if (!owner.equals(portalOwner)) log("portal owner → " + owner);
+      portalOwner = owner;
+    } catch (Exception e) { portalOwner = "system"; }
+  }
+
+  /** 选了「模块接管」就把系统那个登录窗禁掉。
+   *  不禁的话，系统检测到门户会自己弹窗，两个窗口抢前台，用户最后还是进了
+   *  记不住密码的那个。选回「系统」时由面板那侧 pm enable，这里不反向操作
+   *  （避免守护和面板互相打架）。 */
+  private static void enforcePortalOwner() {
+    if (!"module".equals(portalOwner)) return;
+    try {
+      String out = runCmd("pm disable-user --user 0 " + CAPTIVE_PKG + " 2>&1");
+      log("portal owner=module, disable " + CAPTIVE_PKG + ": " + out.trim());
+    } catch (Throwable t) { log("disable captive app failed: " + t.getClass().getSimpleName()); }
+  }
+
+  /** 需要网页登录时把模块浏览器推到前台（只在 owner=module 时）。
+   *
+   *  每条链路只自动开一次：用户把窗口关掉，就说明他想自己处理，再弹就是骚扰。
+   *  息屏时不抢前台——登录本来就要人操作，等亮屏后那次回调再说。 */
+  private static void autoOpenPortal(final String role, final Network network) {
+    if (!"module".equals(portalOwner) || network == null) return;
+    if (power != null && !power.isInteractive()) return;
+    final String key = "primary".equals(role)
+        ? "primary:" + primaryPortalEpoch
+        : role + ":" + network.getNetworkHandle();
+    if (key.equals(autoPortalDoneFor)) return;
+    long now = System.currentTimeMillis();
+    // 两条链路同时要登录时，开一个就够了；另一个等用户处理完再说。
+    if (now - lastAutoPortalAt < 60_000L) return;
+    autoPortalDoneFor = key;
+    lastAutoPortalAt = now;
+    handler.postDelayed(new Runnable() {
+      @Override public void run() {
+        try {
+          String result = openPortalBrowser(network);
+          portalResult = result;
+          portalTs = System.currentTimeMillis();
+          writeStatus(lastState, lastSsid, lastBand, lastNote);
+          log("auto portal " + role + " → " + result);
+        } catch (Throwable t) { log("auto portal " + role + " err " + t.getClass().getSimpleName()); }
+      }
+    }, 800);   // 等系统把这条链路的门户标记稳定下来再开
+  }
+
+  /** 网关已经放行、系统却还没认的时候，请系统立刻重测一次。
+   *
+   *  为什么需要它：本机的 NetworkMonitor 把链路判成 captive 之后，要等退避周期
+   *  （实测 600 秒）才会再验。用户登录成功到面板变"在线"之间隔着这 10 分钟，
+   *  这期间面板只能照实说"需要登录"，用户就会反复点登录——每次窗口闪一下。
+   *
+   *  做的事只有一个：**请求系统重测**，不替系统下结论。
+   *  - 只有探针拿到真空 204 才发（网关要拦就必须回 3xx 或 HTML，伪造不了空 204）；
+   *  - reportNetworkConnectivity(network, false) 的语义是"请再测一次"，传 false
+   *    是**不谎报**"已可用"；真正的 VALIDATED 仍由系统自己跑完验证后给出；
+   *  - 15 秒最多一次，且同一时刻只允许一轮，不会变成连续轰炸。
+   */
+  private static void askSystemToRecheck(final Network link) {
+    if (link == null) return;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastRecheckAt < RECHECK_MIN_GAP_MS) return;
+    if (!rechecking.compareAndSet(false, true)) return;
+    lastRecheckAt = now;
+    new Thread(new Runnable() {
+      @Override public void run() {
+        try {
+          if (!probeSaysOpen(link)) return;
+          Method m = ConnectivityManager.class.getMethod(
+              "reportNetworkConnectivity", Network.class, boolean.class);
+          m.invoke(cm, link, Boolean.FALSE);
+          log("gateway already open → asked system to re-evaluate " + link);
+        } catch (Throwable t) {
+          log("re-evaluate request failed: " + t.getClass().getSimpleName());
+        } finally {
+          rechecking.set(false);
+        }
+      }
+    }, "dualwifi-recheck").start();
+  }
+
+  /** 在指定链路上要一次 generate_204。只认 204：网关伪造不了空正文的 204，
+   *  伪造就等于真放行。任何异常/超时都算"不知道"，不触发重测。 */
+  private static boolean probeSaysOpen(Network link) {
+    java.net.HttpURLConnection c = null;
+    try {
+      c = (java.net.HttpURLConnection) link.openConnection(
+          new java.net.URL("http://connectivitycheck.gstatic.com/generate_204"));
+      c.setInstanceFollowRedirects(false);
+      c.setUseCaches(false);
+      c.setConnectTimeout(4000);
+      c.setReadTimeout(4000);
+      c.setRequestMethod("GET");
+      c.setRequestProperty("Connection", "close");
+      return c.getResponseCode() == 204;
+    } catch (Throwable t) {
+      return false;
+    } finally {
+      if (c != null) c.disconnect();
     }
-    return !secondaryBssid.isEmpty() && expected.optString("bssid").equalsIgnoreCase(secondaryBssid)
-        && expected.optString("ssid").equals(currentSsid.get()) && expected.optInt("band") == currentBand.get();
   }
 
   private static String openPortalBrowser(Network network) {
-    if (!needsPortal(network)) return "该链路已断开或已不需要登录";
+    // 不能再用 CAPTIVE_PORTAL 能力位当开门条件：那只是系统验证结果的瞬时快照，
+    // 用户点"网页登录"到这里隔了 1～2 秒（还可能正撞上系统重验），那一刻能力位经常是空的。
+    // 按它拦人，用户看到的就是"点了没反应 / 提示已不需要登录"，而网关其实还在拦。
+    // 判据只留"这条网络还在"，门户到底有没有，交给浏览器里的探测去回答。
+    if (network == null) return "该链路已断开，请刷新后重试";
+    NetworkCapabilities nc = cm.getNetworkCapabilities(network);
+    if (nc == null || !nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+      return "该链路已断开，请刷新后重试";
+    }
+    // 系统已经验证通过：这条路能上网，没有可登录的东西。
+    // 以前不判这一条，窗口照开，浏览器里的探针立刻回 204、两次确认后自己关掉，
+    // 用户看到的就是"点登录，闪一下，什么都没发生"（2026-12-07 17:21 的现场）。
+    // VALIDATED 不是瞬时快照里那种模棱两可的位：它只由系统验证给出，为真就是真通过。
+    if (nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+      log("portal skipped: link already validated");
+      return "这条链路已验证可用，无需登录";
+    }
     // Use Android's configured HTTP probe when present. The browser follows the portal redirect
     // over this exact Network; never pass credentials or guess a portal from the SSID.
     String probe = runArgs("settings", "get", "global", "captive_portal_http_url").trim();
@@ -1344,13 +1859,47 @@ public final class DualWifiDaemon {
     String result = runArgs("/system/bin/am", "start", "--user", "current",
         "-n", "dualwifi.portal/.PortalActivity", "-a", "dualwifi.portal.OPEN",
         "--el", "networkHandle", Long.toString(network.getNetworkHandle()), "--es", "probeUrl", probe);
+    if (launched(result)) return "已请求打开内置门户浏览器";
+    // 打不开最常见的原因不是"没装"，而是升级后旧包还占着包名 / 开机时装包失败了。
+    // 这里补一次覆盖安装再重试，别让用户对着"请确认已安装独立 APK"无从下手。
+    log("portal activity launch failed: " + result.trim());
+    if (installPortalApk() && launched(result = runArgs("/system/bin/am", "start", "--user", "current",
+        "-n", "dualwifi.portal/.PortalActivity", "-a", "dualwifi.portal.OPEN",
+        "--el", "networkHandle", Long.toString(network.getNetworkHandle()), "--es", "probeUrl", probe))) {
+      return "已更新门户浏览器并打开";
+    }
+    return "未能打开门户浏览器，请重启模块后再试，或改用系统登录";
+  }
+
+  private static boolean launched(String result) {
     return result.startsWith("Starting: Intent") && !result.contains("Error")
-        && !result.contains("Exception") ? "已请求打开内置门户浏览器"
-        : "未能打开门户浏览器，请确认已安装独立 APK，或改用系统登录";
+        && !result.contains("Exception");
+  }
+
+  /** 用模块里自带的那份 APK 覆盖安装。10 分钟最多一次：装包会占住 PackageManager 几秒，
+   *  失败还被反复调用只会让面板一直转圈。 */
+  private static long lastPortalInstallAt = 0;
+  private static boolean installPortalApk() {
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastPortalInstallAt < 600000L) return false;
+    lastPortalInstallAt = now;
+    File apk = new File("/data/adb/modules/dualwifi/files/portal.apk");
+    if (!apk.isFile() || apk.length() < 1024) {
+      log("portal apk missing at " + apk);
+      return false;
+    }
+    String out = runCmd("pm install -r " + apk.getAbsolutePath());
+    boolean ok = out.toLowerCase(java.util.Locale.ROOT).contains("success");
+    log("portal apk install: " + (ok ? "success" : out.trim()));
+    return ok;
   }
 
   private static String openPortal(Network network) {
-    if (!needsPortal(network)) return "该链路已断开或已不需要登录";
+    if (network == null || !needsPortal(network)) {
+      // 系统登录页只认"系统自己也认为需要登录"，能力位一没就调不起来。
+      // 这不该说成"已不需要登录"——绝大多数时候是系统还没验到，换成内置浏览器才对。
+      return "系统此时没有把这条链路标为待登录，请改用网页登录（内置浏览器）";
+    }
     try {
       Method m = ConnectivityManager.class.getMethod("startCaptivePortalApp", Network.class);
       m.invoke(cm, network);
@@ -1426,48 +1975,117 @@ public final class DualWifiDaemon {
     } catch (Throwable t) { log("writePid failed: " + t.getClass().getSimpleName()); }
   }
 
+  /** 记录副链这一轮的结论，然后交给 publish() 落盘。
+   *
+   *  签名保持四个参数是为了不动 30 多个调用点；但语义已经变了：
+   *  这里只**记录**，不负责序列化。serialize 只有 publish() 一处。
+   *
+   *  为什么非要把这两件事分开：原来每个调用点都自己拼一份 JSON，
+   *  于是"副链是否已验证"这种事实在不同路径上被写成不同的样子——
+   *  有的写进 state，有的干脆没写，面板只能靠猜。现在所有事实都是守护的
+   *  静态字段，publish() 一次性读出来，读方不需要推断任何东西。 */
   private static void writeStatus(String state, String ssid, int band, String note) {
     lastState = state; lastSsid = ssid; lastBand = band; lastNote = note;
+    publish();
+  }
+
+  /** status.json 的唯一序列化点。
+   *
+   *  契约（详见 `文档/状态契约.md`）：
+   *    schema            结构版本，字段语义一变就要 +1
+   *    ts                这份快照是什么时候写的
+   *    phase             副链状态机的阶段，只描述"在做什么"，不描述"连上没有"
+   *    primaryLink       {present,ssid,band,bssid,validated,portal,ts}
+   *    secondaryLink     {present,ssid,band,bssid,targetBssid,validated,portal}
+   *
+   *  读方一律读这些**显式字段**，不许再从 phase 反推。反过来，
+   *  平铺的 state/ssid/band/primary/primaryBand… 只留给 v1.12 及以前的面板，
+   *  它们不再更新语义，v1.14 删除。
+   */
+  private static void publish() {
     try {
       File dir = new File(STATE_DIR);
       if (!dir.exists()) dir.mkdirs();
-      JSONObject json = new JSONObject().put("state", state).put("ssid", ssid).put("band", band)
-          .put("primary", primarySsid).put("primaryBand", primaryBand).put("primaryPortal", primaryPortal)
-          .put("primaryBssid", primaryBssid).put("primaryValidated", primaryValidated)
-          .put("secondaryBssid", secondaryBssid).put("targetBssid", targetBssid)
-          .put("failStreak", failStreak).put("ts", System.currentTimeMillis()).put("note", note)
-          .put("portalResult", portalResult).put("portalTs", portalTs);
+      long now = System.currentTimeMillis();
+      // 主网身份一旦读到就长期有效（几小时不变是常态），primarySeenAt 记"最后一次确认"。
+      // 副链的新鲜度就是本次快照：present=false 表示这一轮确实没有第二条链路。
+      JSONObject primaryLink = new JSONObject()
+          .put("present", !primarySsid.isEmpty() && primaryBand != 0)
+          .put("ssid", primarySsid).put("band", primaryBand).put("bssid", primaryBssid)
+          .put("validated", primaryValidated).put("portal", primaryPortal)
+          .put("ts", primarySeenAt);
+      JSONObject secondaryLink = new JSONObject()
+          .put("present", secondary.get() != null)
+          .put("ssid", lastSsid).put("band", lastBand).put("bssid", secondaryBssid)
+          .put("targetBssid", targetBssid)
+          .put("validated", validated).put("portal", portalNeeded.get());
+      JSONObject json = new JSONObject()
+          .put("schema", SCHEMA)
+          .put("writer", android.os.Process.myPid())
+          .put("ts", now)
+          .put("phase", lastState).put("note", lastNote)
+          .put("stage", stage).put("stageSince", stageSince).put("stageWhy", stageWhy)
+          .put("primaryLink", primaryLink)
+          .put("secondaryLink", secondaryLink)
+          .put("failStreak", failStreak)
+          .put("portalResult", portalResult).put("portalTs", portalTs)
+          .put("portalOwner", portalOwner)
+          // ---- v1.12 兼容键：只给旧面板/旧 CLI 读，不再承载新语义 ----
+          .put("state", lastState).put("ssid", lastSsid).put("band", lastBand)
+          .put("primary", primarySsid).put("primaryBand", primaryBand)
+          .put("primaryBssid", primaryBssid)
+          .put("primaryValidated", primaryValidated).put("primaryPortal", primaryPortal)
+          .put("secondaryBssid", secondaryBssid).put("targetBssid", targetBssid);
       File temp = new File(dir, "status.json.tmp");
       Files.write(temp.toPath(), json.toString().getBytes(StandardCharsets.UTF_8));
       Files.move(temp.toPath(), new File(dir, "status.json").toPath(), StandardCopyOption.ATOMIC_MOVE,
           StandardCopyOption.REPLACE_EXISTING);
-    } catch (Exception e) { log("writeStatus failed: " + e.getClass().getSimpleName()); }
+    } catch (Exception e) { log("publish failed: " + e.getClass().getSimpleName()); }
   }
 
-  /** 需要人工介入时才发通知；由调用方保证只在状态切换时调用，否则会重复提醒。 */
-  /** 通知必须以 shell(uid 2000) 身份发出：root(uid 0) 与通知归属包 android(uid 1000)
-   *  不匹配，系统会直接丢弃、连记录都不留（实测发完 2 秒就查不到），用户永远看不到。
-   *  同一 tag 覆盖上一条，所以"断开/重连"天然替换，不会在通知栏堆一列。 */
-  private static void notifyOnce(final String tag, final String title, final String text) {
+  /** 通知栏里永远只有一条模块通知，所有状态共用一个 tag。
+   *
+   *  `cmd notification post` 的通知 id 恒为 2020，唯一键是 (pkg, id, tag)——tag 不同就是
+   *  不同通知，互不覆盖。早先每个语义各占一个 tag（up/hint/portal/fail/heal/spill），
+   *  于是"双WiFi已连接""双WiFi需要登录""5G 信号偏弱"三行并排挂着，谁也不退场；
+   *  实测本机（Android 16 / ZUI）的 `cmd notification` 根本没有 cancel 子命令，post 也没有
+   *  超时参数，发出去就撤不回来，只能用户手划。所以唯一根治办法是共用一个 tag：
+   *  后一条就地覆盖前一条，通知栏里永远只有"现在是什么状态"。
+   *
+   *  代价是同一时刻只能表达一件事——这本来就是通知栏该有的样子。 */
+  private static final String NOTIFY_TAG = "dualwifi";
+
+  /** 需要人工介入时才发通知；由调用方保证只在状态切换时调用，否则会重复提醒。
+   *  label 只用于日志区分来源，真正写进通知栏的 tag 一律是 NOTIFY_TAG。 */
+  private static void notifyOnce(final String label, final String title, final String text) {
     if (!NOTIFY) return;
-    // 通知必须异步，而且不许排队：它要走 su 2000 降权（root 直发会被系统丢弃），
-    // 而 su 有可能不返回。2026-11-28 20:22:50 就卡在这里——第二条链路刚建成，
-    // 发"双WiFi已连接"通知时命令没回来，主循环永久停在那一行，之后 3 小时日志不写、
-    // 状态文件 ts 一动不动、掉线也不会重连；而 wlan1 靠系统自己活着，从外面看一切正常。
-    // 通知只是附属品，不能拿主循环去赌它。上一条还没发完就丢弃这一条，不排队、不积压。
+    // 通知必须异步：它要走 su 2000 降权（root 直发会被系统丢弃），而 su 有可能不返回。
+    // 2026-11-28 20:22:50 就卡在这里——第二条链路刚建成，发"双WiFi已连接"时命令没回来，
+    // 主循环永久停在那一行，之后 3 小时日志不写、掉线也不重连。
+    // 但"异步"不等于"可以乱序或丢最新"：早先的写法是上一条没发完就直接丢弃这一条，
+    // 结果"已断开"被丢掉、"已连接"随后发出，通知栏开始说谎。现在改成只保留最新一条待发：
+    // 正在发的照发，发完立刻接着发最新的，中间的旧状态被覆盖掉——不积压、不丢最终状态。
+    notifyPending.set(new String[] {label, title, text});
     if (!notifying.compareAndSet(false, true)) return;
     Thread worker = new Thread(new Runnable() {
       @Override public void run() {
-        try {
-          CommandResult viaShell = runArgsResult("su", "2000", "-c",
-              "cmd notification post -t " + shellQuote(title) + " "
-                  + shellQuote(tag) + " " + shellQuote(text));
-          if (viaShell.exitCode == 0) { log("notify " + tag + " via shell"); return; }
-          // 降权不可用时退回 root 直发：本机不会留在通知栏，但至少会弹一下，不能静默失败。
-          CommandResult viaRoot = runArgsResult("cmd", "notification", "post", "-t", title, tag, text);
-          log("notify " + tag + " fallback exit=" + viaRoot.exitCode);
-        } finally {
+        while (true) {
+          String[] job = notifyPending.getAndSet(null);
+          if (job != null) {
+            try {
+              CommandResult viaShell = runArgsResult("su", "2000", "-c",
+                  "cmd notification post -t " + shellQuote(job[1]) + " "
+                      + NOTIFY_TAG + " " + shellQuote(job[2]));
+              if (viaShell.exitCode == 0) { log("notify " + job[0] + " via shell"); continue; }
+              // 降权不可用时退回 root 直发：本机不会留在通知栏，但至少会弹一下，不能静默失败。
+              CommandResult viaRoot = runArgsResult("cmd", "notification", "post", "-t", job[1], NOTIFY_TAG, job[2]);
+              log("notify " + job[0] + " fallback exit=" + viaRoot.exitCode);
+            } catch (Throwable t) { log("notify " + job[0] + " err " + t.getClass().getSimpleName()); }
+            continue;
+          }
           notifying.set(false);
+          if (notifyPending.get() == null) return;   // 真的没活了
+          if (!notifying.compareAndSet(false, true)) return; // 别人抢到线程，交给它
         }
       }
     });
@@ -1476,6 +2094,38 @@ public final class DualWifiDaemon {
   }
   private static final java.util.concurrent.atomic.AtomicBoolean notifying =
       new java.util.concurrent.atomic.AtomicBoolean(false);
+  /** 只保留最后一条待发通知；旧状态没有价值，通知栏只需要"现在"。 */
+  private static final java.util.concurrent.atomic.AtomicReference<String[]> notifyPending =
+      new java.util.concurrent.atomic.AtomicReference<>();
+
+  /** 清掉旧版本留下的多条通知。
+   *
+   *  旧版每个语义一个 tag，那些通知已经在通知栏里了；本机 `cmd notification` 没有 cancel，
+   *  程序化撤销只有 `snooze` 一条路（推到很远的将来，通知栏里就看不见了）。
+   *  只处理壳包名下的 dualwifi*，且跳过当前的统一 tag —— 不能把自己刚发的状态通知也藏了。
+   *  解析失败直接放弃：清理是锦上添花，绝不能影响建链。 */
+  private static void retireLegacyNotifications() {
+    Thread worker = new Thread(new Runnable() {
+      @Override public void run() {
+        try {
+          String out = runArgs("su", "2000", "-c", "cmd notification list");
+          for (String raw : out.split("\n")) {
+            String key = raw.trim();
+            String[] f = key.split("\\|");
+            // 0|com.android.shell|2020|dualwifi_up|2000
+            if (f.length < 5 || !"com.android.shell".equals(f[1])) continue;
+            String tag = f[3];
+            if (!tag.startsWith("dualwifi") || NOTIFY_TAG.equals(tag)) continue;
+            runArgsResult("su", "2000", "-c",
+                "cmd notification snooze --for 315360000000 " + shellQuote(key));
+            log("retired legacy notification " + tag);
+          }
+        } catch (Throwable t) { log("retire notify skipped: " + t.getClass().getSimpleName()); }
+      }
+    });
+    worker.setDaemon(true);
+    worker.start();
+  }
 
   private static String shellQuote(String s) {
     return "'" + s.replace("'", "'\\''") + "'";
@@ -1583,6 +2233,7 @@ public final class DualWifiDaemon {
   }
 
   static final class Saved { Set<String> ssids = new HashSet<String>(); Set<String> noPortal = new HashSet<String>(); }
-  static final class Scan { String ssid; String bssid; int band; int rssi; }
-  static final class Candidate { String ssid; String bssid; int band; int rssi; boolean noPortal; boolean pinned; }
+  /** ageMs = 这条扫描结果离现在多久（-1 = 系统没给，别当成"新鲜"）。 */
+  static final class Scan { String ssid; String bssid; int band; int rssi; long ageMs = -1; }
+  static final class Candidate { String ssid; String bssid; int band; int rssi; long ageMs = -1; boolean noPortal; boolean pinned; }
 }
