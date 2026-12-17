@@ -1125,8 +1125,10 @@ test('门户判定不能只认 CAPTIVE_PORTAL：连上很久没验证也要弹',
   assert.match(sample, /autoOpenPortal\("secondary", link\)/,
     '触发后要真的去开登录页');
   // 触发条件必须是"事实"（连上多久），不是"猜一个时限"：
-  // 常量必须有注释说明这个 ROM 为什么不给能力位，否则以后会被当魔法数删掉。
-  assert.match(daemon, /不给副链打 CAPTIVE_PORTAL/);
+  // 常量附近必须说明为什么不用能力位（它来得晚、要等退避周期），否则会被当魔法数删掉。
+  const guessDoc = daemon.slice(daemon.indexOf('/** 副链连上后多久还没通过验证'),
+    daemon.indexOf('RECHECK_MIN_GAP_MS'));
+  assert.match(guessDoc, /能力位|退避周期/, 'PORTAL_GUESS_MS 要说明为何不用能力位');
 });
 
 test('诊断把四段分开说，且判不出来时明说不知道', () => {
@@ -1341,7 +1343,7 @@ test('publish 稳定态不重写文件：签名未变时 ts 不前进，最多 6
   const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
   assert.match(daemon, /PUBLISH_REFRESH_MS = 60_000L/);
   const start = daemon.indexOf('private static void publish()');
-  const end = daemon.indexOf('/** 通知栏里永远只有一条模块通知');
+  const end = daemon.indexOf('private static final String NOTIFY_TAG');
   assert.ok(start > 0 && end > start, 'publish() 必须存在');
   const body = daemon.slice(start, end);
   // 两个 ts 先占位再算签名；否则时间戳每轮都变，签名永远"变了"。

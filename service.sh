@@ -1,8 +1,7 @@
 #!/system/bin/sh
 # 双WiFi 守护生命周期：启动 / 卸载还原。
 # 还原原则：进程退出 → binder 死亡 → 系统自动 releaseNetworkFor 拆第二条链路；
-# 本脚本只负责把多网络模式位设回 0，不碰任何保存网络、密码，也不改任何系统设置
-# （早期版本会关整机 Doze，实测无效且费电，已整段删除）。
+# 本脚本只把多网络模式位设回 0，不碰保存网络、密码或系统设置。
 
 MODDIR=${0%/*}
 # 用相对文件名调用时（cd 目录后 sh service.sh），${0%/*} 会原样返回文件名而不是目录，
@@ -14,24 +13,19 @@ DUALWIFI_ENABLE=${DUALWIFI_ENABLE:-1}
 
 log() { echo "[dualwifi][$(date '+%H:%M:%S')] $*" >> /data/local/tmp/dualwifi-service.log; }
 
-# 判"守护在不在"。
-# 2026-11-29 之前这里靠 pkill/pgrep -f 匹配命令行，带 `$` 锚定的那条**恒失败**：
-# toybox 读 /proc/cmdline 时把末尾的 NUL 当成空格，`DualWifiDaemon$` 永远对不上。
-# 于是 stop_daemon 一直是空动作——所谓"重启服务"其实什么也没停，老进程还占着
-# WifiLock 和 NetworkCallback，新起的那个直接被这套状态顶回去。
-# 现在以 PID 文件为准（守护启动时写），/proc 确认它还活着；没有 PID 文件
-# （老版本守护）才退回 pgrep 兜底。
+# 判"守护在不在"：以 PID 文件为准（守护启动时写），/proc 确认它还活着；
+# 没有 PID 文件（老版本守护）才退回 pgrep 兜底。
+# 不用 pkill/pgrep -f 匹配命令行：toybox 把 cmdline 末尾 NUL 当空格，带 `$` 锚定恒失败。
 daemon_alive() {
   pid=$(cat /data/adb/dualwifi/pid 2>/dev/null)
   case $pid in
     ''|*[!0-9]*) pgrep -f dualwifi.DualWifiDaemon >/dev/null 2>&1 ;;
     *)
       [ -d "/proc/$pid" ] || return 1
-      # 只认号码会认错人：设备重启后 PID 空间重置，同一个号会被别的进程占住。
-      # 2026-11-30 实测——开机时 /proc/7598 恰是另一个进程（上一轮的守护号），
-      # 于是判"已经在跑、跳过"，守护整夜没起来，面板一直说"服务未运行"。
-      # grep 直接吃 NUL 分隔的 cmdline，不需要 tr 再 fork 一次。
-      # 匹配类名而不是目录名：service.sh 自己的命令行里就有 "dualwifi"。
+      # 只认号码会认错人：重启后 PID 空间重置，同一个号会被别的进程占住。
+      # 必须核对 cmdline 里的类名，否则会把别的进程当成守护、误判"已在跑"。
+      # grep 直接读 NUL 分隔的 cmdline，不用 tr 再 fork 一次。
+      # 匹配类名而不是目录名：service.sh 自己的命令行里也有 "dualwifi"。
       grep -q dualwifi.DualWifiDaemon "/proc/$pid/cmdline" 2>/dev/null
       ;;
   esac
@@ -57,12 +51,11 @@ stop_daemon() {
       ;;
   esac
   # 刻意**不删** pid 文件：它是"这个守护曾经是谁"的唯一凭据。
-  # 删掉之后判活只能退回"心跳还新鲜＝大概活着"，于是刚杀完的面板还会说"服务运行中"
-  # （心跳 90 秒窗口内一直新鲜）——实测过，正是这个坑。
+  # 删掉后判活只能退回"心跳新鲜＝大概活着"，刚杀完的面板还会说"服务运行中"。
   # 留着它，读的一方看到 pid 却 /proc 里没有，就能干脆地说"已经没了"。
   # 守护下次启动会覆盖，卸载时由 restore 负责清。
-  # PID 文件缺失时的兜底。这里可以用 pgrep：它在 service.sh 里被调用，
-  # 调用方的命令行（sh .../service.sh）不含类名，pgrep 自身也会被它排除。
+  # PID 文件缺失时的兜底。这里可以用 pgrep：调用方命令行（sh .../service.sh）不含类名，
+  # pgrep 自身也会被它排除。
   for p in $(pgrep -f dualwifi.DualWifiDaemon 2>/dev/null); do
     kill "$p" 2>/dev/null
   done
@@ -77,9 +70,8 @@ restore() {
   stop_daemon
   # 只有卸载/还原才清 PID 文件：模块都不要了，别在状态目录里留凭据。
   rm -f /data/adb/dualwifi/pid
-  # 门户归属：新方案不动系统包（靠我们入口别名 + 首选 Activity 切换），这里先收起
-  # 模块写入的首选并停用别名。旧版本选 module 时曾整包禁用系统登录窗，仍要恢复，
-  # 否则用户卸载/还原后系统永远弹不出门户登录页。
+  # 门户归属不动系统包（靠入口别名 + 首选 Activity 切换），这里收起模块写入的首选并停用别名。
+  # 系统登录窗也一并恢复，否则卸载/还原后系统永远弹不出门户登录页。
   cmd package clear-package-preferred-activities dualwifi.portal >/dev/null 2>&1
   pm disable dualwifi.portal/dualwifi.portal.PortalEntry >/dev/null 2>&1
   if pm list packages -d 2>/dev/null | grep -qx 'package:com.android.captiveportallogin'; then
@@ -95,10 +87,9 @@ restore() {
   exit 0
 }
 
-# 门户浏览器是独立 APK（约 0.9 MB，渲染交给系统 WebView），不装它，面板上"网页登录"点了不会有任何反应。
+# 门户浏览器是独立 APK（渲染交给系统 WebView），不装它，面板上"网页登录"点了不会有任何反应。
 # 模块自带一份，开机比对"设备上已装的那份"与"包内这份"的内容，不一致就覆盖安装。
-# 不能只判包名是否存在：从自带 GeckoView 的旧版升级上来，旧浏览器同样占着这个包名，
-# 会被当成"已装"跳过，用户手里就还是那个 200 MB 的旧引擎。
+# 不能只判包名是否存在：旧版浏览器同样占着这个包名，会被当成"已装"跳过。
 # pm install -r 保留应用数据，门户账号不会被清掉。
 # 开机早期 PackageManager 可能还没就绪，所以要重试，不能一次失败就放弃。
 ensure_portal_app() {

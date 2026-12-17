@@ -10,8 +10,8 @@ JAR=$DEVKIT/toolchain/android-sdk/platforms/android-37.2/android.jar
 FW=$DEVKIT/tmp/framework-wifi.jar
 DIR=$(cd "$(dirname "$0")" && pwd)
 
-# 只清中间产物，不要整目录删：build/ 底下还放着打好的交付包（dualwifi-v1.0.zip，195MB），
-# 一句 rm -rf build 会连它一起清掉，而且不报错——2026-11-28 20:12 就这样丢过一个包。
+# 只清中间产物，不要整目录删：build/ 底下还放着打好的交付包，
+# rm -rf build 会连它一起清掉且不会报错。
 rm -rf "$DIR/build/classes" "$DIR/build/dex"
 mkdir -p "$DIR/build/classes" "$DIR/build/dex"
 

@@ -16,25 +16,23 @@ import java.util.*;
 import org.json.*;
 
 /**
- * Privileged command-line bridge for the Web UI.
+ * Web UI 的特权命令行桥接，以 app_process 运行。
  *
- * 状态目录必须和守护用同一个：曾经守护写到模块目录外、面板还读模块目录里，
- * 结果就是"面板说没连上、其实连着"（2026-11-28 整包安装后暴露）。
- * 放在模块目录外还有一个原因：KernelSU 重装模块会把模块目录整个换掉。
+ * 状态目录必须与守护共用同一路径，否则面板与守护各读一份、对连接状态得出矛盾结论。
+ * 放在模块目录外：KernelSU 重装模块会替换整个模块目录，运行状态不能存在其中。
  */
 public final class WebUiCli {
-  // 只有这一个路径常量：模块目录里不再存任何运行状态。
+  // 运行时状态的唯一根目录，所有状态文件都在这里。
   private static final File STATE = new File("/data/adb/dualwifi");
   private static final File PREFS = new File(STATE, "preferences.json");
 
   private static final File STATUS = new File(STATE, "status.json");
-  /** 自己认识的状态契约版本。守护写更高版本时，说明面板比模块旧，
-   *  双方对字段含义的理解可能已经不一致——这时宁可明说"请更新"，
-   *  也不要拿旧读法去解释新字段。详见 `文档/状态契约.md`。 */
+  /** 本 CLI 认识的状态契约版本；守护写入更高版本时字段含义可能已变，面板只报"请更新"而不猜读。
+   *  详见 `文档/状态契约.md`。 */
   private static final int CONTRACT = 3;
   /** 上一次扫描的成品。webui.sh 的 scan 分支直接读它，省掉起 JVM 与等系统扫描。 */
   private static final File SCAN = new File(STATE, "scan.json");
-  /** 系统一次扫描要 3～6 秒才回填缓存，原实现只等 1.5 秒，缓存被清时就会读到空表。 */
+  /** 等待扫描缓存回填的上限：系统回填较慢，等待不足会读到空表。 */
   private static final long SCAN_WAIT_MS = 6000L;
   private static WifiManager manager;
 
@@ -51,11 +49,9 @@ public final class WebUiCli {
       } else {
         if (args.length != 1) throw new IllegalArgumentException("expected one action");
         switch (args[0]) {
-          // status 这条正常路径根本不进这里：webui.sh 发现是 status 就直接读文件返回，
-          // 不启 JVM（一次 app_process 要 986ms，而读完三个小文件只要 10ms）。
-          // 面板只在快路径报 running=false 时才回来调 status-deep，那时才需要
-          // 向系统查主网——守护不在时只有 getConnectionInfo() 知道主网是谁。
-          // 两个名字指向同一份实现，不留第二套逻辑。
+          // status 的常规路径由 webui.sh 直接读文件返回，不启 JVM；这里只处理
+          // 快路径报 running=false 后的 status-deep，此时才需向系统查主网。
+          // 两个名字共用同一实现，不留第二套逻辑。
           case "status": case "status-deep": out = status(); break;
           case "diagnose": out = diagnose(); break;
           case "scan": out = scan(); break;
@@ -70,22 +66,19 @@ public final class WebUiCli {
     }
   }
 
-  /** 深查询版状态：只在面板发现快路径报 running=false 时才走到这里。
-   *  守护在跑时状态文件就是权威；守护不在时那份记录可能停在几小时前，
-   *  主网只能问系统（getConnectionInfo）——这一步要起 JVM 还要进 Android API，
-   *  所以绝不能放在开屏必经路径上（开屏走 webui.sh 的直读快路径，10ms）。
-   *  两条路径的输出形状必须一致：面板只认 status / running / stale 三个键。 */
+  /** 深查询版状态，仅在快路径报 running=false 时使用。
+   *  守护不在时状态文件可能过期，主网须向系统 getConnectionInfo() 查询；这一步要起 JVM
+   *  并进入 Android API，不能放进开屏必经路径。两条路径输出形状须一致，面板只认
+   *  status / running / stale 三个键。 */
   private static JSONObject status() throws Exception {
     JSONObject out = new JSONObject().put("ok", true);
     JSONObject stat = readJson(STATUS);
     if (stat == null) stat = new JSONObject();
     boolean alive = daemonProcessAlive();
     boolean running = alive && heartbeatFresh();
-    // 守护不在时状态文件可能不存在或很旧：主网仍要如实显示，否则面板会把
-    // "已经连着主网"说成"未连接"，还会把扩展列表整片置灰。
-    // 只在守护确实没跑时才查系统——守护在跑时双链下 getConnectionInfo() 可能是副链。
-    // 这是全仓唯一允许"绕过真源直接问系统"的状态读取点，所以必须留下痕迹：
-    // primarySource=system 会一路传到面板，让用户知道这半边信息不是守护测的。
+    // 守护不在时状态文件可能过期，主网仍要如实显示，否则面板把已连主网说成未连接。
+    // 只在守护确实没跑时才查系统——双链下 getConnectionInfo() 可能是副链。
+    // 这是唯一允许绕过真源直接问系统的读取点，primarySource=system 会传到面板标明来源。
     String primarySource = "daemon";
     if (!running) {
       if (hasPrimary(stat)) primarySource = "daemon-stale";
@@ -93,45 +86,32 @@ public final class WebUiCli {
     }
     int schema = stat.optInt("schema", 1);
     long ts = stat.optLong("ts", 0);
-    // age 是"这份快照离现在多久"，不是"状态还新不新鲜"：链路稳定时守护本来
-    // 就不重写它（见守护 publish 的注释）。判活只能看 running（心跳）。
+    // age 是快照距今多久，不代表状态新鲜度：链路稳定时守护本就不重写，判活只看 running（心跳）。
     long age = ts > 0 ? Math.max(0, System.currentTimeMillis() - ts) : -1;
-    // 主网的新鲜度必须单独算：副链每轮都在写，主网可能十分钟前就没确认了。
-    // 拿整个文件的 ts 当主网的 ts，会把"十分钟没核对"说成"三秒前"。
+    // 主网新鲜度须单独算：副链每轮都写、主网却可能很久未确认，用文件 ts 会高估其新鲜度。
     JSONObject primaryLink = stat.optJSONObject("primaryLink");
     long primaryTs = primaryLink == null ? 0 : primaryLink.optLong("ts", 0);
     long primaryAge = primaryTs > 0 ? Math.max(0, System.currentTimeMillis() - primaryTs) : -1;
     out.put("status", stat);
     out.put("running", running);
-    // 进程还在、心跳却停了 = 卡死。和"根本没启动"是两回事：
-    // 前者要重启服务，后者要查模块有没有装上，面板不能把两者说成同一句话。
+    // 进程在、心跳停 = 卡死，与"根本没启动"不同：前者要重启服务，后者要查模块是否装上。
     out.put("stale", alive && !running);
-    // 契约版本：守护写了比本 CLI 更新的结构时，旧读法可能把新字段解释错，
-    // 这时面板只能说"请更新模块"，不许猜。详见 `文档/状态契约.md`。
+    // 契约版本：守护写入更新结构时旧读法会误解新字段，面板只能提示更新，不许猜。详见 `文档/状态契约.md`。
     out.put("schema", schema);
     out.put("contract", schema > CONTRACT ? "newer" : "ok");
     out.put("age", age);
     out.put("primaryAge", primaryAge);
     out.put("primarySource", primarySource);
-    // 门户归属单独补一份：status.json 里有，但它可能是几小时前写的，
-    // 而面板只认这个字段决定显示「系统窗口」还是「模块窗口」。守护没跑时
-    // 不补就会一律说成系统窗口——用户照着按钮点「改用模块」，其实早就是模块了。
+    // 门户归属单独补：status.json 里的值可能过期，而面板只认此字段决定显示哪种窗口；
+    // 守护没跑时不补会一律说成系统窗口，误导用户去点"改用模块"。
     out.put("portalOwner", readPortalOwner());
     return out;
   }
 
-  /** 一次性回答「卡在哪一段」：选网 → 系统受理 → 链路 → 门户。
-   *
-   *  为什么需要它：面板上那些提示（「接入点没接受请求」「设备拒绝了请求」）都是猜的，
-   *  用户和开发者都无从下手。这里把四段分开判，每段要么给证据，要么明说「不知道」。
-   *
-   *  证据只有两处来源，不在别处再造第三套：
-   *    ① 守护写的 status.json —— stage / stageWhy 是它亲眼看到的（发单、超时、caps）；
-   *    ② 此刻能直接问到的系统事实 —— 目标接入点还在不在扫描缓存里。
-   *  后者特别重要：`No secondary cmm candidate` 这类系统内部判断我们看不到，
-   *  但"这台 AP 现在还在不在扫描结果里"是等价的、我们能看见的证据。
-   *
-   *  判不出来就写 unknown，绝不为了话好听而编一个原因。 */
+  /** 分段诊断「卡在哪一段」：选网 → 系统受理 → 链路 → 门户。
+   *  面板的提示是猜测，这里每段要么给证据、要么明说「不知道」，判不出就写 unknown。
+   *  证据只取两处：守护写入的 stage/stageWhy，以及此刻扫描缓存里目标是否还在
+   *  （后者是"系统能否看到该 AP"的等价可见证据），不在别处再造第三套。 */
   private static JSONObject diagnose() throws Exception {
     JSONObject stat = readJson(STATUS);
     if (stat == null) stat = new JSONObject();
@@ -162,9 +142,7 @@ public final class WebUiCli {
       selDetail = why.isEmpty() ? "目标 " + (secondary.ssid.isEmpty() ? "未定" : secondary.ssid) : why;
     }
     if (!targetBssid.isEmpty()) {
-      // 链路已经建成时，"现在不在扫描缓存里"是必然的——建好之后守护就不扫了，
-      // 缓存自然会老化。这时候还照念这句话，就成了自相矛盾（上一行说已建成，
-      // 下一行说扫不到），正是契约里要杜绝的"陈述环失真"。
+      // 链路建成后守护不再扫描、缓存自然老化，此时"扫不到"属正常，不可与"已建成"自相矛盾。
       boolean settled = "ONLINE".equals(stage) || "CONNECTED".equals(stage) || "PORTAL".equals(stage);
       if (settled) selDetail += "；已在这台接入点上建成链路";
       else if (seen == null) selDetail += "；这台接入点此刻已不在扫描缓存里";
@@ -181,9 +159,8 @@ public final class WebUiCli {
       // 45 秒内没有候选是常态失败：发单后系统要自己扫一轮，扫不到就静默等到超时。
       sysState = "wait";
       sysDetail = "请求已交给系统，正在等它把目标接入点扫进候选";
-      // 判据是"新鲜度"，不是"缓存里有没有"：缓存能留几分钟，系统选候选只用当轮扫描。
-      // 2026-12-06 16:25 就是这样——缓存里明明有 3b:e3，系统两轮扫描都没带回它，
-      // 白等满 45 秒。只看"在不在缓存"会给出"一切正常"的假安慰。
+      // 判据是"新鲜度"而非"在不在缓存"：缓存可留存数分钟，系统选候选只用当轮扫描；
+      // 只看缓存会给"一切正常"的假安慰。
       boolean staleTarget = !targetBssid.isEmpty()
           && (seen == null || (seenAgeMs >= 0 && seenAgeMs > 60000L));
       if (staleTarget) {
@@ -299,13 +276,10 @@ public final class WebUiCli {
     return linkOf(stat, "primary").present;
   }
 
-  /** 守护没跑时的兜底：只能从系统问出主网是谁，问不出它验没验证。
-   *
-   *  `getConnectionInfo()` 只给 SSID/BSSID/频率，`VALIDATED` 与 `CAPTIVE_PORTAL`
-   *  挂在 NetworkCapabilities 上，而那些能力属于"当前默认网络"，双链路下
-   *  未必是主网那一张。所以这里宁可把 validated 写成 null（未知），
-   *  也不写 false——false 会让面板说"未联网，点此登录"，把好端端的网络说成待认证。
-   *  读方必须把 null 当第三态显示，契约文档里有这一条。 */
+  /** 守护没跑时的兜底：从系统问主网身份，但问不到验证状态。
+   *  getConnectionInfo() 只有 SSID/BSSID/频率；VALIDATED 等能力挂在默认网络的
+   *  NetworkCapabilities 上，双链下未必是主网。故 validated 写 null（未知）而非 false，
+   *  否则面板把正常网络说成待认证；读方须把 null 当第三态显示。 */
   private static void fillPrimaryFromSystem(JSONObject stat) throws Exception {
     WifiInfo info = wifi().getConnectionInfo();
     if (info == null) return;
@@ -323,24 +297,17 @@ public final class WebUiCli {
             .put("ts", now).put("source", "system"));
   }
 
-  /** 守护是不是"在干活"。进程在 ≠ 在干活：2026-11-28 那个守护卡在一条 su 通知命令上，
-   *  进程活了三小时，日志和状态文件全停那一刻，掉线不重连，面板却照样显示"已连接"。
-   *  所以除了看进程，还要看心跳文件（守护每轮巡检写一次）。
-   *  超过 90 秒没更新就当作没在跑——面板会如实说服务没响应，而不是骗人。
-   *  心跳文件不存在（老版本或刚装还没跑第一轮）时只按进程判断，不误报。 */
+  /** 守护是否"在干活"：进程存在不等于在工作，还须心跳新鲜（守护每轮巡检刷新）。
+   *  心跳超过 90 秒未更新即视为没在跑，面板据实报服务无响应；
+   *  心跳文件不存在（老版本或首轮未跑）时只按进程判断，不误报。 */
   private static boolean daemonRunning() {
     return daemonProcessAlive() && heartbeatFresh();
   }
 
-  /** 守护在不在。三步：读 PID 文件 → 看 /proc 里还有没有这个号 → **核对它不是别人**。
-   *  pid 文件在进程被 kill 之后不会被清理，只看文件会把死掉的进程说成活的；
-   *  而 PID 号还会被复用，只看号码会把系统里的别的进程说成守护。两件事都实测踩过。
-   *  没有 PID 文件（老版本守护、或刚装上还没跑第一轮）时退化为"心跳新鲜即算在跑"：
-   *  宁可把卡死说成在跑，也不要把活着的服务报成"没运行"——后者会让用户去重装一个
-   *  完全正常的模块，代价大得多。
-   *  ⚠ 不能用 pgrep：实测这台机器上 `pgrep -f 'DualWifiDaemon$'` 恒失败
-   *  （toybox 把 cmdline 尾部的 NUL 当空格，`$` 锚不上），去掉锚定又会命中
-   *  pgrep 自己的命令行。两条路一条恒假一条恒真，都没有可用性。 */
+  /** 守护进程是否存在：读 PID 文件 → 看 /proc 是否有该号 → 核对 cmdline 确为我们自己的类。
+   *  PID 文件不会随进程退出清理、号码也会被复用，只凭其一都会误判，故须核对 cmdline。
+   *  无 PID 文件时退化为"心跳新鲜即算在跑"：宁可把卡死说成在跑，也不误报"没运行"误导用户重装。
+   *  不用 pgrep：toybox 把 cmdline 尾部 NUL 当空格致锚定失败，去掉锚定又会命中 pgrep 自身。 */
   private static boolean daemonProcessAlive() {
     String pid = "";
     try {
@@ -348,11 +315,9 @@ public final class WebUiCli {
       if (f.isFile()) pid = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8).trim();
     } catch (Throwable ignore) {}
     if (!pid.matches("\\d+")) return heartbeatFresh();
-    // PID 号会被复用：设备重启后 PID 空间重置，同一个号归了别的进程。
-    // 只看 /proc/<pid> 在不在，就会把系统里的别的进程认成守护——2026-11-30 实测，
-    // 旧号 7598 开机时被占用，service.sh 判"already running, skip"，守护整夜没起来。
-    // 所以必须核对 cmdline 里有没有我们的类名。cmdline 是 NUL 分隔的，
-    // 解码成字符串后直接做包含判断即可（不要锚定结尾，toybox 会把尾 NUL 当空格）。
+    // PID 号在重启后会被复用，只凭 /proc/<pid> 存在会把别的进程认成守护；
+    // 必须核对 cmdline 含我们的类名。cmdline 以 NUL 分隔，解码后做包含判断即可，
+    // 不要锚定结尾（toybox 把尾 NUL 当空格）。
     File proc = new File("/proc", pid);
     if (!proc.isDirectory()) return false;
     try {
@@ -413,8 +378,7 @@ public final class WebUiCli {
     boolean requestActive = stat != null
         && "REQUESTING".equals(stat.optString("phase", stat.optString("state", "")));
     if (!requestActive) {
-      // 息屏或刚唤醒时扫描缓存会被系统清空，而单次扫描要 3～6 秒才回填。
-      // 原来固定等 1.5 秒就返回，于是"已连接"与"未发现附近网络"同时出现。
+      // 息屏或唤醒时扫描缓存会被清空，回填较慢；等待不足会出现"已连接"与"无附近网络"并存的矛盾。
       WifiManager wifi = wifi();
       long before = newestStamp(wifi);
       run("cmd", "wifi", "start-scan");
@@ -474,9 +438,8 @@ public final class WebUiCli {
           || (stat == null && matchesPrimary(primary, ap.SSID, bssid, band));
       String role = isPrimary ? "primary"
           : matchesStatus(stat, "secondary", ap.SSID, bssid, band) ? "secondary" : "";
-      // 门户标记直接读契约字段。原来这里调 needsPortal()，它在 UP/CHECKING 时也返回
-      // true，等于把"已验证或刚连上"也说成"门户认证中"——面板上那句"门户认证中"
-      // 因此经常是假的。守护已经明确写了 portal 真假，读方不该再自己推。
+      // 门户标记直接读契约字段：守护已明确写出 portal 真假，读方不该自行推断
+      // （链路 UP/CHECKING 并不等于门户认证中）。
       boolean portal = !role.isEmpty() && Boolean.TRUE.equals(linkOf(stat, role).portal);
       networks.put(new JSONObject().put("ssid", ap.SSID).put("band", band).put("rssi", ap.level)
           .put("bssid", bssid).put("security", security).put("saved", saved)
@@ -499,11 +462,9 @@ public final class WebUiCli {
     return best;
   }
 
-  /** 主动发起一次扫描，最多等约 3 秒。系统的扫描缓存随时可能被清，
-   *  缓存空不等于网络不存在——这时该模块自己重扫，而不是叫用户回去点刷新。
-   *  前 1.4 秒只认原来那台接入点（尽量别换），之后同 SSID 的兄弟接入点也接受：
-   *  多 AP 环境下系统自己也会换，换到同 SSID 的另一台对用户毫无区别。
-   *  放宽只发生在"找哪台 AP"，SSID 不同绝不顶替。 */
+  /** 主动重扫再匹配：缓存被清不代表网络不存在，应自行重扫而非让用户刷新。
+   *  先只认原接入点，数轮后放宽到同 SSID 同频段的兄弟 AP（多 AP 下系统自己也会换）；
+   *  放宽仅限"找哪台 AP"，SSID 不同绝不顶替。 */
   private static ScanResult rescanAp(WifiManager wifi, Target t) {
     try { wifi.startScan(); } catch (Exception ignored) { }
     for (int i = 0; i < 7; i++) {
@@ -520,23 +481,18 @@ public final class WebUiCli {
     String security = fields[3], password = fields[4];
     if (!supportsSecurity(security)) throw new IllegalArgumentException("unsupported security");
     WifiManager wifi = wifi();
-    // 面板上那一条来自几十秒前的扫描快照，而这里读的是系统**当前**的扫描缓存。
-    // 缓存被系统清掉（或刚好刷过一轮）时这条就不在表里——2026-12-06 实测，用户点了
-    // 一条明明在列表里的网络，得到的就是 "access point not found"。
-    // 处理顺序：精确匹配 → 主动重扫再匹配 → 同 SSID 兄弟接入点 → 还不够才算真没了。
+    // 面板列表来自旧的扫描快照，这里读的是系统当前缓存；缓存被清时列表里的网络可能不在表里。
+    // 处理顺序：精确匹配 → 主动重扫 → 同 SSID 兄弟 AP → 都不中才算真没有。
     ScanResult selected = findAp(wifi, target, false);
     if (selected == null) selected = rescanAp(wifi, target);
     if (selected == null) throw new IllegalStateException("access point not found; rescan");
     if (!target.bssid.equalsIgnoreCase(selected.BSSID)) {
-      // 同一 SSID 的兄弟接入点是同一个网络（同子网、用户无感），系统自己在多 AP
-      // 环境下也会这么换。既然扫描里只剩它，就按它建链，别把用户挡回去重扫。
-      // 注意这只放宽"找哪台 AP"，SSID 仍然必须一致——不同 SSID 绝不会互相顶替。
+      // 同 SSID 兄弟 AP 属同一网络（同子网、用户无感），系统也会自行换；按它建链即可。
+      // 只放宽"找哪台 AP"，SSID 仍须一致。
       target = new Target(target.ssid, selected.BSSID, String.valueOf(target.band));
     }
-    // 安全类型以后端刚扫到的这一条为准，不拿前端那份快照做相等比较。
-    // 开放型校园网（WHUT-DORM 就是）同一接入点会同时广播 open 与 OWE，
-    // 两次扫描取到哪一个都正常；当成"已变化"会把正常连接挡在门外——
-    // 用户看到的"接入点或安全类型已变化"就是这么来的，配置其实没变。
+    // 安全类型以刚扫到的这条为准，不与前端快照比较：同一 AP 可能同时广播 open 与 OWE，
+    // 两次取到哪个都正常，当成"已变化"会错挡正常连接。
     String actualSecurity = security(selected.capabilities);
     if (!supportsSecurity(actualSecurity)) throw new IllegalArgumentException("unsupported security");
     security = actualSecurity;
@@ -548,9 +504,7 @@ public final class WebUiCli {
         : matchesStatus(stat, "secondary", target.ssid, target.bssid, target.band) ? "secondary"
         : matchesPrimary(primary, target.ssid, target.bssid, target.band) ? "primary" : "";
     if (!role.isEmpty()) {
-      // portal 只报"守护明确说需要登录"，不知道就报 false：
-      // 原来这里用 needsPortal()，而它在 UP 时也返回 true，等于告诉面板
-      // "已验证的链路还需登录"。面板当前没消费这个字段，但错值留着迟早误导人。
+      // portal 只报"守护明确说需要登录"，未知报 false；不能据链路 UP 推断，否则把已验证链路说成待登录。
       return connectResult(true, networkId >= 0,
           Boolean.TRUE.equals(linkOf(stat, role).portal), role);
     }
@@ -562,14 +516,13 @@ public final class WebUiCli {
     boolean sameBandAsPrimary = stat != null && knownPrimaryBand != 0
         ? target.band == knownPrimaryBand
         : validPrimary && target.band == frequencyBand(primary.getFrequency());
-    // 面板只负责扩展链路。同频段目标等于"换主网"，那条路会拆掉已在跑的副链，
-    // 归用户在系统 Wi-Fi 设置里决定；这里在写任何配置之前就拒绝，
-    // 避免顺手把保存网络打开、引出一次系统自动切网。
+    // 面板只管扩展链路；同频段目标等于换主网，会拆掉在跑的副链，归系统 Wi-Fi 设置处理。
+    // 写配置前先拒绝，避免顺手启用保存网络引发系统自动切网。
     if (sameBandAsPrimary) throw new IllegalStateException("primary band; switch it in system settings");
     if (!running) throw new IllegalStateException("daemon is not running");
     if (networkId < 0) networkId = addProfile(wifi, target.ssid, security, password);
-    // 用户这次带了密码，就一定是"我知道这条的密码"（首次连接，或路由器换过密码）。
-    // 已保存的 profile 也要跟着改：否则面板点了半天，系统用的还是那份旧凭据。
+    // 带密码即表示用户确认该网络凭据（首次连接或路由器改密）；已保存的 profile 须同步更新，
+    // 否则系统仍用旧凭据。
     else if (!password.isEmpty()) updatePassword(wifi, networkId, security, password);
     if (networkId >= 0) enableSavedProfile(wifi, networkId);
     JSONObject prefs = new JSONObject()
@@ -600,13 +553,9 @@ public final class WebUiCli {
         && bssid.equalsIgnoreCase(primary.getBSSID()) && ssid.equals(displaySsid(primary.getSSID()));
   }
 
-  /** 契约形状的链路视图。`validated` / `portal` 用 Boolean，null 表示"不知道"——
-   *  这不是偷懒，是第三种事实：守护没跑时只能向系统问到 SSID，问不到验证状态。
-   *  把"未知"写成 false，面板就会说"未联网，点此登录"，把正常的网络说成待认证。
-   *
-   *  全仓所有"从 status.json 读一条链路"的地方都必须经过 linkOf()。
-   *  原来每个读点多自己拼一遍平铺键，schema 一变就有的人读到了、有的人没读到——
-   *  2026-12-06 那四个症状全部是这么产生的。 */
+  /** 契约形状的链路视图。validated / portal 用 Boolean，null 是"未知"这一第三态：
+   *  守护没跑时只能问到 SSID，写成 false 会让面板把正常网络说成待认证。
+   *  所有从 status.json 读链路的地方都必须经 linkOf()，避免各读点自行拼键、schema 变更时漏读。 */
   private static final class Link {
     boolean present;
     String ssid = "";
@@ -632,7 +581,7 @@ public final class WebUiCli {
       link.portal = nested.isNull("portal") ? null : Boolean.valueOf(nested.optBoolean("portal", false));
       return link;
     }
-    // ---- 以下只服务 schema<3 的旧状态文件，v1.14 随兼容键一起删 ----
+    // ---- 以下仅兼容 schema<3 的旧状态文件（平铺键），新文件走上面的契约分支 ----
     if (primary) {
       link.ssid = stat.optString("primary", "");
       link.bssid = stat.optString("primaryBssid", "");
@@ -644,8 +593,7 @@ public final class WebUiCli {
       link.ssid = stat.optString("ssid", "");
       link.bssid = stat.optString("secondaryBssid", "");
       link.band = stat.optInt("band", 0);
-      // 旧文件从来没有写过"副链在不在"：只能按阶段推。这是唯一一处允许推断的地方，
-      // 因为旧文件确实没这个字段，别无选择；schema>=3 之后不再走这条分支。
+      // 旧文件没有"副链在不在"字段，只能按阶段推断，这是唯一允许推断处；schema>=3 不走此分支。
       String phase = stat.optString("state", "");
       link.present = !link.ssid.isEmpty() && link.band != 0
           && ("UP".equals(phase) || "CHECKING".equals(phase) || "PORTAL".equals(phase));
@@ -661,17 +609,14 @@ public final class WebUiCli {
     if (!have.present) return false;
     if (!ssid.equals(have.ssid)) return false;
     if (band != 0 && have.band != 0 && band != have.band) return false;
-    // 副链的 BSSID 来自能力回调，系统同步查能力时常常脱敏成空串。空值不能拿来否决，
-    // 否则每次点"网页登录"都回"接入点已变化、请刷新"，而实际什么都没变。
+    // 副链 BSSID 来自能力回调，常被系统脱敏成空串；空值不可用作否决条件，否则误报"接入点已变化"。
     if (!bssid.isEmpty() && !have.bssid.isEmpty() && !bssid.equalsIgnoreCase(have.bssid)) return false;
     return true;
   }
 
   private static boolean needsPortal(JSONObject stat, String role) {
-    // 门户能力位是系统验证结果的瞬时快照，用户从看到"需要登录"到点下按钮之间经常已经变过。
-    // 这里只挡"这条链路根本不在这"的情况——用户主动点了"网页登录"就是明确意图，
-    // 门户到底有没有、是哪一页，由浏览器里的探测去回答。
-    // 所以判据只有一条：这条链路在不在。不要再往里加"系统说需不需要"。
+    // 门户能力位是瞬时快照，用户点"网页登录"时可能已变；这里只判链路在不在，
+    // 门户究竟有没有、是哪一页交给浏览器探测。不要再加"系统说需不需要"的判据。
     if (stat == null) return false;
     return linkOf(stat, role).present;
   }
@@ -744,17 +689,16 @@ public final class WebUiCli {
     return new JSONObject().put("ok", true).put("queued", true);
   }
 
-  /** 系统默认的门户登录包（AOSP 标准名）。只在升级时把旧版本禁用的它恢复回来；
-   *  新切换逻辑不再禁用整个包，系统始终留作兜底。 */
+  /** 系统默认的门户登录包（AOSP 标准名）。升级时把旧版本禁用的它恢复回来；
+   *  切换逻辑不禁用整个包，系统始终留作兜底。 */
   private static final String CAPTIVE_PKG = "com.android.captiveportallogin";
   private static final File PORTAL_OWNER = new File(STATE, "portal-owner");
 
   /** 门户登录交给谁：system = 系统登录窗（默认）；module = 模块自带浏览器。
-   *
-   *  系统发门户登录用的是隐式 intent android.net.conn.CAPTIVE_PORTAL，由包管理器按
-   *  “默认打开方式”解析。切换 = 开关我们的入口别名（PortalEntry）+ 写入/清除首选
-   *  Activity；系统包全程启用。android:priority 在 Android 16 实测被忽略，不能靠它
-   *  自动胜出，所以 root 通过隐藏接口写首选 Activity，详见 PortalRouting。 */
+   *  系统发的是隐式 intent android.net.conn.CAPTIVE_PORTAL，由包管理器按默认打开方式解析；
+   *  切换 = 开关入口别名（PortalEntry）+ 写入/清除首选 Activity，系统包全程启用。
+   *  android:priority 在 Android 16 被按 0 处理、无法自动胜出，故由 root 经隐藏接口写首选，
+   *  详见 PortalRouting。 */
   private static JSONObject portalOwner(String wanted) throws Exception {
     String owner = readPortalOwner();
     if (wanted != null) {
@@ -785,9 +729,8 @@ public final class WebUiCli {
     Result entry = run("/system/bin/pm", module ? "enable" : "disable",
         "--user", "0", PortalRouting.ENTRY_COMPONENT);
     Result restore = run("/system/bin/pm", "enable", "--user", "0", CAPTIVE_PKG);
-    // 结论只认真实路由，不看退出码：pm 的退出码不可靠（2026-12-06 实测），
-    // 而“首选 Activity 是否真的让系统路由到我们”才是切换有没有生效的唯一判据。
-    // pm 原始输出和最终路由都落 portal-owner.log，面板不看，排障的人能看。
+    // 只认真实路由、不看 pm 退出码（不可靠）：首选是否真让系统路由到我们才是切换生效的唯一判据。
+    // 原始输出与最终路由落 portal-owner.log 供排障，面板不读。
     Context ctx = systemContext();
     try {
       if (module) PortalRouting.preferOurs(ctx);
@@ -892,14 +835,8 @@ public final class WebUiCli {
     return "wpa2".equals(security) && password.matches("[0-9a-fA-F]{64}");
   }
 
-  /**
-   * 给已保存的网络换密码。用户能在面板里主动做这件事，是因为路由器改密码之后
-   * 旧凭据只会一直连不上，而面板原先只有"未保存的网络"才弹密码框——
-   * 等于逼用户去系统设置里删掉这个网络。
-   *
-   * updateNetwork 是整份替换，所以先取出系统里现有的那份再改密码，
-   * 不能凭空 new 一个只有 SSID + 密码的配置（那会把其它字段清空）。
-   */
+  /** 给已保存的网络换密码：路由器改密后旧凭据会一直连不上，须允许就地更新而非逼用户删网络。
+   *  updateNetwork 是整份替换，必须先取出系统现有配置再改密码，不能只 new SSID + 密码（会清空其它字段）。 */
   private static void updatePassword(WifiManager wifi, int networkId, String security, String password) {
     checkPassword(security, password);
     if (password.isEmpty()) return;
@@ -1028,10 +965,8 @@ public final class WebUiCli {
   }
   private static JSONObject readJson(File f) { try { if(!f.isFile())return null; byte[] b=Files.readAllBytes(f.toPath()); return new JSONObject(new String(b,StandardCharsets.UTF_8)); } catch(Throwable t){return null;} }
   private static JSONObject error(String s) { try { return new JSONObject().put("ok",false).put("error",s); } catch (JSONException e) { return new JSONObject(); } }
-  /** 只有这两种异常的消息是写给用户看的（都是我们自己抛的短码）。
-   *  其它异常原来一律压成 "operation failed"，面板再包一层「设备拒绝了请求」——
-   *  一层层抹下来，用户和开发者都无从下手（2026-12-06 就这样卡了半天）。
-   *  现在至少带出异常类名，能分清是 IO、权限还是别的。 */
+  /** 只有这两种异常的消息直接给用户看（我们自抛的短码）；其它异常带出类名，
+   *  以便区分 IO、权限等类型，不压成笼统的 "operation failed"。 */
   private static String message(Throwable t) {
     if (t instanceof IllegalArgumentException || t instanceof IllegalStateException)
       return String.valueOf(t.getMessage());

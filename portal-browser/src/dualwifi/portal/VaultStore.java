@@ -21,13 +21,11 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * 门户账号保险箱：只在浏览器应用私有目录里存一份 AES-GCM 密文。
+ * 门户账号保险箱：应用私有目录里只存一份 AES-GCM 密文，整文件覆盖写。
  *
- * 明文结构 {"hosts": {host: {"user": "...", "pass": "..."}}}，加密后整文件覆盖写。
- * 密钥由固定口令与本机 ANDROID_ID 派生（PBKDF2 两万轮），换设备后旧密文自然解不开，
- * 不会把账号带到别处。root 能读到文件，但没有 ANDROID_ID 也解不开内容。
- *
- * 不存门户 URL、不存 cookie、不存令牌——只保存用户自己打的这一组账号密码。
+ * 明文结构 {"hosts": {host: {"user": "...", "pass": "..."}}}。密钥由固定口令与本机
+ * ANDROID_ID 经 PBKDF2（迭代次数不可降低）派生，换设备后旧密文解不开，账号不会外带；
+ * root 能读文件，但无 ANDROID_ID 也解不开。只存用户手输的账号密码，不存 URL/cookie/令牌。
  */
 final class VaultStore {
   private static final String TAG = "PortalVault";
@@ -39,9 +37,8 @@ final class VaultStore {
   private final Context context;
   private final File file;
 
-  /** 解密结果的缓存。`pull()` 是从页面 JS 主线程同步调过来的，而 PBKDF2 两万轮在
-   *  手机上要几十毫秒——每次填表尝试都现解一遍，门户页会明显卡顿（实测 MutationObserver
-   *  下每秒最多试两次，等于每秒卡两个几十毫秒）。文件没变就直接回缓存。 */
+  /** 解密结果缓存。pull() 由页面 JS 同步调用，而 PBKDF2 派生耗时，每次现解会让填表明显卡顿；
+   *  文件未变则直接回缓存。 */
   private JSONObject cached;
   private long cachedStamp = Long.MIN_VALUE;
 
@@ -119,20 +116,19 @@ final class VaultStore {
 
   private JSONObject hosts() {
     if (!file.isFile() || file.length() == 0) { cached = null; cachedStamp = Long.MIN_VALUE; return null; }
-    // mtime 精度只到秒：同一秒内连写两次靠 size 也未必分得清，所以写入方会主动把
-    // cachedStamp 置成 MIN_VALUE 强制失效，这里的 mtime 判据只兜"外部改过文件"。
+    // mtime 精度只到秒、同秒连写难分辨，故写入方主动置 MIN_VALUE 强制失效；
+    // 这里的 mtime 判据只兜"外部改过文件"。
     long stamp = file.lastModified() * 1000L + file.length();
     if (stamp == cachedStamp) return cached;
     try {
-      // 必须读满：InputStream.read(byte[]) 不保证一次读完，旧实现按"读到的长度"截断，
-      // 短读时密文被砍掉尾巴 → GCM 校验失败 → 整个保险箱静默变空。
+      // 必须读满：InputStream.read(byte[]) 不保证一次读完，短读截断密文会导致 GCM 校验失败、
+      // 保险箱静默变空，故用 readAllBytes。
       byte[] all = java.nio.file.Files.readAllBytes(file.toPath());
       cached = new JSONObject(new String(decrypt(all), StandardCharsets.UTF_8)).optJSONObject("hosts");
       cachedStamp = stamp;
       return cached;
     } catch (Exception e) {
-      // 解不开只有两种可能：换过签名（ANDROID_ID 变了）或文件损坏。两者都救不回来，
-      // 但必须留下痕迹——否则用户只会看到"账号怎么又没了"，查无可查。
+      // 解不开只可能是 ANDROID_ID 变化或文件损坏，均无法恢复，但须留痕以便排查。
       android.util.Log.w(TAG, "vault unreadable: " + e.getClass().getSimpleName());
       cached = null;
       cachedStamp = Long.MIN_VALUE;

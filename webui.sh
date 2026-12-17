@@ -3,24 +3,16 @@ MODDIR=${0%/*}
 DEX="$MODDIR/files/dualwifi.dex"
 [ -s "$DEX" ] || { printf '%s\n' '{"ok":false,"error":"CLI unavailable"}'; exit 1; }
 
-# status 走"直读文件"的快路径，不起 JVM。
-# 实测：一次 app_process 986ms（990/986/995 三次），而面板开屏要的
-# "主网是谁、副链什么状态、服务在不在"全写在 /data/adb/dualwifi 下，
-# cat 一遍 10ms —— 差的 100 倍全花在启动 Java 虚拟机上。
-# 原来面板开屏是 status(986) + scan(4007) 跑完才第一次渲染，用户看到的是
-# 打开后一片空白四五秒；改成直读之后，已连接的链路几十毫秒就出现在屏幕上，
-# 慢的那部分只剩真正的扫描。
-#
-# 分工：这里只做"搬运"——把守护写好的 status.json 原样转发，
-# 再补两个它能算出来的量（进程在不在、心跳新不新）。不碰任何 Android API。
-# 需要向系统查东西的场合（守护没跑时补主网）走 status-deep，那边才启 JVM。
+# status 走"直读文件"的快路径，不起 JVM：开屏要的信息（主网、副链状态、服务在不在）
+# 全在 /data/adb/dualwifi 下，起 JVM 的开销远大于读文件，直读能让已连链路立刻上屏。
+# 这里只做"搬运"：把守护写好的 status.json 原样转发，再补两个能算出的量
+# （进程在不在、心跳新不新），不碰任何 Android API；要向系统查东西才走 status-deep。
 # ⚠ STATE 必须与 WebUiCli.STATE 指向同一目录，改一处就要改另一处（测试会盯）。
 if [ "$1" = status ] && [ "$#" -eq 1 ]; then
   STATE=/data/adb/dualwifi
-  # 三个文件都是一行，用 shell 内建 read 读，不要 cat。
-  # 每次调 cat 都要起一个子进程，这台机器上一趟 fork ≈ 8ms，三次就二十多毫秒——
-  # 比读文件本身贵得多（文件 290 字节）。面板开屏就靠这条命令，一个 fork 都要省。
-  # read 读到无换行结尾的文件会返回 1，但值已经拿到，所以不用管返回值。
+  # 三个文件都是一行，用 shell 内建 read 读，不要 cat：每次 cat 都要起子进程，
+  # fork 开销比读这几个小文件本身大得多。
+  # read 读到无换行结尾的文件会返回 1，但值已拿到，不用管返回值。
   st=''
   read -r st < "$STATE/status.json" 2>/dev/null
   case $st in
@@ -37,10 +29,9 @@ if [ "$1" = status ] && [ "$#" -eq 1 ]; then
     *) [ $(( $(date +%s) - hb )) -lt 90 ] || fresh=false ;;
   esac
   # 判进程只信 PID 文件 + /proc，且必须**核对 cmdline**：PID 号会被复用，
-  # 只看 /proc/<pid> 在不在，重启后就会把系统里的别的进程认成守护
-  # （2026-11-30 实测：旧号 7598 被占用，整夜判"在跑"）。
-  # pgrep 在这台机器上不可靠（toybox 把 cmdline 尾 NUL 当空格，带 `$` 锚定恒失败；
-  # 去掉锚定又会命中 pgrep 自己）。grep 吃 NUL 分隔的 cmdline，只 fork 一次。
+  # 只看 /proc/<pid> 在不在，重启后就会把别的进程认成守护。
+  # pgrep 不可靠（toybox 把 cmdline 尾 NUL 当空格，带 `$` 锚定恒失败，去掉锚定又命中自己）；
+  # grep 直接读 NUL 分隔的 cmdline，只 fork 一次。
   # 与 service.sh daemon_alive、WebUiCli.daemonProcessAlive 同一口径，改一处就要改三处。
   pid=''
   read -r pid < "$STATE/pid" 2>/dev/null
@@ -60,12 +51,9 @@ if [ "$1" = status ] && [ "$#" -eq 1 ]; then
   exit 0
 fi
 
-# scan 分两档：
-#   scan        → 直接吐上一次的产物（约 40ms），面板开屏用
-#   scan fresh  → 真的去扫（约 4 秒），用户点「刷新」、或缓存为空时用
-# 为什么要缓存：WebUiCli 的扫描是"主动发一次 start-scan 再等系统回填"，光等就 3 秒；
-# 而它每次扫完就把结果扔了，下次打开面板又从头来一遍。已连接的网络和刚扫到的
-# 网络在几十秒内不会变，没有理由让用户为同一份数据反复付 4 秒。
+# scan 分两档：scan 吐上一次的产物（面板开屏用），scan fresh 才真扫（点「刷新」或缓存为空时）。
+# 缓存的意义：WebUiCli 扫描要等系统回填，且每次扫完就扔掉结果；已连接和刚扫到的网络
+# 短时间内不会变，没必要让用户为同一份数据反复等一次完整扫描。
 if [ "$1" = scan ]; then
   shift
   fresh=0

@@ -1,11 +1,8 @@
 #!/bin/sh
 # 把本地产物同步到设备并逐个校验 md5。
 #
-# 为什么要这个脚本：2026-11-29 面板报 "Cannot set properties of null"，
-# 根因不是代码错，是部署只推了 webroot/app.js、没推 webroot/index.html —
-# 新脚本找 $('repw') / $('repw-row')，设备上那份旧页面里没有这两个元素，
-# 脚本往 null 上写属性就炸了。逐个手写 adb push 单文件必然再次漏推，
-# 所以部署一律走这里：整目录同步 + 每个文件 md5 对不上就退出非 0。
+# 部署一律走这里，逐文件 md5 校验：脚本与页面必须同步推送，只推其中一个会让
+# 新脚本找不到旧页面里的元素而报错。逐个手写 adb push 单文件必然漏推。
 #
 # 用法：
 #   sh deploy.sh              只同步 webroot（改页面/样式/前端逻辑时够用，不用重启守护）
@@ -44,11 +41,9 @@ for arg in "$@"; do
   esac
 done
 
-# 要同步的文件清单。
-# webui.sh 必须在内：它是面板所有命令的入口，改了不推等于没改——
-# 2026-11-29 那次"只推 app.js"就是同类事故，只不过漏的是页面。
-# 这里刻意列出每个文件而不是整目录递归：模块根目录还躺着 service.sh / config.sh /
-# module.prop，那些改动要重新打包安装才生效，不该被一次日常部署冲掉。
+# 要同步的文件清单。webui.sh 必须在内：它是面板所有命令的入口，改了不推等于没改。
+# 刻意逐个列出文件而不整目录递归：根目录的 config.sh / module.prop 等改动要重新打包
+# 安装才生效，不该被一次日常部署冲掉。
 set -- webroot/index.html webroot/style.css webroot/app.js webui.sh service.sh
 [ "$WITH_DEX" = 1 ] && set -- "$@" files/dualwifi.dex
 
@@ -109,11 +104,10 @@ done
 [ "$fail" = 0 ] || { echo "部署不完整，上面打 ✗ 的文件没同步成功" >&2; exit 1; }
 
 if [ "$RESTART" = 1 ]; then
-  # 交给 service.sh 的 restart：它按 PID 文件杀、按同一套逻辑起，
-  # 而且不走开机那套"等 boot_completed + 8 秒"。
-  # 千万别在这里手写 pkill -f 'dualwifi.DualWifiDaemon$'：那个锚定在这台机器上
-  # 不生效（toybox 把 cmdline 尾 NUL 当空格），等于什么也没杀；
-  # 去掉锚定又会被外层 su -c 自己的命令行命中，把这条命令一起带走。
+  # 交给 service.sh 的 restart：它按 PID 文件核对身份后杀、按同一套逻辑起，
+  # 不走开机那套等待。
+  # 别在这里手写 pkill -f：带 `$` 锚定在 toybox 上恒失败（cmdline 尾 NUL 当空格），
+  # 去掉锚定又会命中外层 su -c 自己的命令行。
   adb_ shell "su -c 'sh $MODDIR/service.sh restart'" >/dev/null
   echo "守护已重启"
 fi

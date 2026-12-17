@@ -17,8 +17,7 @@
   const host = window.ksu;
   const hasBridge = !!host && typeof host.exec === 'function';
   // 兜底诊断：没被 catch 住的脚本错误也显示到页面上，并带上文件和行号。
-  // 平板上的 WebView 没有控制台，报错只留一句"cannot set properties of null"，
-  // 没有位置就只能靠猜。这里把位置一起摊开，定位完再决定要不要留。
+  // 平板 WebView 没有控制台，报错只剩一句空话，没有位置就只能靠猜。
   const reportScriptError = (message, where) => {
     try {
       const el = document.getElementById('feedback');
@@ -96,13 +95,13 @@
       case 'start':
         if (!args.length) return command + ' start';
         break;
-      // fresh 才真的去扫（约 4 秒）；不带就走模块侧的缓存文件（约 40 毫秒）。
+      // fresh 才真的去扫，不带就走模块侧的缓存文件。
       case 'scan':
         if (!args.length) return command + ' scan';
         if (args.length === 1 && args[0] === 'fresh') return command + ' scan fresh';
         break;
-      // 门户登录窗口归属。这里漏掉过：面板能点、模块侧也认，唯独这条白名单没放行，
-      // 点下去只得到「面板拒绝了无效参数」，用户以为系统拒绝了他（2026-12-06）。
+      // 门户登录窗口归属。module / system 两值都必须在白名单内放行，
+      // 否则面板先拒绝，用户会误以为是系统拒绝了他。
       case 'portal-owner':
         if (args.length === 1 && (args[0] === 'module' || args[0] === 'system')) {
           return command + ' portal-owner ' + args[0];
@@ -141,10 +140,9 @@
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        // 不许 delete：开屏的桥接探测是两路并发，另一路晚几十毫秒还会来调这个
-        // 回调名。删掉之后管理器那边拿到的就是 "window[xxx] is not a function"，
-        // 它自己的执行流程会跟着断。留一个空函数接住就行——
-        // 一次开屏只会留下一个，面板活几秒，算不上泄漏。
+        // 不许 delete：开屏的桥接探测是两路并发，另一路晚到还会调这个回调名；
+        // 删掉会让管理器拿到 "not a function"、执行流程中断。留空函数接住即可，
+        // 一次开屏只留一个，算不上泄漏。
         window[callback] = () => {};
         if (error) reject(error);
         else resolve(result);
@@ -179,8 +177,7 @@
 
   /** 两路并发问一次"管理器是哪种调用约定"，谁先回来用谁的。
    *  只用于开屏第一条只读命令，连接/门户类命令绝不重复发。
-   *  原来写的是"先试 style 3、等满 4.5 秒超时才退 style 2"——
-   *  碰上是旧版约定，光问这一句就白等 4.5 秒，比真正要读的东西还慢。 */
+   *  并发而不是串行试探：碰上旧版约定时，串行要白等满一个超时才换约定。 */
   function probeBridge(cmd) {
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -217,9 +214,8 @@
     if (action === 'connect' && passwordRequired) return { passwordRequired: true };
     // Never display raw module errors, shell arguments or stderr.
     if (!data.ok) {
-      // 后端每一个 ok:false 都必须能被说清楚。原来不认识的错误码统一变成
-      // 「设备拒绝了请求」——用户只能说"它不让我改"，开发者只能猜（2026-12-06
-      // 就这样白查半天）。现在把码原样带出来，不认识的也知道该查什么。
+      // 后端每个 ok:false 都要能说清楚：已知码翻译成人话，未知码原样带出来，
+      // 别统一成「设备拒绝了请求」，否则用户和开发者都无从下手。
       const code = typeof data.error === 'string' ? data.error : '';
       if (code.indexOf('internal:') === 0) {
         throw new Error('模块内部出错（' + code + '），请重启模块后再试。');
@@ -272,8 +268,7 @@
     controls();
     feedback(start);
     try { await work(); } catch (error) {
-      // 诊断用：把出错位置一并显示。面板报"cannot set properties of null"这类话时，
-      // 没有位置就只能靠猜；带上文件行号才能一眼定位。定位后可以去掉这段括号。
+      // 诊断用：把出错位置一并显示。没有位置就只能靠猜，带上文件行号才能一眼定位。
       let at = '';
       try {
         const lines = String(error && error.stack || '').split('\n');
@@ -309,13 +304,12 @@
 
   /** 把 status.json 翻译成面板统一的链路视图。**整个面板只有这一处翻译。**
    *
-   *  schema>=3 的文件自带 primaryLink / secondaryLink，原样用；更旧的文件
-   *  （v1.12 及以前）只有平铺键，而且从来没有写过"副链在不在、验没验证"，
-   *  只能按阶段推。这是唯一允许推断的地方——旧文件确实没这个字段，别无选择。
+   *  schema>=3 自带 primaryLink / secondaryLink，原样用；更旧的平铺文件没有这些字段，
+   *  只能按阶段推——这是唯一允许推断的地方。
    *
    *  validated / portal 是 true / false / null 三态。null 表示"不知道"：
-   *  守护没跑时只能向系统问到 SSID，问不到验证状态。把 null 当 false
-   *  会让面板把好端端的网络说成"未联网，点此登录"。 */
+   *  守护没跑时只问得到 SSID，问不到验证状态。把 null 当 false
+   *  会把好端端的网络说成"未联网，点此登录"。 */
   function readLink(raw, role) {
     const nested = raw && raw[role === 'primary' ? 'primaryLink' : 'secondaryLink'];
     const tri = (value) => (typeof value === 'boolean' ? value : null);
@@ -370,7 +364,7 @@
     const secondary = readLink(raw, 'secondary');
     const phase = typeof raw.phase === 'string' ? raw.phase : (typeof raw.state === 'string' ? raw.state : '');
     // 保留快照里的其余键（note / portalResult / portalTs / portalOwner），只覆盖
-    // 归一化过的那几项——原来直接 status = raw，现在换形状时最容易漏的就是它们。
+    // 归一化过的那几项，换形状时别把它们弄丢。
     status = Object.assign({}, raw, {
       primary: primary.present ? primary.ssid : '',
       primaryBand: primary.present ? primary.band : '',
@@ -391,8 +385,8 @@
     $('service-hint').hidden = !down;
     if (down) {
       badge(data.stale ? '服务无响应' : '服务未运行', 'error');
-      // 守护不在时主网那几项是"最后一次记录"。多久以前记的必须说出来，
-      // 否则用户会把它当成现在的事实——这正是"改了十几版都不知道在改什么"的根源。
+      // 守护不在时主网那几项是"最后一次记录"，必须把多久以前说出来，
+      // 否则用户会把它当成现在的事实。
       const age = data.primaryAge;
       $('service-age').textContent = Number.isSafeInteger(age) && age >= 0
         ? '主网信息是 ' + humanAge(age) + '前的记录。' : '';
@@ -401,7 +395,7 @@
       $('service-age').textContent = '';
       badge('服务运行中', 'ready');
     }
-    // 链路列表直接由契约字段构造，不再从阶段名反推"验没验证"。
+    // 链路列表直接由契约字段构造，不从阶段名反推"验没验证"。
     // REQUESTING 时链路还不存在，但目标接入点已定：把这一条当"协商中"放进来，
     // 面板才分得清"我点的那条正在建"和"根本没发出去"。
     const primaryShown = primary.present && bands.includes(primary.band);
@@ -529,7 +523,7 @@
       && (primaryLink.portal === true || primaryLink.validated === false);
     $('primary-portal').hidden = !(hasPrimary && primaryNeedsLogin);
     // 状态点只画"确定的事实"：不知道就整个不画（删掉属性，样式表因此隐藏它），
-    // 不许把"不知道"画成"正常"——这正是上一版把好网络说成待认证的老毛病。
+    // 不许把"不知道"画成"正常"。
     const dotState = !hasPrimary ? 'off'
       : primaryNeedsLogin ? 'warn'
         : primaryLink && primaryLink.validated === true ? 'ok' : '';
@@ -548,8 +542,8 @@
         security: 'saved', saved: true, connected: true, portal: link.portal, role: 'secondary', ghost: true }));
     const group = found.concat(ghosts).sort((a, b) => (b.rssi ?? -1000) - (a.rssi ?? -1000));
 
-    // 密码面板只在该网络已经不在列表里时关。原来 render 一进来就无条件关，
-    // 扫描/刷新恰好在输入时返回就会把用户刚敲的字清掉——渲染不该抢用户正在做的事。
+    // 密码面板只在该网络已经不在列表里时关：扫描/刷新若在输入时返回，
+    // 不能把用户刚敲的字清掉——渲染不该抢用户正在做的事。
     if (pending && !group.some((net) => rowKey(net) === rowKey(pending.net))) closePassword();
 
     $('empty').hidden = group.length > 0;
@@ -564,7 +558,7 @@
       hint.textContent = '未检测到主 WLAN。请先在系统 Wi-Fi 设置里连上主网络，再回到这里选择扩展网络。';
     } else if (note && ['SCANNING', 'REQUESTING', 'CHECKING', 'BACKOFF', 'NO_CANDIDATE',
       'TIMEOUT', 'FAILED', 'PORTAL', 'SCREEN_OFF', 'NEED_PASSWORD',
-      // 2026-12-03 新增：保护主网、等主网、模式被拒、断链收尾，都是"守护在做事但没连上"，
+      // 保护主网、等主网、模式被拒、断链收尾也是"守护在做事但没连上"，
       // 不把 note 透出来，用户只看到列表不动。
       'PROTECTED', 'WAIT_PRIMARY', 'MODE_BLOCKED', 'RECONNECTING'].includes(status.state)) {
       // 守护自己知道"第几次失败、正在重试"，把这些话透出来，
@@ -607,8 +601,7 @@
         if (portal) body.append(text('span', '门户认证中', 'net-state portal'));
         else if (connected) {
           // validated 三态：true=已联网，false=未联网（该去登录），null=不知道。
-          // 原来写的是 !link.validated，把"不知道"也算成"未联网，点此登录"——
-          // 守护没跑时主网那半边正是"不知道"，于是好网络被说成待认证。
+          // null 不能当 false，否则守护没跑时的好网络会被说成待认证。
           const needsLogin = !!link && link.role === 'secondary' && link.validated === false;
           body.append(text('span', needsLogin ? '未联网，点此登录' : (link?.validated === true ? '已联网' : '当前连接'),
             needsLogin ? 'net-state portal' : (link?.validated === true ? 'net-state ok' : 'net-state')));
@@ -731,8 +724,8 @@
     let reads = 0;
     let sawPending = false;
     const startedAt = Date.now();
-    // 后端每轮试探 5.5 秒、连试 4 轮（约 30 秒）；这里必须比单轮长，
-    // 也留足一轮完整快速重试的时间，否则会在后端还没认输时就先报"超时"。
+    // 等待必须长于后端的一轮试探，并留足一轮快速重试，
+    // 否则会在后端还没认输时就先报"超时"。
     const deadline = startedAt + 34000;
     for (let i = 0; i < 20 && Date.now() < deadline; i += 1) {
       if (i) await new Promise((resolve) => setTimeout(resolve, 1800));
@@ -766,11 +759,9 @@
       }
     }
     if (reads > 0) render();
-    // 三种"没等到"要分开说：读不到状态、链路起来了但没验证、系统压根没回话。
-    // 第四种（最常见）是"单子发出去了，系统没扫到那台接入点"——这件事模块自己有记录，
-    // 所以不猜：问一次 diagnose，把「卡在哪一段」原话说出来。
-    // 旧文案把责任推给接入点本身（说它不理会这次申请），实测那句是错的：系统受理了请求，
-    // 是它自己随后那两轮扫描没把该接入点带回来（2026-12-06 15:46 现场）。
+    // 几种"没等到"要分开说：读不到状态、链路起来了但没验证、系统压根没回话、
+    // 单子发出去但系统没扫到那台接入点。最后一种模块自己有记录，
+    // 不猜原因：问一次 diagnose，把「卡在哪一段」原话说出来。
     let where = '';
     if (reads && !matched) {
       try {
@@ -795,13 +786,11 @@
         : '请输入 8–63 字节的 WPA2 密码，或 64 位十六进制密钥。');
       return;
     }
-    // connect 是 (net, pick, withPassword) 三个参数。这里曾经按旧的四参数写法传
-    // (net, item, button, true)，结果 pick=undefined、withPassword=button 元素（truthy）：
-    // 第一次侥幸成功，一旦后端要求重输（密码错）就变成 withPassword=false、密码被清空不提交。
+    // connect 固定是 (net, pick, withPassword) 三个参数，按这个签名传。
     return connect(pending.net, pending.button, true);
   }
 
-  /** 读一轮扫描结果。fresh=false 走模块侧缓存（约 40 毫秒），true 才真扫（约 4 秒）。
+  /** 读一轮扫描结果。fresh=false 走模块侧缓存，true 才真扫。
    *  状态不在这里读：调用方刚读过就别再读一遍——一次 exec 就是一次 root shell，
    *  开屏本来就紧，没有余量重复取同一份数据。 */
   async function refreshScan(fresh) {
@@ -832,13 +821,13 @@
     feedback(scanResult());
   });
 
-  /** 开屏读扫描：先读模块里的缓存（约 40 毫秒），列表立刻有东西；
+  /** 开屏读扫描：先读模块里的缓存，列表立刻有东西；
    *  缓存太旧、或目标频段里没货，才在后台补一次真扫描。 */
   async function loadScan() {
     try { await refreshScan(false); }
     catch (_) { return; /* 读缓存失败不弹错；用户点「刷新」时会把真正的原因摊开 */ }
-    // 新鲜度只在这里判一次：模块侧只负责"有就给"，不再卡年龄——两处各判一次，
-    // 阈值不一致时就会出现"缓存明明能用却被判过期、于是又白扫一遍"。
+    // 新鲜度只在这里判一次：模块侧只负责"有就给"。两处各判一次，
+    // 阈值不一致就会把能用的缓存判过期、白扫一遍。
     // 10 分钟是折中：再久，邻居的网、刚开的热点都不会在里面了。
     const aged = !scanTs || Date.now() - scanTs > 600000;
     // 判"够不够"还要看目标频段有没有货，不是看列表整体有没有货：主网在 5G 时，
@@ -853,9 +842,8 @@
   }
 
   /** 开屏分两段：先把"已经在连的"画出来，再去扫附近的网络。
-   *  两者的价钱完全不同——状态在本地文件里（10 毫秒），扫描要等系统（约 4 秒）。
-   *  原来把两段串在一条线上，等于让用户为扫描付开屏的钱：
-   *  打开面板先空白四五秒，然后所有东西一起蹦出来。 */
+   *  两者代价完全不同——状态读本地文件极快，扫描要等系统数秒；
+   *  串在一条线上会让开屏先空白几秒、所有东西一起蹦出来。 */
   async function boot() {
     let data;
     try {

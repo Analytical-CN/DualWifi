@@ -1,9 +1,8 @@
 #!/bin/sh
 # 从 CHANGELOG.md 里抽出「当前版本」那一节，作为这次 release 的更新日志。
 #
-# 为什么不能整份丢给 release：官网把 release notes 当作"这一版改了什么"展示。
-# 整份 CHANGELOG 会把开发期的所有历史（v0.9 建链、v1.02 定名……）都摊在用户面前，
-# 而 v1.06 是首个公开版本——用户看到"v0.9"只会困惑：说好的首发，怎么有更早的版本？
+# 只抽当前版本节，不整份丢给 release：release notes 回答的是"这一版改了什么"，
+# 整份 CHANGELOG 会把开发期历史都摊给用户，让人困惑于怎么会有更早的版本。
 #
 # 用法：sh notes.sh [输出路径]    默认 build/release-notes.md
 set -eu
@@ -15,7 +14,7 @@ VERSION=$(sed -n 's/^version=//p' module.prop)
 OUT=${1:-build/release-notes.md}
 mkdir -p "$(dirname "$OUT")"
 
-# 匹配 "## v1.06" 或 "## v1.06（2026-12-01）"，但 "## v1.060" 不算。
+# 只匹配当前版本标题，且版本号后不能紧跟数字（避免匹配到更长的版本号）。
 # 用 awk 而不是 sed：需要"从命中行开始，遇到下一个 ## 就停"，且要看下一行的内容才能判断。
 awk -v want="## $VERSION" '
   BEGIN { on = 0; n = length(want) }

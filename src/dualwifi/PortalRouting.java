@@ -12,19 +12,15 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 系统门户登录窗的“默认打开方式”切换。
+ * 系统门户登录窗的"默认打开方式"切换。
  *
- * 系统 ConnectivityService.startCaptivePortalAppInternal 发的是**隐式** intent
- * {@code android.net.conn.CAPTIVE_PORTAL}（+ CATEGORY_DEFAULT，不带包名），由包管理器
- * 按默认打开方式解析。AOSP 默认只有 com.android.captiveportallogin 声明它；vivo 等
- * ROM 可能换成自己的门户/浏览器，所以不能把处理者写死成某个包名。
- *
- * 应用侧在 manifest 里声明一个 enabled=false 的入口别名 PortalEntry。Android 16 实测
- * activity intent-filter 的 android:priority 会被系统按 0 处理，两个处理者并存时
- * 只会弹选择器（ResolverActivity），不能靠优先级自动胜出。所以模块接管时由 root
- * 调隐藏接口 IPackageManager.addPreferredActivity，把“首选 Activity”写成我们的别名；
- * 交还系统时停用别名并清掉我们的首选。系统门户包全程保持启用，随时可以切回，
- * 也不再依赖“整包禁用某个联想 ROM 的包名”。
+ * 系统 ConnectivityService 发的是隐式 intent {@code android.net.conn.CAPTIVE_PORTAL}
+ * （+ CATEGORY_DEFAULT，不带包名），由包管理器按默认打开方式解析；处理者因 ROM 而异，
+ * 不能写死成某个包名。
+ * 入口别名 PortalEntry 在 manifest 里默认 enabled=false；Android 16 起
+ * android:priority 被按 0 处理，两个处理者并存只会弹选择器，无法靠优先级胜出。
+ * 故接管时由 root 调隐藏接口 IPackageManager.addPreferredActivity 把我们的别名写为首选，
+ * 交还时停用别名并清掉首选。系统门户包全程启用，随时可切回。
  */
 final class PortalRouting {
   private PortalRouting() {}
@@ -74,7 +70,7 @@ final class PortalRouting {
 
     Object pm = packageManager();
     Class<?> ipm = Class.forName("android.content.pm.IPackageManager");
-    // 先清掉我们以前写入的首选，避免同一 filter 重复累积。
+    // 先清掉已写入的首选，避免同一 filter 重复累积。
     clearPreferred(ipm, pm);
     IntentFilter filter = new IntentFilter(ACTION_CAPTIVE_PORTAL);
     filter.addCategory(Intent.CATEGORY_DEFAULT);
