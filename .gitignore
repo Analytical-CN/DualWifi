@@ -19,6 +19,9 @@ portal-browser/local.properties
 *.swp
 .DS_Store
 
+# 本地 GitHub 凭据：绝不进仓库（公开仓库推上去会被 GitHub 自动撤销）
+.gh-token
+
 # 内部资料不进仓库：开发记忆与设计文档里有本机路径和调试记录
 .workbuddy/
 文档/
