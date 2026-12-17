@@ -378,13 +378,24 @@ public final class WebUiCli {
     return System.currentTimeMillis() / 1000 - ts < 90;
   }
 
-  private static WifiManager wifi() throws Exception {
-    if (manager == null) {
+  private static Context systemCtx;
+
+  /** app_process 下取系统 Context 的同一处入口：wifi() 与 portal-owner 共用，
+   *  ActivityThread.systemMain 一个进程只该走一次。 */
+  static Context systemContext() throws Exception {
+    if (systemCtx == null) {
       if (Looper.myLooper() == null) Looper.prepare();
       Class<?> at = Class.forName("android.app.ActivityThread");
       Object thread = at.getMethod("systemMain").invoke(null);
-      Context ctx = (Context) at.getMethod("getSystemContext").invoke(thread);
-      manager = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
+      systemCtx = (Context) at.getMethod("getSystemContext").invoke(thread);
+      if (systemCtx == null) throw new IllegalStateException("Android system context unavailable");
+    }
+    return systemCtx;
+  }
+
+  private static WifiManager wifi() throws Exception {
+    if (manager == null) {
+      manager = (WifiManager) systemContext().getSystemService(Context.WIFI_SERVICE);
       if (manager == null) throw new IllegalStateException("Android Wi-Fi service unavailable");
     }
     return manager;
@@ -733,16 +744,17 @@ public final class WebUiCli {
     return new JSONObject().put("ok", true).put("queued", true);
   }
 
-  /** 系统那个门户登录窗。ZUXOS 上它记不住密码、没有一键填充，每次都要手打。 */
+  /** 系统默认的门户登录包（AOSP 标准名）。只在升级时把旧版本禁用的它恢复回来；
+   *  新切换逻辑不再禁用整个包，系统始终留作兜底。 */
   private static final String CAPTIVE_PKG = "com.android.captiveportallogin";
   private static final File PORTAL_OWNER = new File(STATE, "portal-owner");
 
-  /** 门户登录交给谁：system = 系统登录窗（默认，原样不动）；module = 模块自带浏览器。
+  /** 门户登录交给谁：system = 系统登录窗（默认）；module = 模块自带浏览器。
    *
-   *  模块浏览器不只能记住密码，它一打开就把保险箱里的账号填进表单（只填不代点）。
-   *  要让它真正接手，必须把系统那个包禁掉：系统检测到门户会自己弹窗，两个窗口
-   *  抢前台，用户最后还是落在记不住密码的那个里。禁用单包、可逆（pm enable）。
-   *  不改 captive_portal_mode：检测和安全判定照旧，失去的只是那个弹窗。 */
+   *  系统发门户登录用的是隐式 intent android.net.conn.CAPTIVE_PORTAL，由包管理器按
+   *  “默认打开方式”解析。切换 = 开关我们的入口别名（PortalEntry）+ 写入/清除首选
+   *  Activity；系统包全程启用。android:priority 在 Android 16 实测被忽略，不能靠它
+   *  自动胜出，所以 root 通过隐藏接口写首选 Activity，详见 PortalRouting。 */
   private static JSONObject portalOwner(String wanted) throws Exception {
     String owner = readPortalOwner();
     if (wanted != null) {
@@ -753,8 +765,9 @@ public final class WebUiCli {
       writeAtomic(PORTAL_OWNER, wanted);
       owner = wanted;
     }
-    return new JSONObject().put("ok", true).put("owner", owner)
-        .put("systemDisabled", systemPortalDisabled());
+    String route = "";
+    try { route = PortalRouting.currentHandler(systemContext()); } catch (Exception ignored) { }
+    return new JSONObject().put("ok", true).put("owner", owner).put("route", route);
   }
 
   static String readPortalOwner() {
@@ -768,20 +781,34 @@ public final class WebUiCli {
 
   static void applyPortalOwner(String owner) throws Exception {
     boolean module = "module".equals(owner);
-    Result r = module
-        ? run("/system/bin/pm", "disable-user", "--user", "0", CAPTIVE_PKG)
-        : run("/system/bin/pm", "enable", CAPTIVE_PKG);
-    // 结论只认真实状态，不看退出码：2026-12-06 面板报「设备拒绝了请求」，
-    // 同一条命令在终端里手跑却成功——到底是 pm 的退出码不可靠，还是错误句被
-    // message() 抹成了泛泛一句话，两边都查不出来。现在两件事一起断：
-    //   · 成败只认 `pm list packages -d` 里有没有这个包；
-    //   · pm 的原始输出落到 portal-owner.log，面板不看，排障的人能看。
-    // 顺带解决一个更坏的不一致：pm 已经生效、写状态文件失败时，面板会显示
-    // 「还是系统窗口」而系统窗其实已被禁掉，用户找不到登录页。
-    boolean nowDisabled = systemPortalDisabled();
-    logPortalOwner(owner + " code=" + r.code + " disabled=" + nowDisabled + " out="
-        + r.out.replace('\n', ' ').trim());
-    if (nowDisabled != module) {
+    // 1) 开关我们的入口别名；2) 把旧版本可能禁用的系统包恢复（系统始终留作兜底）。
+    Result entry = run("/system/bin/pm", module ? "enable" : "disable",
+        "--user", "0", PortalRouting.ENTRY_COMPONENT);
+    Result restore = run("/system/bin/pm", "enable", "--user", "0", CAPTIVE_PKG);
+    // 结论只认真实路由，不看退出码：pm 的退出码不可靠（2026-12-06 实测），
+    // 而“首选 Activity 是否真的让系统路由到我们”才是切换有没有生效的唯一判据。
+    // pm 原始输出和最终路由都落 portal-owner.log，面板不看，排障的人能看。
+    Context ctx = systemContext();
+    try {
+      if (module) PortalRouting.preferOurs(ctx);
+      else PortalRouting.releaseOurs();
+    } catch (Exception e) {
+      if (module) {
+        // 写不进首选就立刻收回别名：两个处理者并存会弹选择器，比不切换更糟。
+        try { run("/system/bin/pm", "disable", "--user", "0", PortalRouting.ENTRY_COMPONENT); }
+        catch (Exception ignored) { }
+        logPortalOwner(owner + " code=" + entry.code + " restore=" + restore.code
+            + " prefer-failed=" + e.getClass().getSimpleName() + ":" + e.getMessage()
+            + " out=" + entry.out.replace('\n', ' ').trim());
+        throw new IllegalStateException("portal_owner_change_failed");
+      }
+      // system 方向：首选清不掉但别名已停用，实际路由已经是系统；按真实路由判定。
+    }
+    String route = PortalRouting.currentHandler(ctx);
+    boolean ours = route.startsWith(PortalRouting.PORTAL_PACKAGE + "/");
+    logPortalOwner(owner + " code=" + entry.code + " restore=" + restore.code + " route=" + route
+        + " out=" + entry.out.replace('\n', ' ').trim());
+    if (ours != module) {
       // 不要把这行原始输出交给面板：里面有包名和路径，用户看不懂也帮不上忙。
       throw new IllegalStateException("portal_owner_change_failed");
     }
@@ -798,13 +825,6 @@ public final class WebUiCli {
               + " " + line + "\n").getBytes(StandardCharsets.UTF_8),
           StandardOpenOption.CREATE, StandardOpenOption.APPEND);
     } catch (Exception ignored) { }
-  }
-
-  static boolean systemPortalDisabled() {
-    try {
-      Result r = run("/system/bin/pm", "list", "packages", "-d");
-      return r.out.contains(CAPTIVE_PKG);
-    } catch (Exception e) { return false; }
   }
 
   private static void writeAtomic(File file, String text) throws IOException {

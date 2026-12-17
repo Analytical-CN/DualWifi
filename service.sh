@@ -77,8 +77,11 @@ restore() {
   stop_daemon
   # 只有卸载/还原才清 PID 文件：模块都不要了，别在状态目录里留凭据。
   rm -f /data/adb/dualwifi/pid
-  # 用户把门户登录交给模块时，系统那个登录窗是被禁用的，还原必须打开。
-  # 不打开的话，系统以后永远弹不出门户登录页，用户只会以为"Wi-Fi 坏了"。
+  # 门户归属：新方案不动系统包（靠我们入口别名 + 首选 Activity 切换），这里先收起
+  # 模块写入的首选并停用别名。旧版本选 module 时曾整包禁用系统登录窗，仍要恢复，
+  # 否则用户卸载/还原后系统永远弹不出门户登录页。
+  cmd package clear-package-preferred-activities dualwifi.portal >/dev/null 2>&1
+  pm disable dualwifi.portal/dualwifi.portal.PortalEntry >/dev/null 2>&1
   if pm list packages -d 2>/dev/null | grep -qx 'package:com.android.captiveportallogin'; then
     pm enable com.android.captiveportallogin >> /data/local/tmp/dualwifi-service.log 2>&1 \
       && log "system captive portal app enabled"
@@ -120,6 +123,12 @@ ensure_portal_app() {
       [ -n "$p" ] && cur=$(md5sum "$p" 2>/dev/null | cut -d' ' -f1)
       if [ "$cur" = "$want" ]; then
         log "portal app installed"
+        # 守护先于装包启动：它启动时新 APK 还没装、入口别名不存在。装完后按当前
+        # 归属补应用一次，让系统门户 intent 立刻能路由到模块浏览器。
+        if [ "$(cat /data/adb/dualwifi/portal-owner 2>/dev/null)" = "module" ]; then
+          /system/bin/app_process -Djava.class.path="$MODDIR/files/dualwifi.dex" /system \
+            dualwifi.WebUiCli portal-owner module >> /data/local/tmp/dualwifi-service.log 2>&1
+        fi
         return 0
       fi
       log "portal app md5 mismatch after install"
@@ -150,6 +159,13 @@ case "$1" in
   stop) stop_daemon ;;
   # 部署用：只换了 dex，不需要走开机那套"等 boot_completed + 8 秒"。
   restart) stop_daemon; start_daemon ;;
+  # 热安装（hot-install.sh 停旧守护后后台调用）：模块目录已是新版本，不等待开机，
+  # 直接起新守护并核对门户 APK。DUALWIFI_ENABLE=0 时保持停用。
+  hot)
+    [ "$DUALWIFI_ENABLE" = "1" ] || { log "hot: disabled, keep daemon stopped"; exit 0; }
+    start_daemon
+    ensure_portal_app
+    ;;
   *)
     log "service enter enable=$DUALWIFI_ENABLE"
     [ "$DUALWIFI_ENABLE" = "1" ] || { log "disabled, nothing to do"; exit 0; }

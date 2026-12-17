@@ -56,6 +56,9 @@
   let portalMinTs = 0;
   let lastPortalTs = 0;
   let portalOwner = 'system';
+  /** 列表增量渲染：key（ssid|band|bssid）→ 已建好的行节点与上次行签名。
+   *  每 2 秒巡检刷新时，没有变化的行不重建 DOM，滚动位置、焦点、读屏焦点都保住。 */
+  const rowCache = new Map();
 
   const errorMessages = new Map([
     ['CLI unavailable', '模块执行组件不可用，请重新安装或更新模块。'],
@@ -288,7 +291,7 @@
     '未能打开门户浏览器，请确认已安装独立 APK，或改用系统登录',
     '未能打开门户浏览器，请重启模块后再试，或改用系统登录',
     '未能处理门户登录请求，请重试', '所选 Wi-Fi 已切换或断开，请刷新后重试']);
-  /** 门户登录交给谁。只改本地显示，真正的开关在守护+CLI 那侧（禁用/启用系统那个包）。 */
+  /** 门户登录交给谁。只改本地显示，真正的开关在守护+CLI 那侧（系统门户 intent 的默认处理者）。 */
   function renderPortalOwner(value) {
     const mine = value === 'module';
     portalOwner = mine ? 'module' : 'system';
@@ -300,7 +303,7 @@
     $('portal-owner-toggle').disabled = busy || !ready;
     $('portal-owner-hint').hidden = !mine;
     $('portal-owner-hint').textContent = mine
-      ? '需要登录时自动打开模块自带浏览器：它从密码保险箱里把账号填好，点一下登录即可。系统那个登录窗已禁用（卸载模块自动恢复）。'
+      ? '需要登录时自动打开模块自带浏览器：它从密码保险箱里把账号填好，点一下登录即可。系统登录窗保留，可随时切回。'
       : '';
   }
 
@@ -457,11 +460,10 @@
     if (className) node.className = className;
     return node;
   }
-  function button(label, action, handler) {
+  function button(label, action) {
     const node = text('button', label);
     node.type = 'button';
     node.dataset.networkAction = action;
-    node.addEventListener('click', handler);
     return node;
   }
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -507,8 +509,9 @@
     if (status.primary && bands.includes(band)) return band === '2' ? '1' : '2';
     return '1';
   }
+  /** 一行的稳定标识：同 SSID 不同接入点是两条，不能共用节点。 */
+  const rowKey = (net) => [(net.ssid || ''), (net.band || ''), (net.bssid || '')].join('\u001f');
   function render() {
-    closePassword();
     const hasPrimary = typeof status.primary === 'string' && status.primary !== ''
       && bands.includes(String(status.primaryBand || ''));
     const extBand = extensionBand();
@@ -518,10 +521,9 @@
     const primaryChip = $('primary-chip');
     primaryChip.hidden = !hasPrimary;
     if (hasPrimary) primaryChip.textContent = bandShort[String(status.primaryBand)];
-    // 主网需要登录时也必须留一个入口：选了「模块窗口」之后系统那个登录 app 是禁用的，
-    // 而这个 ROM 常常不给 CAPTIVE_PORTAL 位（只有 VALIDATED）。只认那个位的话，
-    // 主网掉认证时用户既看不到系统弹窗、也没有任何地方能点——就是「门户网页都不弹出」。
-    // 放宽到「连上但没验证」，与副链的判据一致。
+    // 主网需要登录时也必须留一个入口：这个 ROM 常常不给 CAPTIVE_PORTAL 位（只有
+    // VALIDATED），只认那个位的话，主网掉认证时用户看不到入口、也没有任何地方能点
+    // ——就是「门户网页都不弹出」。放宽到「连上但没验证」，与副链的判据一致。
     const primaryLink = links.find((item) => item.role === 'primary');
     const primaryNeedsLogin = !!primaryLink
       && (primaryLink.portal === true || primaryLink.validated === false);
@@ -536,7 +538,6 @@
     $('ext-title').textContent = '扩展 WLAN（' + bandNames[extBand] + '）';
 
     const list = $('list');
-    list.replaceChildren();
     // 只列一个频段：主网占了 5 GHz 就只列 2.4 GHz，反之亦然。
     // 同频段的网络不再出现在面板里——那些点击只会换掉主网，不属于本面板的职责。
     const found = rows.filter((row) => row.band === extBand);
@@ -546,6 +547,10 @@
       .map((link) => ({ ssid: link.ssid, bssid: link.bssid || '', band: link.band, rssi: null,
         security: 'saved', saved: true, connected: true, portal: link.portal, role: 'secondary', ghost: true }));
     const group = found.concat(ghosts).sort((a, b) => (b.rssi ?? -1000) - (a.rssi ?? -1000));
+
+    // 密码面板只在该网络已经不在列表里时关。原来 render 一进来就无条件关，
+    // 扫描/刷新恰好在输入时返回就会把用户刚敲的字清掉——渲染不该抢用户正在做的事。
+    if (pending && !group.some((net) => rowKey(net) === rowKey(pending.net))) closePassword();
 
     $('empty').hidden = group.length > 0;
     $('empty').textContent = scanning ? '正在扫描附近 Wi-Fi…'
@@ -570,6 +575,9 @@
       hint.hidden = true;
     }
 
+    const existing = Array.from(list.children);
+    const wanted = [];
+    let refocusKey = '';
     for (const net of group) {
       const link = linkFor(net);
       // 名字避开全局的 pending（那是密码面板的待处理网络）。
@@ -579,31 +587,59 @@
       const connected = (!!link && !pendingLink) || net.connected;
       const available = hasPrimary && !net.ghost && ((validSsid(net.ssid) && net.ssid && net.bssid
         && net.security !== 'unsupported') || portal || connected);
-      const pick = button('', available ? 'select' : 'unavailable',
-        () => select(net, pick, portal, connected, pendingLink));
-      pick.className = 'network';
-      const body = text('div', '');
-      body.className = 'net-body';
-      body.append(text('bdi', net.ssid || '隐藏网络'));
-      if (bands.includes(net.band)) body.append(chip(bandShort[net.band]));
-      if (portal) body.append(text('span', '门户认证中', 'net-state portal'));
-      else if (connected) {
-        // validated 三态：true=已联网，false=未联网（该去登录），null=不知道。
-        // 原来写的是 !link.validated，把"不知道"也算成"未联网，点此登录"——
-        // 守护没跑时主网那半边正是"不知道"，于是好网络被说成待认证。
-        const needsLogin = !!link && link.role === 'secondary' && link.validated === false;
-        body.append(text('span', needsLogin ? '未联网，点此登录' : (link?.validated === true ? '已联网' : '当前连接'),
-          needsLogin ? 'net-state portal' : (link?.validated === true ? 'net-state ok' : 'net-state')));
+      const key = rowKey(net);
+      const level = signalLevel(net.rssi, net.ghost);
+      // 行签名只含用户看得见的事实：同一行内容没变，就一个节点都不重建。
+      const sig = [net.ssid, net.band, net.bssid, net.ghost === true, net.saved === true,
+        net.security, level, portal === true, connected === true, pendingLink,
+        available, link ? link.validated : null].join('\u001f');
+      let entry = rowCache.get(key);
+      const hadFocus = !!entry && document.activeElement === entry.pick;
+      if (!entry || entry.sig !== sig) {
+        const oldItem = entry ? entry.item : null;
+        const pick = button('', available ? 'select' : 'unavailable');
+        pick.className = 'network';
+        pick.dataset.key = key;
+        const body = text('div', '');
+        body.className = 'net-body';
+        body.append(text('bdi', net.ssid || '隐藏网络'));
+        if (bands.includes(net.band)) body.append(chip(bandShort[net.band]));
+        if (portal) body.append(text('span', '门户认证中', 'net-state portal'));
+        else if (connected) {
+          // validated 三态：true=已联网，false=未联网（该去登录），null=不知道。
+          // 原来写的是 !link.validated，把"不知道"也算成"未联网，点此登录"——
+          // 守护没跑时主网那半边正是"不知道"，于是好网络被说成待认证。
+          const needsLogin = !!link && link.role === 'secondary' && link.validated === false;
+          body.append(text('span', needsLogin ? '未联网，点此登录' : (link?.validated === true ? '已联网' : '当前连接'),
+            needsLogin ? 'net-state portal' : (link?.validated === true ? 'net-state ok' : 'net-state')));
+        }
+        // pending 是"这一条 BSSID 已发单、系统还没回话"，比拿 status 的 ssid 猜更准。
+        else if (pendingLink) body.append(text('span', '连接中', 'net-state'));
+        else if (net.saved) body.append(text('span', '已保存', 'net-state'));
+        pick.append(wifiIcon(level), body);
+        if (!net.ghost) pick.append(text('span', '', 'chevron'));
+        const item = text('li', '');
+        item.append(pick);
+        if (oldItem) oldItem.remove();
+        entry = { sig, item, pick };
+        rowCache.set(key, entry);
+        if (hadFocus) refocusKey = key;
       }
-      // pending 是"这一条 BSSID 已发单、系统还没回话"，比拿 status 的 ssid 猜更准。
-      else if (pendingLink) body.append(text('span', '连接中', 'net-state'));
-      else if (net.saved) body.append(text('span', '已保存', 'net-state'));
-      pick.append(wifiIcon(signalLevel(net.rssi, net.ghost)), body);
-      if (!net.ghost) pick.append(text('span', '', 'chevron'));
-      const item = text('li', '');
-      item.append(pick);
-      list.append(item);
+      // 点击委托在触发时读这些当前值：复用行不会拿着上一轮的闭包状态。
+      entry.net = net;
+      entry.portal = portal;
+      entry.connected = connected;
+      entry.pendingLink = pendingLink;
+      if (pending && rowKey(pending.net) === key) pending.button = entry.pick;
+      wanted.push(entry.item);
     }
+    const wantedKeys = new Set(group.map((net) => rowKey(net)));
+    for (const [key, entry] of rowCache) {
+      if (!wantedKeys.has(key)) { entry.item.remove(); rowCache.delete(key); }
+    }
+    const sameOrder = existing.length === wanted.length && wanted.every((node, i) => node === existing[i]);
+    if (!sameOrder) for (const node of wanted) list.append(node);
+    if (refocusKey && rowCache.has(refocusKey)) rowCache.get(refocusKey).pick.focus({ preventScroll: true });
     // 「重输密码」只在"已保存但这次没连上"时出现，并且指名道姓是哪一条，
     // 免得用户对着一个不知道针对谁的按钮猜。
     const retype = retypeTarget();
@@ -695,11 +731,10 @@
     let reads = 0;
     let sawPending = false;
     const startedAt = Date.now();
-    // 后端发单后要等满 45 秒才认输：正常建链 2–4 秒，要等系统第 2 轮扫描的 23 秒
-    // （2026-11-28 19:38:56 发单 → 19:39:19 建成）。这里必须比后端长，
-    // 否则会在后端还没认输时就先报"超时"，制造出与后端相反的结论。
-    const deadline = startedAt + 55000;
-    for (let i = 0; i < 30 && Date.now() < deadline; i += 1) {
+    // 后端每轮试探 5.5 秒、连试 4 轮（约 30 秒）；这里必须比单轮长，
+    // 也留足一轮完整快速重试的时间，否则会在后端还没认输时就先报"超时"。
+    const deadline = startedAt + 34000;
+    for (let i = 0; i < 20 && Date.now() < deadline; i += 1) {
       if (i) await new Promise((resolve) => setTimeout(resolve, 1800));
       if (document.visibilityState === 'hidden') return;
       try { renderStatus(await request('status', [], 4000)); }
@@ -748,7 +783,7 @@
     }
     feedback(!reads ? '暂时无法读取连接状态，请刷新后确认结果。'
       : matched ? '已连接到所选接入点；在等待时间内未检测到网页认证提示。请刷新状态。'
-        : sawPending ? '请求已交给系统，但 40 秒内没有建成第二条链路。'
+        : sawPending ? '请求已交给系统，但 30 秒内没有建成第二条链路。'
             + (where || '多半是发单时那台接入点系统扫不到；换同频段的另一台，通常几秒就成。')
           : '请求已提交，但状态里一直没出现这条链路。'
             + (where || '请先刷新状态；若仍没有，说明扩展连接服务没在跑。'), true);
@@ -900,15 +935,28 @@
     }
   }
 
+  // 列表事件委托：行节点复用后不重复绑监听器，点击时读 entry 上最新一轮的状态。
+  $('list').addEventListener('click', (event) => {
+    const pick = event.target && event.target.closest ? event.target.closest('button[data-network-action]') : null;
+    if (!pick || pick.disabled) return;
+    const entry = rowCache.get(pick.dataset.key);
+    if (entry) select(entry.net, pick, entry.portal, entry.connected, entry.pendingLink);
+  });
   $('scan').addEventListener('click', scan);
   $('diagnose').addEventListener('click', diagnoseNow);
   $('start-service').addEventListener('click', startService);
   /* 设置面板：门户登录这类「定一次就不动」的选项都收在这里，主界面只留状态。
      打开/关闭只改本地 DOM，不发任何命令——真正的开关仍在下面那个按钮上。 */
   const settingsLayer = $('settings-layer');
+  /* 设置浮层打开时，背后的主界面整块 inert：读屏和实体键盘都进不去，
+     不会出现"焦点跑出对话框、点到了被遮住的列表"。 */
+  const shellSiblings = Array.from(document.querySelector('.shell').children)
+    .filter((node) => node !== settingsLayer);
   function openSettings() {
     settingsLayer.hidden = false;
     document.body.dataset.settings = '1';
+    $('settings-open').setAttribute('aria-expanded', 'true');
+    for (const node of shellSiblings) node.inert = true;
     // 焦点移进浮层，读屏和实体键盘都不会还停在被挡住的列表上。
     $('settings-close').focus();
   }
@@ -916,23 +964,36 @@
     if (settingsLayer.hidden) return;
     settingsLayer.hidden = true;
     delete document.body.dataset.settings;
+    $('settings-open').setAttribute('aria-expanded', 'false');
+    for (const node of shellSiblings) node.inert = false;
     $('settings-open').focus();
   }
+  // 焦点圈在对话框内：Tab 到最后一个回到第一个，Shift+Tab 反向。
+  settingsLayer.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const stops = Array.from(settingsLayer.querySelectorAll('button:not([disabled])'))
+      .filter((node) => !node.hidden);
+    if (!stops.length) return;
+    const first = stops[0];
+    const last = stops[stops.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
   $('settings-open').addEventListener('click', openSettings);
   $('settings-close').addEventListener('click', closeSettings);
   $('settings-scrim').addEventListener('click', closeSettings);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !settingsLayer.hidden) closeSettings();
   });
-  /** 切换门户登录窗口。这一步会真的禁用/启用系统那个包，所以先告诉用户代价。 */
+  /** 切换门户登录窗口：改的是系统门户 intent 的“默认打开方式”（模块入口 vs 系统登录窗）。 */
   $('portal-owner-toggle').addEventListener('click', () => {
     operate('正在切换门户登录窗口…', async () => {
       const next = portalOwner === 'module' ? 'system' : 'module';
       const data = await request('portal-owner', [next]);
       renderPortalOwner(data.owner === 'module' ? 'module' : 'system');
       feedback(next === 'module'
-        ? '已改用模块登录窗口：系统那个登录窗已禁用，下次需要登录会自动打开模块浏览器，账号会预先填好。'
-        : '已改回系统登录窗口，系统那个 app 已恢复。');
+        ? '已改用模块登录窗：需要登录时会交给模块浏览器，账号会预先填好；系统登录窗保留，可随时切回。'
+        : '已改回系统登录窗。');
     });
   });
   $('primary-portal').addEventListener('click', () => {

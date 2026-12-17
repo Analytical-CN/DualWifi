@@ -29,7 +29,25 @@
   --danger-soft: rgba(217, 59, 66, .10);
   --shadow: 0 1px 2px rgba(16, 20, 32, .04), 0 12px 28px -18px rgba(16, 20, 32, .45);
   --shadow-sm: 0 1px 2px rgba(16, 20, 32, .05);
-  font-family: system-ui, -apple-system, "MiSans", "Noto Sans CJK SC", sans-serif;
+  /* 非颜色令牌：字号、圆角、动效时长和缓动都从同一处取，组件里不再各写各的。 */
+  --font-sans: system-ui, -apple-system, "MiSans", "Noto Sans CJK SC", sans-serif;
+  --fs-xs: 11px;
+  --fs-sm: 12.5px;
+  --fs-md: 14.5px;
+  --fs-lg: 17px;
+  --fs-display: 27px;
+  --r-sm: 8px;
+  --r-md: 12px;
+  --r-lg: 18px;
+  --r-xl: 22px;
+  --dur-fast: .12s;
+  --dur-norm: .2s;
+  --dur-sheet: .26s;
+  --ease-standard: cubic-bezier(.2, 0, 0, 1);
+  --ease-emphasized: cubic-bezier(.22, .8, .24, 1);
+  --scrim: rgba(8, 10, 16, .42);
+  --sheet-shadow: 0 -8px 40px -12px rgba(0, 0, 0, .35);
+  font-family: var(--font-sans);
   -webkit-text-size-adjust: 100%;
 }
 @media (prefers-color-scheme: dark) {
@@ -53,6 +71,24 @@
     --danger-soft: rgba(255, 99, 105, .14);
     --shadow: 0 1px 2px rgba(0, 0, 0, .5), 0 12px 30px -18px rgba(0, 0, 0, .9);
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, .5);
+    --scrim: rgba(8, 10, 16, .6);
+    --sheet-shadow: 0 -8px 40px -12px rgba(0, 0, 0, .85);
+  }
+}
+/* 高对比模式：把次要文字和分隔线提到能达到 4.5:1 的一档。 */
+@media (prefers-contrast: more) {
+  :root {
+    --secondary: #5A6068;
+    --stroke: rgba(17, 20, 26, .18);
+    --divider: rgba(17, 20, 26, .18);
+    --soft: rgba(17, 20, 26, .09);
+  }
+}
+@media (prefers-contrast: more) and (prefers-color-scheme: dark) {
+  :root {
+    --secondary: #B9BDC6;
+    --stroke: rgba(255, 255, 255, .24);
+    --divider: rgba(255, 255, 255, .24);
   }
 }
 
@@ -89,19 +125,25 @@ h1, h2, p { margin: 0; }
 /* ---------------------------------------------------------------- 顶栏 */
 .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .titles { min-width: 0; }
-h1 { font-size: 27px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
-.lead { font-size: 12.5px; color: var(--secondary); margin-top: 6px; }
+h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
+.lead { font-size: var(--fs-sm); color: var(--secondary); margin-top: 6px; }
 .badge {
   flex: none; display: inline-flex; align-items: center; gap: 6px;
   margin-top: 6px; padding: 5px 10px 5px 9px;
-  font-size: 11px; font-weight: 500; color: var(--secondary);
+  font-size: var(--fs-xs); font-weight: 500; color: var(--secondary);
+  font-variant-numeric: tabular-nums;
   background: var(--card); border: 1px solid var(--stroke);
   border-radius: 999px; box-shadow: var(--shadow-sm); white-space: nowrap;
-  transition: color .2s ease;
+  transition: color var(--dur-norm) ease;
 }
 .badge::before {
   content: ""; width: 6px; height: 6px; border-radius: 50%;
   background: currentColor; opacity: .55;
+}
+.badge[data-tone="pending"]::before { animation: breathe 1.6s ease-in-out infinite; }
+/* 主行动/状态字用等宽数字，读数变化时宽度不跳。 */
+.chip, .portal-result, .feedback, .empty, .service-down, .subtitle {
+  font-variant-numeric: tabular-nums;
 }
 .badge[data-tone="ready"] { color: var(--ok); }
 .badge[data-tone="ready"]::before { opacity: 1; }
@@ -122,9 +164,19 @@ h1 { font-size: 27px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2
 
 /* 主 WLAN：整页第一块，用图标块 + 大字 SSID 立住层级。 */
 .hero {
+  position: relative;
   display: flex; align-items: center; gap: 14px;
   padding: 16px; margin-top: 18px;
 }
+/* 主卡片右上一抹极淡的主题色，纯装饰、不接收事件；用伪元素叠光而不是
+   再盖一层 DOM，减少节点也避免它参与列表重绘。 */
+.hero::after {
+  content: ""; position: absolute; right: -36px; top: -46px;
+  width: 170px; height: 170px; border-radius: 50%;
+  background: radial-gradient(circle, var(--accent-soft), transparent 68%);
+  pointer-events: none;
+}
+.hero > * { position: relative; z-index: 1; }
 .hero-icon {
   flex: none; width: 44px; height: 44px; border-radius: 14px;
   display: grid; place-items: center;
@@ -200,9 +252,11 @@ body[data-scanning="1"] .loading-bar::after {
   from { transform: translateX(-100%); }
   to { transform: translateX(250%); }
 }
+@keyframes breathe { 50% { opacity: .25; } }
 
 .networks { list-style: none; margin: 0; padding: 4px; }
-.networks li { position: relative; }
+/* 每一行是独立的绘制/布局范围：某一行状态变化（重绘）不会把整张卡连带重排。 */
+.networks li { position: relative; contain: layout paint; }
 /* 分隔线从图标右侧起，与 iOS 设置列表一致；用伪元素是为了让行本身能整块圆角。 */
 .networks li + li::before {
   content: ""; position: absolute; left: 52px; right: 12px; top: 0;
@@ -217,6 +271,12 @@ body[data-scanning="1"] .loading-bar::after {
 }
 .network:not(:disabled):active { background: var(--soft-2); transform: scale(.995); }
 .network:disabled { cursor: default; opacity: .5; }
+@media (hover: hover) and (pointer: fine) {
+  .link-btn:hover:not(:disabled) { background: var(--soft-2); }
+  .network:not(:disabled):hover { background: var(--soft); }
+  .dialog-actions button:hover:not(:disabled) { background: var(--soft-2); }
+  .dialog-actions .accent:hover:not(:disabled) { filter: brightness(1.06); background: var(--accent); }
+}
 
 /* 信号图标按强度点亮：3=满格，2=中，1=弱，0=脱敏/扫描缓存里没有这台。 */
 .net-icon { flex: none; width: 22px; height: 22px; color: var(--accent); }
@@ -288,7 +348,7 @@ body[data-scanning="1"] .loading-bar::after {
 }
 .sheet-scrim {
   position: absolute; inset: 0;
-  background: rgba(8, 10, 16, .42);
+  background: var(--scrim);
   -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
   animation: fade .22s ease both;
 }
@@ -297,10 +357,10 @@ body[data-scanning="1"] .loading-bar::after {
   position: relative; width: 100%; max-width: 560px;
   max-height: 84vh; overflow-y: auto; overscroll-behavior: contain;
   background: var(--bg);
-  border-radius: 22px 22px 0 0;
-  box-shadow: 0 -8px 40px -12px rgba(0, 0, 0, .35);
+  border-radius: var(--r-xl) var(--r-xl) 0 0;
+  box-shadow: var(--sheet-shadow);
   padding: 8px 16px calc(24px + env(safe-area-inset-bottom));
-  animation: sheet-up .26s cubic-bezier(.22, .8, .24, 1) both;
+  animation: sheet-up var(--dur-sheet) var(--ease-emphasized) both;
 }
 @keyframes sheet-up {
   from { transform: translateY(14px); opacity: 0; }
@@ -354,7 +414,26 @@ input:focus { outline: none; border-color: var(--accent); background: var(--card
 .shell > *:nth-child(5) { animation-delay: .16s; }
 @media (prefers-reduced-motion: reduce) {
   .shell > * { animation: none !important; }
-  .link-btn, .network, .dialog-actions button { transition: none; }
+  .link-btn, .network, .dialog-actions button, .badge { transition: none; }
+  .badge[data-tone="pending"]::before { animation: none; }
   .sheet, .sheet-scrim { animation: none !important; }
   body[data-scanning="1"] .loading-bar::after { animation: none; width: 100%; opacity: .5; }
+}
+/* 触屏：把可点区域抬到好按的尺寸（图标按钮 40px，胶囊按钮至少 36px 高）。 */
+@media (pointer: coarse) {
+  .icon-btn { width: 40px; height: 40px; }
+  .link-btn { min-height: 36px; padding: 6px 14px; }
+}
+@media (max-width: 360px) {
+  h1 { font-size: 23px; }
+  .hero { gap: 10px; padding: 14px; }
+  .hero-side { gap: 4px; }
+}
+/* 强制颜色模式（系统高对比 / 部分阅读模式）：靠描边和系统色维持可辨。 */
+@media (forced-colors: active) {
+  .card, .badge, .sheet, #password-panel, input { border: 1px solid ButtonBorder; }
+  .chip { border: 1px solid ButtonBorder; }
+  .link-btn, .icon-btn, .network { border: 1px solid transparent; }
+  .dot, .net-state::before, .badge::before { forced-color-adjust: none; }
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 }

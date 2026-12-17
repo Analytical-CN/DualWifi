@@ -14,5 +14,27 @@
     <activity android:name="dualwifi.portal.PortalActivity" android:exported="true" android:excludeFromRecents="true" android:launchMode="singleTask" android:permission="android.permission.DUMP" android:windowSoftInputMode="adjustResize" android:configChanges="mcc|mnc|locale|layoutDirection|fontScale|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|touchscreen">
       <intent-filter><action android:name="dualwifi.portal.OPEN" /><category android:name="android.intent.category.DEFAULT" /></intent-filter>
     </activity>
+    <!-- 系统门户登录窗的入口：ConnectivityService 发的是**隐式** intent
+         android.net.conn.CAPTIVE_PORTAL（不带包名），由包管理器按“默认打开方式”解析。
+         AOSP 默认只有 com.android.captiveportallogin 声明它；这里声明一个入口别名，
+         由守护按“门户归属”启用/停用（pm enable/disable 这个别名），系统包本身不动。
+         enabled=false 是出厂默认：归属=system 时必须完全不存在，否则会抢系统窗。
+         注意：Android 16 实测 activity intent-filter 的 android:priority 会被清零，
+         所以优先级不能让这里自动胜出；启用别名后须由 root 写入首选 Activity（见
+         PortalRouting），否则两个处理者并存只会弹“选择打开方式”。
+         alias 单独设 DUMP 权限：调用方 system_server(uid 1000) 恒被放行；第三方会被拦。 -->
+    <activity-alias
+        android:name="dualwifi.portal.PortalEntry"
+        android:targetActivity="dualwifi.portal.PortalActivity"
+        android:exported="true"
+        android:enabled="false"
+        android:permission="android.permission.DUMP"
+        android:excludeFromRecents="true"
+        android:label="DualWiFi Portal">
+      <intent-filter>
+        <action android:name="android.net.conn.CAPTIVE_PORTAL" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+    </activity-alias>
   </application>
 </manifest>

@@ -53,6 +53,13 @@ public final class PortalActivity extends Activity {
   public static final String ACTION_OPEN = "dualwifi.portal.OPEN";
   public static final String EXTRA_NETWORK_HANDLE = "networkHandle";
   public static final String EXTRA_PROBE_URL = "probeUrl";
+  /** 系统 ConnectivityService.startCaptivePortalAppInternal 发的隐式 intent。
+   *  选定处理者后，它带的是这几个 extra，不是我们自己的 networkHandle/probeUrl。 */
+  public static final String ACTION_SYSTEM_CAPTIVE_PORTAL = "android.net.conn.CAPTIVE_PORTAL";
+  private static final String EXTRA_SYSTEM_NETWORK = "android.net.extra.NETWORK";
+  private static final String EXTRA_SYSTEM_URL = "android.net.extra.CAPTIVE_PORTAL_URL";
+  /** 系统 intent 偶尔没带 URL 时的兜底起点；与守护侧 openPortalBrowser 的兜底一致。 */
+  private static final String FALLBACK_PROBE_URL = "http://www.baidu.com/";
 
   private static final String TAG = "PortalBrowser";
   /** 文件日志专用的单线程。用静态是为了让 Activity 重建后仍能在同一个线程上追加，
@@ -146,7 +153,7 @@ public final class PortalActivity extends Activity {
   @Override protected void onNewIntent(android.content.Intent intent) {
     super.onNewIntent(intent);
     setIntent(intent);
-    long requested = intent.getLongExtra(EXTRA_NETWORK_HANDLE, -1L);
+    long requested = handleOf(intent);
     // 比的是"当初请求的句柄"，不是 network.getNetworkHandle()：
     // 绕 Private DNS 时返回的是 copy，句柄不同，拿它比会误判成另一个网络。
     if (requestedHandle > 0 && requested == requestedHandle) return;
@@ -155,10 +162,37 @@ public final class PortalActivity extends Activity {
     finish();
   }
 
+  /** 两种入口（模块守护显式启动 / 系统门户 intent 解析到我们）的网络句柄。 */
+  private static long handleOf(android.content.Intent intent) {
+    if (ACTION_SYSTEM_CAPTIVE_PORTAL.equals(intent.getAction())) {
+      try {
+        Network n = (Network) intent.getParcelableExtra(EXTRA_SYSTEM_NETWORK);
+        return n == null ? -1L : n.getNetworkHandle();
+      } catch (RuntimeException e) { return -1L; }
+    }
+    return intent.getLongExtra(EXTRA_NETWORK_HANDLE, -1L);
+  }
+
+  /** 两种入口的探测起点。系统给的 CAPTIVE_PORTAL_URL 是它自己探到的跳转地址。 */
+  private static String probeUrlOf(android.content.Intent intent) {
+    if (ACTION_SYSTEM_CAPTIVE_PORTAL.equals(intent.getAction())) {
+      String url = null;
+      try { url = intent.getStringExtra(EXTRA_SYSTEM_URL); } catch (RuntimeException ignored) { }
+      if (url != null) url = url.trim();
+      // 系统给的地址不合法时退回通用起点；不要因为一个异常字段就拒绝打开登录页。
+      return validHttpProbe(url) ? url : FALLBACK_PROBE_URL;
+    }
+    return intent.getStringExtra(EXTRA_PROBE_URL);
+  }
+
   private void openRequest(android.content.Intent intent) {
-    if (!ACTION_OPEN.equals(intent.getAction())) { finish(); return; }
-    long handle = intent.getLongExtra(EXTRA_NETWORK_HANDLE, -1L);
-    String probeUrl = intent.getStringExtra(EXTRA_PROBE_URL);
+    boolean fromSystem = ACTION_SYSTEM_CAPTIVE_PORTAL.equals(intent.getAction());
+    if (!ACTION_OPEN.equals(intent.getAction()) && !fromSystem) { finish(); return; }
+    long handle = handleOf(intent);
+    String probeUrl = probeUrlOf(intent);
+    if (fromSystem) {
+      fileLog("system captive portal intent url=" + probeUrl + " handle=" + handle);
+    }
     if (handle <= 0 || !validHttpProbe(probeUrl)) { showError("门户检测请求无效"); return; }
     this.probeUrl = probeUrl;
     this.requestedHandle = handle;
@@ -1000,8 +1034,51 @@ public final class PortalActivity extends Activity {
    *  旧实现在这里摆一屏"没有抓到登录页"，用户唯一能做的就是点那个按钮，
    *  点完还是同一个地址——体感就是"门户登录根本不行"。 */
   private void showNoPortal(final String probeUrl) {
+    // 2026-12-17 01:05 现场：系统没配 captive_portal_http_url（settings 返回 null），守护
+    // 回落到 baidu 当起点；登录成功后百度直通 200，探针自然探不到登录页。旧行为「直接打开
+    // 起点」就是把百度推到用户眼前，看起来像「点登录结果是百度」。起点若是防呆探针
+    // （不是登录入口），改给说明页；系统配置的探针地址仍直接打开。
+    if (sameSite(probeUrl, FALLBACK_PROBE)) {
+      showNoPortalStart(probeUrl);
+      return;
+    }
     startBrowser(probeUrl, "没探到明确的登录页，已直接打开起点地址。若这里是登录框就直接登录；"
         + "若页面空白，说明这条链路可能已经能上网。");
+  }
+
+  /** 起点是防呆探针（baidu，不是真正的登录入口）且没探到登录页：网关已不再拦截这条链路
+   *  （起点直接回 200 正常页面）。给说明页，并留「仍然打开起点页面」出口。 */
+  private void showNoPortalStart(final String probeUrl) {
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(56, 120, 56, 48);
+    box.setBackgroundColor(Color.WHITE);
+
+    TextView title = new TextView(this);
+    title.setText("没探到登录页");
+    title.setTextSize(22);
+    title.setTextColor(0xFF202124);
+    box.addView(title);
+
+    TextView body = new TextView(this);
+    body.setText("网关没有再拦截这条链路，起点地址能正常打开；系统可能还在确认状态。\n\n"
+        + "请稍后刷新面板。如果仍然提示需要认证，可以关掉本页重新打开一次。");
+    body.setTextSize(15);
+    body.setTextColor(0xFF5F6368);
+    body.setPadding(0, 20, 0, 44);
+    box.addView(body);
+
+    Button open = new Button(this);
+    open.setText("仍然打开起点页面");
+    open.setOnClickListener(v -> startBrowser(probeUrl, "手动打开起点页面。"));
+    box.addView(open, new LinearLayout.LayoutParams(-1, -2));
+
+    Button close = new Button(this);
+    close.setText("关闭");
+    close.setOnClickListener(v -> finish());
+    box.addView(close, new LinearLayout.LayoutParams(-1, -2));
+
+    setContentView(box);
   }
 
   private void showError(String message) {

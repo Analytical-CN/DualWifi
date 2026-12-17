@@ -32,6 +32,7 @@ REL=build/release
 rm -rf "$REL"
 mkdir -p "$REL/files" "$REL/webroot"
 cp module.prop config.sh service.sh uninstall.sh webui.sh "$REL/"
+cp customize.sh hot-install.sh "$REL/"
 cp files/dualwifi.dex files/portal.apk "$REL/files/"
 cp -R webroot/. "$REL/webroot/"
 if [ "${KEEP_COMMENTS:-0}" = 1 ]; then
@@ -54,7 +55,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 # 漏了文件——新加了 index.html 的元素，却只想着推 app.js，版本就错开了。
 # 列清单会让人以为"清单没变=没要改的"，目录递归不会漏。
 (cd "$REL" && zip -qr0 "$tmpdir/module.zip" module.prop config.sh service.sh uninstall.sh webui.sh \
-  files webroot)
+  customize.sh hot-install.sh files webroot)
 unzip -tq "$tmpdir/module.zip"
 mv -f "$tmpdir/module.zip" "$out"
 printf '%s\n' "$out"

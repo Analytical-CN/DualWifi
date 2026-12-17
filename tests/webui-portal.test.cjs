@@ -94,23 +94,37 @@ test('只发一次单，等满超时才认输（探路机制已删除）', () =>
   assert.match(daemon, /REQUEST_TIMEOUT_MS\);/);
 });
 
-test('发单之后不许主动补扫：那一刻射频正被第二接口抢，扫了也白扫', () => {
-  // 2026-11-28 19:52 实测：双接口状态下 cmd wifi start-scan 发起 1 毫秒就被驱动掐断
-  // （NL80211_CMD_SCAN_ABORTED → wificond: Scan aborted → error -7），
-  // 扫描缓存 Age 690→696 一条不更新；关掉多链路让 wlan1 消失后同一条命令立刻成功（Age 4.9 秒）。
-  // 发单后正是第二接口在创建的瞬间，补扫拿不到结果，还会占掉系统自己选网要用的扫描时间。
-  // 失败的真因是"这一轮没扫到、要等下一轮"，对应的是拉长等待窗口，不是补扫。
-  // 注意：发单之前的扫描（tick 里那次）和面板上的手动重扫不受影响，那时射频是空闲的。
+test('发单窗口内只补一轮目标频段定向扫描，不再用 shell 全信道 start-scan', () => {
+  // 2026-12-16 旧记录：双接口在线时 cmd wifi start-scan 会被驱动掐断（Scan aborted -7），
+  // 所以补扫只许放在"无副链"的发单窗口里（request 进来时 wlan1 还没建）。
+  // 2026-12-17 实测：shell 的 `cmd wifi start-scan` 走全信道 + shell 身份，要 2.3~2.5 秒才回，
+  // 13:11 四轮全部等满 4 秒超时；而本进程直调 WifiScanner 定向扫目标频段（type=2）：
+  // ProbeFeed pin 43:e3，+104ms 发 → +2276ms 结果带回目标 → +2855ms onAvailable。
+  // 所以窗口里只补这一轮 scanFeed(c.band)，超时撤回保留；两者是仅有的两个定时器。
   const req = daemon.slice(daemon.indexOf('cm.requestNetwork(req, cb, handler)'));
   const timeoutAt = req.indexOf('REQUEST_TIMEOUT_MS);');
   assert.ok(timeoutAt > 0, '超时撤回必须还在');
   const between = req.slice(0, timeoutAt).replace(/\/\/[^\n]*/g, '');
   assert.ok(!between.includes('start-scan'),
-    '发单到超时之间不许再发扫描：这段窗口里射频最紧张，扫了必被掐断');
-  // 这一段里只该有一个 postDelayed——就是超时撤回那一个本身。多出来的就是补扫。
+    '发单窗口不许再调 shell start-scan，补扫只能走定向扫描 scanFeed');
+  assert.match(between, /scanFeed\(c\.band, c\.freq\)/, '补扫必须按目标频段与频点发定向扫描');
   const timers = between.match(/postDelayed/g) || [];
-  assert.ok(timers.length <= 1,
-    `发单到超时之间只允许超时撤回这一个 postDelayed，多出了 ${timers.length - 1} 个（补扫就是从这儿加进来的）`);
+  assert.strictEqual(timers.length, 3,
+    `发单到超时之间只允许「补扫 + 超时撤回 + L3 宽限」三个 postDelayed，实际 ${timers.length} 个`);
+  assert.match(between, /L3_GRACE_MS/,
+    '超时时副链接口已出现要宽限一次，不许在 L3 provisioning 中途撤单');
+  assert.match(daemon, /secondIfaceUp\b/,
+    '宽限/提前放弃必须判「副链接口已 up」，不能用 secondIfacePresent（停守护后残留 down 接口会误判）');
+  // 定向扫描要靠隐藏类 WifiScanner 的反射：失败回退 cmd wifi start-scan，不能静默不扫。
+  const feed = daemon.slice(daemon.indexOf('private static Object buildScanFeedSettings('),
+    daemon.indexOf('/** 建第二条链路')).replace(/\/\/[^\n]*/g, '');
+  assert.match(feed, /getMethod\("startScan"/, '定向扫描必须真的调 WifiScanner.startScan');
+  // 2026-12-17：系统 getCandidatesFromScan 要求本批扫描结果含当前主网 BSSID，否则整批候选
+  // 被清空（"Current connected BSSID ... is not in the scan results"）。纯目标频段定向扫描
+  // 永远不含 5G 主网 → 每批被丢，只能靠和系统强制扫描同批碰运气。必须并上主网当前信道。
+  assert.match(feed, /primaryFreq/, '定向扫描设置必须带上主网当前信道（primaryFreq）');
+  assert.doesNotMatch(feed, /cmd wifi start-scan/,
+    '反射不可用也不许退回 shell 全信道扫描：会扫出主网强网络、让系统借机换掉主网');
 });
 
 test('外部命令必须带超时，通知必须异步', () => {
@@ -227,7 +241,7 @@ test('门户登录不许被"能力位/接入点号"这类瞬时值挡在门外',
   assert.ok(!/"UP"\.equals\(state\)/.test(needs), '不许再用阶段名反推在线状态');
 });
 
-test('门户浏览器：探不到也必须直接把页面打开，不许停在说明页', () => {
+test('门户浏览器：探不到时系统配置起点直接打开；防呆探针（百度）给说明页，不展示百度', () => {
   const activity = fs.readFileSync(
     path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
   // ROM 把探针配成 https 时，旧实现直接判"请求无效"，用户只看到一句话。
@@ -235,7 +249,12 @@ test('门户浏览器：探不到也必须直接把页面打开，不许停在�
   // 204 探针回 200 + HTML 是网关替换响应的硬证据，比 favicon 证伪可靠（很多网关 favicon 404）。
   assert.match(activity, /isNoContentProbe\(current\) && bodyLooksHtml/, '要认 204 探针被替换');
   const noPortal = activity.slice(activity.indexOf('private void showNoPortal'));
-  assert.match(noPortal, /startBrowser\(probeUrl/, '探不到就直接打开，别让用户再点一次');
+  assert.match(noPortal, /startBrowser\(probeUrl/, '系统配置的探针地址仍旧直接打开，别让用户再点一次');
+  assert.match(noPortal, /sameSite\(probeUrl, FALLBACK_PROBE\)/, '百度起点要单独判');
+  assert.match(noPortal, /showNoPortalStart\(probeUrl\)/, '百度起点不许直接展示给用户（2026-12-17 现场）');
+  const start = activity.slice(activity.indexOf('private void showNoPortalStart'));
+  assert.match(start, /startBrowser\(probeUrl/, '说明页要留仍然打开的出口');
+  assert.match(start, /仍然打开起点页面/, '说明页按钮文案');
   assert.ok(!/仍然打开这个地址/.test(activity), '说明页那条死胡同必须删掉');
   // 加载失败要看得见，并且能重试。
   assert.match(activity, /onReceivedError\(WebView view, WebResourceRequest request/);
@@ -251,8 +270,9 @@ test('静默超时只能算"错过"，不许按接入点硬失败冷却 90 秒',
   assert.ok(daemon.includes('BSSID_MISS_COOLDOWN_MS'), '必须有一个短的错过冷却');
   assert.ok(daemon.includes('SOFT_MISS_PROMOTE'), '连续错过要能升级成硬失败，否则真坏的接入点会被无限重试');
   assert.ok(daemon.includes('clearBssidMarks'), '建成后必须把旧账清零，否则历史失败永远拖后腿');
-  // 超时分支（releaseCurrent 前后那段）里用的必须是 markBssidMissed。
-  const timeoutBlock = daemon.slice(daemon.indexOf('request timeout, release'), daemon.indexOf('REQUEST_TIMEOUT_MS);'));
+  // 超时分支（failAttempt：超时与"4 轮扫描都没见目标"的提前放弃共用）里用的必须是 markBssidMissed。
+  const timeoutBlock = daemon.slice(daemon.indexOf('private static void failAttempt('),
+    daemon.indexOf('private static void request('));
   assert.match(timeoutBlock, /markBssidMissed\(c\.bssid\)/);
   assert.ok(!timeoutBlock.includes('markBssidFailed(c.bssid)'),
     '超时分支不许再调 markBssidFailed：那条路是 90 秒硬冷却');
@@ -852,15 +872,58 @@ test('release notes 只取当前版本那一节，不是整份 CHANGELOG', () =>
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('门户登录交给模块时，必须先禁掉系统那个窗，且能一键还原', () => {
-  // ZUXOS 的 com.android.captiveportallogin 记不住密码、没有一键填充；模块自带浏览器
-  // 打开即从保险箱把账号填好。两个窗口不能并存：系统那个会抢先弹，用户最后还是进错
-  // 窗口，所以必须整包禁用；卸载/还原时必须打开回来，否则系统以后永远弹不出登录页。
-  assert.match(cli, /com\.android\.captiveportallogin/, '要指名系统那个包');
-  assert.match(cli, /"disable-user"/, '选模块时必须禁用系统登录窗');
-  assert.match(cli, /"enable", CAPTIVE_PKG/, '切回系统必须能恢复');
-  assert.match(daemon, /enforcePortalOwner\(\)/, '守护启动时要确保禁用状态');
-  assert.match(service, /pm enable com\.android\.captiveportallogin/, 'restore 必须把它打开');
+test('门户登录交给模块：靠系统隐式 intent 的默认打开方式切换，不再禁用系统包', () => {
+  // 系统 ConnectivityService 发 android.net.conn.CAPTIVE_PORTAL（隐式、不带包名），
+  // 由包管理器按“默认打开方式”解析；AOSP 默认只有 com.android.captiveportallogin 声明它。
+  // Android 16 实测 activity intent-filter 的 priority 会被系统清零（0），两个处理者
+  // 并存只会弹选择器，所以不能靠 priority 自动胜出，也不能粗暴整包禁用系统门户。
+  const manifest = fs.readFileSync(path.join(root, 'portal-browser/AndroidManifest.xml'), 'utf8');
+  assert.match(manifest, /<activity-alias[\s\S]*?android:name="dualwifi\.portal\.PortalEntry"/,
+    '要有可开关的门户入口别名');
+  assert.match(manifest, /android:targetActivity="dualwifi\.portal\.PortalActivity"/);
+  assert.match(manifest, /android:enabled="false"/, '默认关闭：归属=system 时不得抢系统窗');
+  assert.match(manifest, /android\.net\.conn\.CAPTIVE_PORTAL/, '别名要声明系统门户 action');
+  assert.match(manifest, /android:permission="android\.permission\.DUMP"/, '只让系统/shell 调用');
+  assert.ok(!/android:priority="/.test(manifest), 'priority 在 Android 16 上被清零，不要再写来误导');
+
+  const routing = fs.readFileSync(path.join(root, 'src/dualwifi/PortalRouting.java'), 'utf8');
+  assert.match(routing, /addPreferredActivity/, '必须写入首选 Activity');
+  assert.match(routing, /clearPackagePreferredActivities/, '交还系统时要清掉我们的首选');
+  assert.match(routing, /queryIntentActivities/, 'set 必须带上全部候选（实测只给 ours 不生效）');
+  assert.match(routing, /ACTION_CAPTIVE_PORTAL = "android\.net\.conn\.CAPTIVE_PORTAL"/);
+  assert.ok(!/"com\.android\.captiveportallogin"/.test(routing), '按解析结果动态找候选，不写死系统包名');
+
+  assert.match(cli, /PortalRouting\.ENTRY_COMPONENT/);
+  assert.match(cli, /PortalRouting\.preferOurs/, '选模块要写首选 Activity');
+  assert.match(cli, /PortalRouting\.releaseOurs/, '切回系统要清首选');
+  assert.match(cli, /"enable", "--user", "0", CAPTIVE_PKG/, '升级时把旧版本禁用的系统包恢复');
+  assert.ok(!/"disable-user"/.test(cli), '不许再整包禁用系统登录窗');
+  assert.ok(!/"disable"[^\n]*CAPTIVE_PKG/.test(cli), '不许再禁用系统包');
+  assert.match(cli, /PortalRouting\.currentHandler/, '成败要按系统真实路由判，不看 pm 退出码');
+  assert.match(cli, /logPortalOwner\(/, 'pm 的原始输出和路由必须落盘，否则失败无从定位');
+
+  // 守护开机落地同样的路由；系统包保持启用。
+  assert.match(daemon, /PortalRouting\.ENTRY_COMPONENT/);
+  assert.match(daemon, /PortalRouting\.preferOurs/, '守护启动也要写首选');
+  assert.match(daemon, /PortalRouting\.releaseOurs/, '切回系统时清首选');
+  assert.match(daemon, /pm enable --user 0 " \+ CAPTIVE_PKG/, '旧版本禁用过的系统包要恢复');
+  assert.ok(!/"disable-user"/.test(daemon), '不许再整包禁用系统门户');
+  assert.match(daemon, /PortalRouting\.currentHandler/, '要按真实路由判定是否生效');
+  assert.match(daemon, /refreshPortalOwner\(\);\s*\n\s*boolean preferencesChanged/,
+    '面板切换归属后守护要同步内存里的 portalOwner，否则自动开窗仍按旧值');
+
+  // 还原/卸载：收起我们的首选与别名，并兼容旧版本禁用的系统包。
+  assert.match(service, /clear-package-preferred-activities dualwifi\.portal/, '还原要清掉首选 Activity');
+  assert.match(service, /pm disable dualwifi\.portal\/dualwifi\.portal\.PortalEntry/, '还原要停用入口别名');
+  assert.match(service, /pm enable com\.android\.captiveportallogin/, '旧版本禁用过的系统包必须恢复');
+
+  // 门户 Activity 兼容系统 intent 带来的参数（不是我们自己的 networkHandle/probeUrl）。
+  const activity = fs.readFileSync(
+    path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  assert.match(activity, /ACTION_SYSTEM_CAPTIVE_PORTAL = "android\.net\.conn\.CAPTIVE_PORTAL"/);
+  assert.match(activity, /android\.net\.extra\.NETWORK/, '要从系统 intent 取 Network');
+  assert.match(activity, /android\.net\.extra\.CAPTIVE_PORTAL_URL/, '要从系统 intent 取门户地址');
+  assert.match(activity, /fromSystem/, '两种入口都要走同一套绑定与探测');
 
   // 自动打开只在 owner=module 时发生，且每条链路只一次——用户关掉窗口就是不想再被打扰。
   const auto = daemon.slice(daemon.indexOf('private static void autoOpenPortal'),
@@ -871,21 +934,13 @@ test('门户登录交给模块时，必须先禁掉系统那个窗，且能一�
   assert.match(daemon, /autoOpenPortal\("secondary"/, '副链需要登录时要自动打开');
   assert.match(daemon, /autoOpenPortal\("primary"/, '主网需要登录时也要自动打开');
   assert.match(app, /portal-owner/, '面板要能切换，否则用户只能开终端');
-  // 2026-12-06：面板按钮、模块侧子命令、webui.sh 直通都写了，唯独 buildCommand 的
-  // 白名单没放行 portal-owner，点下去只得到「面板拒绝了这个操作」——用户以为系统
-  // 不让他改。只查"字符串出现过"拦不住这种缺口，必须钉住那个 case 分支本身。
   const build = app.slice(app.indexOf('function buildCommand'), app.indexOf('function invoke'));
   assert.match(build, /case 'portal-owner':/, 'buildCommand 必须放行 portal-owner，否则点击只会报无效参数');
   assert.match(build, /args\[0\] === 'module' \|\| args\[0\] === 'system'/,
     'portal-owner 只接受 module/system 两个值');
-
-  // 2026-12-06 第二次栽在同一处：面板把不认识的错误码统一说成「设备拒绝了请求」，
-  // 后端又把 pm 的原始输出扔掉，两头都不可查。现在要求错误码必须透出、失败必须落日志。
   assert.match(app, /const code = typeof data\.error === 'string'/,
     '未知错误码必须原样带给用户，不能抹成一句泛泛的话');
-  assert.match(cli, /logPortalOwner\(/, 'pm 的原始输出必须落盘，否则失败无从定位');
-  assert.match(cli, /nowDisabled != module/,
-    '成败要按真实禁用状态判，不能只信 pm 的退出码');
+  assert.ok(!/系统那个登录窗已禁用/.test(app), '切换提示要反映新方案：系统窗保留');
 });
 
 test('回填链路：不许设填表时限、不许按打字节奏存半截密码', () => {
@@ -1096,13 +1151,13 @@ test('失败提示不许再猜「接入点没接受请求」', () => {
   // 那句话是错的：系统受理了请求，只是没把接入点扫进候选。
   assert.ok(!/没接受请求/.test(app), '这句是在猜，已用 diagnose 的实际结论替代');
   assert.match(app, /卡在「/, '失败时要把卡住的那一段说出来');
-  assert.match(daemon, /setStage\("BLOCKED", "请求已被系统受理，但 45 秒内没把 /,
+  assert.match(daemon, /setStage\("BLOCKED", "请求已被系统受理，但连续 " \+ QUICK_TRIES \+ " 轮扫描都没把 "/,
     '超时的真实含义要写进阶段说明');
 });
 
 test('主网需要登录时同样要留入口，不能只认 CAPTIVE_PORTAL', () => {
-  // 接管门户窗口（pm disable com.android.captiveportallogin）之后，系统不再弹任何东西。
-  // 这个 ROM 常常只给 VALIDATED、不给 CAPTIVE_PORTAL，只认那个位就等于：
+  // 这个 ROM 常常只给 VALIDATED、不给 CAPTIVE_PORTAL（CAPTIVE_PORTAL 只是能力位快照），
+  // 只认那个位就等于：
   // 主网掉认证时用户既看不到系统弹窗、也没有任何地方能点。
   assert.match(app, /const primaryNeedsLogin/, '主网要按「没验证」也算需要登录');
   assert.match(app, /primaryLink\.validated === false/);
@@ -1208,15 +1263,231 @@ test('已验证的链路不许再弹门户，探针不许关窗', () => {
     '守护打开门户前必须判 VALIDATED');
   assert.match(pBody, /无需登录/, '已验证时要直接回绝，不许打开窗口');
 
-  // 4) 请系统重测必须是"请求"，不是替系统下"已通过"的结论：只能传 false。
+  // 4) 请系统重测：2026-12-17 反编译本机 ConnectivityService 证实
+  //    `if (z == nai.isValidated()) return;` —— 未验证时传 false 与当前状态相同，no-op；
+  //    连发 3 次 CAPTIVE_PORTAL 纹丝不动。必须传 true（报告"网关已放行"），
+  //    系统才 forceReevaluation，VALIDATED 仍由系统验证后给。
   const rStart = daemon.indexOf('private static void askSystemToRecheck');
   const rEnd = daemon.indexOf('private static boolean probeSaysOpen');
   assert.ok(rStart > 0 && rEnd > rStart, 'askSystemToRecheck 必须存在');
   const rBody = daemon.slice(rStart, rEnd);
   assert.match(rBody, /"reportNetworkConnectivity", Network\.class, boolean\.class/,
     '要调系统的 reportNetworkConnectivity（@hide）触发重测');
-  assert.match(rBody, /Boolean\.FALSE/, '只请求重测，不许谎报"已可用"');
-  assert.ok(!/Boolean\.TRUE/.test(rBody), '传 true 等于替系统宣布通过，禁止');
-  assert.match(rBody, /probeSaysOpen\(link\)/, '只有探针拿到真空 204 才发请求');
+  assert.match(rBody, /Boolean\.TRUE/, '未验证时必须传 true 系统才会重验（传 false 是 no-op）');
+  assert.ok(!/Boolean\.FALSE/.test(rBody), '不再传 false：对未验证网络是空操作');
+  assert.match(rBody, /probeSaysOpen\(link\)/, '只有网关探测判为已放行才发请求');
   assert.match(daemon, /if \(!validated\) askSystemToRecheck\(link\)/, 'sampleStatus 里要接上');
+
+  // 5) 「网关已放行」的判据不能只认 gstatic 204：国内校园网拿不到 204，
+  //    2026-12-17 00:59 登录成功后系统仍 CAPTIVE_PORTAL、重测请求一次没发过，
+  //    面板一直写「门户认证中」，点进去是百度。必须与门户浏览器同判据。
+  const psStart = daemon.indexOf('private static boolean probeSaysOpen');
+  const psEnd = daemon.indexOf('private static String openPortalBrowser');
+  assert.ok(psStart > 0 && psEnd > psStart, 'probeSaysOpen 必须存在');
+  const psBody = daemon.slice(psStart, psEnd);
+  assert.match(psBody, /captive_portal_http_url/, '优先用系统配置的探针地址');
+  assert.match(psBody, /www\.baidu\.com/, '系统没配探针时用国内可达起点');
+  assert.ok(!/connectivitycheck\.gstatic\.com/.test(psBody), '不许再把 gstatic 204 当唯一判据');
+  assert.match(psBody, /faviconIsHtml/, '200 要查 favicon 排除网关替换');
+
+  // 6) 主网也会卡在旧 CAPTIVE_PORTAL 上（2026-12-17 01:09 WHUT-DORM 5G 登录成功仍未验证），
+  //    重测不能只接副链。
+  assert.match(daemon, /if \(!primaryValidated\) askSystemToRecheck\(resolved\)/,
+    'readPrimary 里未验证的主网也要请求重测');
+});
+
+test('面板列表按行签名增量复用：没变化的行不重建、不丢密码面板与焦点', () => {
+  const js = fs.readFileSync(path.join(root, 'webroot/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'webroot/style.css'), 'utf8');
+  const page = fs.readFileSync(path.join(root, 'webroot/index.html'), 'utf8');
+
+  // 行缓存 + 行签名：每 2 秒巡检刷新时只更新变化行（同一 SSID/频段/接入点同一节点）。
+  assert.match(js, /const rowCache = new Map\(\);/, '要有按行缓存的节点表');
+  assert.match(js, /if \(!entry \|\| entry\.sig !== sig\) \{/, '内容没变的行不许重建 DOM');
+  assert.match(js, /pick\.dataset\.key = key;/, '按钮要带行键，委托才知道点的是哪行');
+  assert.match(js, /const pendingLink = !!link && link\.pending === true;/);
+  assert.ok(!/list\.replaceChildren\(\);/.test(js), '不许再整表清空重建（会丢焦点与滚动）');
+  // 点击委托到列表容器：不给每行绑闭包监听器，复用行也不会拿着旧状态。
+  assert.match(js, /\$\('list'\)\.addEventListener\('click', \(event\) => \{/, '列表点击要委托到容器');
+  assert.match(js, /select\(entry\.net, pick, entry\.portal, entry\.connected, entry\.pendingLink\)/,
+    '委托触发时必须用缓存 entry 上最新一轮的状态');
+  // 渲染不再无条件关闭密码面板：只有那条网络不在当前列表里时才关。
+  assert.ok(!/function render\(\) \{\s*closePassword\(\);/.test(js),
+    'render 开头不许无条件 closePassword（刷新会把正在输入的字清掉）');
+  assert.match(js, /if \(pending && !group\.some\(\(net\) => rowKey\(net\) === rowKey\(pending\.net\)\)\) closePassword\(\);/,
+    '只有待输入网络已不在列表里才关密码面板');
+  // 设置浮层焦点管理：背景 inert + 焦点圈 + aria-expanded。
+  assert.match(js, /for \(const node of shellSiblings\) node\.inert = true;/, '设置打开时背景要 inert');
+  assert.match(js, /settingsLayer\.addEventListener\('keydown', \(event\) => \{[\s\S]{0,400}event\.shiftKey/,
+    '设置浮层要圈住 Tab 焦点');
+  assert.match(js, /setAttribute\('aria-expanded', 'true'\)/, '设置按钮要同步展开状态');
+  assert.match(page, /aria-controls="settings-layer"/, '设置按钮要指向浮层');
+  assert.match(page, /name="theme-color" content="#F4F5F7" media="\(prefers-color-scheme: light\)"/,
+    '浅色主题色要交给系统，减少启动时的色闪');
+  assert.match(page, /name="theme-color" content="#0B0B0D" media="\(prefers-color-scheme: dark\)"/,
+    '深色主题色要交给系统');
+  // 样式令牌与性能/可访问性基线。
+  assert.match(css, /--fs-display: 27px;/, '字号必须进设计令牌');
+  assert.match(css, /h1 \{ font-size: var\(--fs-display\)/, '组件要消费字号令牌，而不是再写死一份');
+  assert.match(css, /font-variant-numeric: tabular-nums;/, '数字列用等宽数字，读数变化不跳动');
+  assert.match(css, /contain: layout paint;/, '列表行用 CSS containment 限制重排/重绘范围');
+  assert.match(css, /@media \(prefers-contrast: more\)/, '要照顾高对比度模式');
+  assert.match(css, /@media \(forced-colors: active\)/, '要照顾强制颜色模式');
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?badge\[data-tone="pending"\]::before \{ animation: none; \}/,
+    '减少动效时连状态点的呼吸动画也要停');
+});
+
+test('publish 稳定态不重写文件：签名未变时 ts 不前进，最多 60 秒补一次主网确认', () => {
+  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  assert.match(daemon, /PUBLISH_REFRESH_MS = 60_000L/);
+  const start = daemon.indexOf('private static void publish()');
+  const end = daemon.indexOf('/** 通知栏里永远只有一条模块通知');
+  assert.ok(start > 0 && end > start, 'publish() 必须存在');
+  const body = daemon.slice(start, end);
+  // 两个 ts 先占位再算签名；否则时间戳每轮都变，签名永远"变了"。
+  assert.match(body, /\.put\("ts", 0\);/, '算签名前 ts 先占位');
+  assert.match(body, /String sig = json\.toString\(\);/, '必须以序列化内容作签名');
+  assert.match(body, /if \(!changed && now - lastPublishedAt < PUBLISH_REFRESH_MS\) return;/,
+    '内容没变且未到刷新周期就直接返回，不碰磁盘');
+  assert.match(body, /json\.put\("ts", changedAt\);/,
+    '顶层 ts 只随状态变化前进（契约：不是心跳）');
+  assert.match(body, /primaryLink\.put\("ts", primarySeenAt\);/,
+    '主网确认时间在真正写盘时补写');
+  assert.match(body, /Files\.move\(temp\.toPath\(\), new File\(dir, "status\.json"\)\.toPath\(\)/,
+    '仍然原子替换 status.json');
+  // 记账必须在写盘成功后：写失败不能推进签名/时间，否则下一轮不重试。
+  assert.ok(body.indexOf('lastPublishedSig = sig;') > body.indexOf('Files.move('),
+    '写盘成功后才更新签名与落盘时间');
+});
+
+test('KSU 热安装协议：customize.sh 请求热安装，hot-install.sh 停旧守护再后台拉起新守护', () => {
+  const { execFileSync } = require('node:child_process');
+  const customize = fs.readFileSync(path.join(root, 'customize.sh'), 'utf8');
+  const hot = fs.readFileSync(path.join(root, 'hot-install.sh'), 'utf8');
+  const serviceText = fs.readFileSync(path.join(root, 'service.sh'), 'utf8');
+  const packageSh = fs.readFileSync(path.join(root, 'package.sh'), 'utf8');
+
+  // 只在安装器明确声明支持热安装时才请求；不支持的安装器忽略变量，退回“重启后生效”。
+  assert.match(customize, /if \[ "\$KSU_HAS_HOT_INSTALL" = "true" \]; then/);
+  assert.match(customize, /MODULE_HOT_INSTALL_REQUEST=true/);
+  assert.match(customize, /MODULE_HOT_RUN_SCRIPT=hot-install\.sh/);
+  // 实际 source 一遍（安装器就是 . customize.sh）：变量确实是安装器读到的值；
+  // 没有 KSU_HAS_HOT_INSTALL 时不请求，避免在不支持的管理器上误发信号。
+  const probe = (env) => execFileSync('sh', ['-c',
+    `KSU_HAS_HOT_INSTALL=${env}; . "$1"; printf '|%s|%s' "$MODULE_HOT_INSTALL_REQUEST" "$MODULE_HOT_RUN_SCRIPT"`,
+    'sh', path.join(root, 'customize.sh')], { encoding: 'utf8' }).trim().split('\n').pop();
+  assert.equal(probe('true'), '|true|hot-install.sh');
+  assert.equal(probe(''), '||');
+
+  // 收尾脚本：开机没完成不抢跑；先同步停旧守护，再后台拉新（不阻塞安装器 30 秒上限）。
+  assert.match(hot, /getprop sys\.boot_completed/);
+  assert.match(hot, /sh "\$MODDIR\/service\.sh" stop/);
+  assert.match(hot, /nohup sh "\$MODDIR\/service\.sh" hot/);
+  assert.ok(hot.indexOf('service.sh" stop') < hot.indexOf('service.sh" hot'),
+    '必须先停旧守护再起新的，不能两个守护并存');
+
+  // service.sh 热分支：不等开机，直接起守护并核对门户 APK；总开关关着就不拉起。
+  const hotStart = serviceText.indexOf('  hot)');
+  const hotEnd = serviceText.indexOf('  *)', hotStart);
+  assert.ok(hotStart > 0 && hotEnd > hotStart, 'service.sh 必须有 hot 分支');
+  const hotBranch = serviceText.slice(hotStart, hotEnd);
+  assert.match(hotBranch, /DUALWIFI_ENABLE/);
+  assert.match(hotBranch, /start_daemon/);
+  assert.match(hotBranch, /ensure_portal_app/);
+  assert.ok(!/until \[/.test(hotBranch), '热切换不能等 boot_completed');
+
+  // 打包必须带上 customize.sh（安装器执行后删除）与 hot-install.sh（留在模块里）。
+  assert.match(packageSh, /cp customize\.sh hot-install\.sh "\$REL\/"/);
+  assert.match(packageSh, /customize\.sh hot-install\.sh files webroot/);
+});
+
+// ---------------------------------------------------------------------------
+// v1.29 快速重试（建链压在 5 秒量级、成功率拉到 80%+）
+//
+// 现场（2026-12-16/17）：109 张建链单只有 37 张建成（34%），失败几乎全是 45 秒超时。
+// 翻系统侧日志（dumpsys wifi localLog）确认：请求一到达系统就 forceConnectivityScan
+// 发起一轮全频段单次扫描，2~3 秒出结果；扫到目标就 ~2 秒关联完成（总 3~4 秒），
+// 扫不到就 "No secondary cmm candidate"，之后只能等 20/40 秒后的周期扫描，45 秒里
+// 常常只有两轮。快的原因不是系统慢，而是"这一轮没扫到还愿意等 45 秒"。
+// 修法：每张单只等 5.5 秒；超时立刻撤单重发——release 会删掉该 band 的请求记录，
+// 重发触发新一轮 forceConnectivityScan。一轮连试 4 次全败才算真失败。
+// ---------------------------------------------------------------------------
+
+test('快速重试协议：6.5 秒一轮、立刻撤单重发、真实失败才记账', () => {
+  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const timeout = Number((daemon.match(/REQUEST_TIMEOUT_MS = (\d+)L/) || [])[1]);
+  assert.ok(timeout > 0 && timeout <= 6500,
+    `一轮试探等待必须压到 6.5 秒内（当前 ${timeout}ms）`);
+  assert.match(daemon, /QUICK_TRIES = \d+;/, '必须定义一轮快速试探次数');
+  const tries = Number((daemon.match(/QUICK_TRIES = (\d+);/) || [])[1]);
+  assert.ok(tries >= 3, `一轮至少试 3 次才能把单轮四成的命中率抬到 80%+（当前 ${tries}）`);
+  assert.match(daemon, /QUICK_RETRY_DELAY_MS = \d+L;/, '撤单到重发之间要留 release 执行时间');
+  assert.match(daemon, /quickMiss\(c\.bssid\)/, '快试超时只记 0.5 秒短冷却，不记失败账');
+  // 快试分支：没到次数就立刻排下一轮，不得在这里记 failStreak / 凭据。
+  const block = daemon.slice(daemon.indexOf('request timeout, release'),
+    daemon.indexOf('}, REQUEST_TIMEOUT_MS);'));
+  const fast = block.slice(block.indexOf('quickTries++;'), block.indexOf('quickTries = 0;'));
+  assert.match(fast, /if \(quickTries < QUICK_TRIES\)/);
+  assert.match(fast, /scheduleCycle\(QUICK_RETRY_DELAY_MS\)/,
+    '快试未用尽：必须立刻排下一轮，不能等 20 秒 tick');
+  assert.ok(!fast.includes('failStreak++'), '快试未用尽不许记失败（否则退避/硬冷却把重试拖慢）');
+  assert.ok(!fast.includes('markBssidMissed'), '快试未用尽不许记"错过"账（3 次会升级硬失败 90 秒）');
+  // 快试期间的冷却不能把重试拦成 15 秒等待。
+  const pick = daemon.slice(daemon.indexOf('private static Candidate pick('),
+    daemon.indexOf('private static int score(Candidate c)'));
+  assert.match(pick, /if \(quickTries > 0\)/, 'pick 必须知道当前在快试');
+  assert.match(pick, /quick retry with candidate/, '候选都在短冷却里时也要能立刻复用来重试');
+  assert.match(pick, /bssidHardCooling/, '硬失败（90 秒）仍然不碰');
+  // 短冷却必须远小于快试间隔，否则重试被自己挡住。
+  const missCool = Number((daemon.match(/BSSID_MISS_COOLDOWN_MS = (\d+)L/) || [])[1]);
+  const retryDelay = Number((daemon.match(/QUICK_RETRY_DELAY_MS = (\d+)L/) || [])[1]);
+  assert.ok(missCool > 0 && retryDelay > missCool,
+    `短冷却 ${missCool}ms 必须短于重试间隔 ${retryDelay}ms`);
+  // 建成后清零计数，避免下一轮误用快试路径。
+  assert.match(daemon, /quickTries = 0;             \/\/ 建成了/);
+  // 发单前 settle 缩到 0.3 秒内：5 秒目标经不起 1.5 秒空等。
+  const ready = Number((daemon.match(/STA_READY_MS = (\d+)L/) || [])[1]);
+  assert.ok(ready > 0 && ready <= 500, `STA_READY_MS=${ready}ms 过长`);
+});
+
+test('主网一就位就立刻建副链，不等 20 秒定时器', () => {
+  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const check = daemon.slice(daemon.indexOf('private static final Runnable checkPortal'),
+    daemon.indexOf('private static boolean portalSelectionMatches'));
+  assert.match(check, /previousSsid/, 'checkPortal 要记住上一轮主网 SSID');
+  assert.match(check, /primary changed/, '检测到主网变化要打日志');
+  assert.match(check, /scheduleCycle\(250\)/, '主网变化 250ms 内就排一轮 cycle');
+});
+
+test('快试不能依赖扫描缓存里有候选：重试用回上一张单，NO_CANDIDATE 6 秒后复查', () => {
+  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  // 实况 2026-12-17 11:23：发单时缓存里有 47:a3(-58/age 6s)，系统强制扫描后
+  // list-scan-results 里 2.4G 结果被覆盖成空，pick null 把快重试打断成等 20 秒 tick。
+  assert.match(daemon, /lastTried = c;/);
+  assert.match(daemon, /quickTries > 0 && lastTried != null/);
+  assert.match(daemon, /quick retry use last candidate/);
+  assert.match(daemon, /picked = lastTried;/);
+  // NO_CANDIDATE 分支要自己排下一次，不能只 return。
+  const noCand = daemon.slice(daemon.indexOf('writeStatus("NO_CANDIDATE"'),
+    daemon.indexOf('private static void maybeHintUsable'));
+  assert.match(noCand, /scheduleCycle\(6000\)/,
+    '刚扫过仍没候选时段也要 6 秒后复查，不许退回 20 秒 tick');
+  // 快试超时必须压在 6.5 秒内（系统扫描 2.2 秒 + 关联 ~2 秒；5 秒会在 L3 provisioning 中撤单）。
+  const timeout = Number((daemon.match(/REQUEST_TIMEOUT_MS = (\d+)L/) || [])[1]);
+  assert.ok(timeout > 0 && timeout <= 6500, `REQUEST_TIMEOUT_MS=${timeout} 超过 6.5 秒`);
+});
+
+test('扫描缓存为空时用候选池兜底发单，扫描坏了也能继续触发系统强制扫描', () => {
+  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  assert.match(daemon, /private static Candidate pickFromPool\(/);
+  assert.match(daemon, /pick from pool \(scan cache has no band /);
+  assert.match(daemon, /Candidate fromPool = pickFromPool\(saved, wantBand, pinnedBssid, false\);/);
+  // 池子里的候选也必须过同一套硬门：已保存、互补频段、点选 SSID、信号门、硬失败冷却。
+  const fn = daemon.slice(daemon.indexOf('private static Candidate pickFromPool('),
+    daemon.indexOf('private static int score(Candidate c)'));
+  assert.match(fn, /saved\.ssids\.contains\(s\.ssid\)/);
+  assert.match(fn, /s\.band != wantBand/);
+  assert.match(fn, /bssidHardCooling\(s\.bssid\)/);
+  assert.match(fn, /MIN_RSSI - 10 : MIN_RSSI/);
+  assert.match(fn, /POOL_TTL_MS/);
 });

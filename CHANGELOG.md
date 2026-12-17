@@ -1,5 +1,214 @@
 # 更新日志
 
+## v1.29（2026-12-17）· 建链一轮 6.5 秒 + 立刻撤单重发，主网信道并入定向扫描，实测中位 ~5 秒、18/18 成功
+
+### 根因（三层，逐层剥出来的）
+
+- 旧逻辑一张单等满 **45 秒**才认输。翻系统侧日志（`dumpsys wifi` 的
+  `WifiConnectivityManager` localLog）确认：请求到达时系统已经立刻做了
+  `forceConnectivityScan`（一轮全频段单次扫描，2~3 秒出结果），扫到目标再 ~2 秒关联
+  （总 3~4 秒）；没扫到就 `No secondary cmm candidate`，接下来只能等 20/40 秒的周期扫描。
+  所以失败的主因不是"系统慢"，而是 2.4G 边缘 AP 单轮采样命中率只有四成左右，
+  而旧逻辑浪费 45 秒死等一个已经不会重扫的窗口。
+- **一直建不起来的直接原因**：已保存网络 `WHUT-DORM`（配置 ID 2）被写死了 `BSSID`
+  `c4:69:f0:6c:61:53`（5G 主网那台）。系统多网候选工厂见配置带指定接入点，把 2.4G 上
+  所有接入点直接 `Skip`，日志只有 `No secondary cmm candidate`。该绑定是一次发单测试
+  命令带的 `-b` 参数留下的；已用 `cmd wifi add-network WHUT-DORM open`（不带 `-b`）
+  清空，`dumpsys` 确认 `BSSID: null`，主网未受影响。
+- **清掉绑定后仍只有约 1/3 成功**：系统 `WifiNetworkSelector.getCandidatesFromScan`
+  要求**这一批扫描结果里必须包含当前主网 BSSID**，否则整批候选被清空
+  （`Current connected BSSID ... is not in the scan results. Skip network selection.`）。
+  我们的定向扫描只扫 2.4G 13 个信道，永远不含 5G 主网 → 整批被丢，只有恰好与系统
+  全频段扫描同一批时才侥幸成功。
+- **5 秒超时正好卡在协商中**：实测候选被选中约 3.4 秒、关联 + DHCP 完成约 5.9 秒，
+  5 秒超时把快要建成的连接撤掉了。
+
+### 改了什么
+
+- **主网信道并入定向扫描**（`DualWifiDaemon.java`）：`readPrimary()` 记住主网当前
+  频率 `primaryFreq`；每次构造定向扫描设置时，把**主网这 1 个信道**并进目标频段信道表
+  （只加这 1 个，不扫整张 5G 表，避免扫出别的 5G 强信号已保存网络造成主网漂移）。
+  这样每批扫描都含主网 BSSID，系统不再整批丢弃。
+- **超时放宽到 6.5 秒 + L3 宽限 3 秒**：超时那一刻若第二接口已真正 up（`secondIfaceUp()`
+  读每个 `wlan*` 的 `operstate == "up"`，两个才算），允许再等一次 3 秒宽限；
+  只有"接口在但 down"（`wlan0` 残留）不算，避免误加 3 秒。
+- **4 轮定向扫描全没扫到目标就提前撤单**：定向扫描 4 轮跑完、目标接入点一次没出现、
+  且第二接口未 up → 不等满 6.5 秒，立刻撤单换下一候选（`failAttempt` 与超时共用同一
+  套收尾：release、短冷却、连败计数、凭据/模式检查、通知、排下一轮）。
+- **快速重试**：单张申请单等 **6.5 秒**，超时立刻 `releaseCurrent()` 再
+  `scheduleCycle(700ms)` 重发——release 会清掉该 band 的请求记录，重发即触发系统
+  新一轮 `forceConnectivityScan`。一轮连试 **4 次**全失败才记失败（`failStreak++`、
+  凭据检查、模式检查、通知），快试期间只记 0.5 秒短冷却（`quickMiss`），不记"错过"账
+  （否则 3 次会升级 90 秒硬冷却）。
+- **快试期间不卡冷却**：`pick()` 在 `quickTries > 0` 且候选都在短冷却里时，直接复用
+  最久没试的那台（多台接入点自动轮换），硬失败（90 秒）仍排除；`ensureTarget` 的
+  6 秒扫后等待、退避等待都改成"到点自己排回来"，不再被拖到 20 秒 tick。
+- **主网变化即时建链**：`checkPortal` 检测到主网 SSID/接入点变化且当前无副链时
+  `scheduleCycle(250ms)`，不等 20 秒定时器。
+- **压缩固定开销**：`STA_READY_MS` 1.5s → 0.3s；`systemMode()` 的 `dumpsys wifi`
+  结果缓存 3 秒（原来每个周期读两次）；快试期间复用已保存网络列表（`savedSnapshot`）。
+- **前端等待窗口**：`confirmConnection` 55 秒/30 轮 → 34 秒/20 轮
+  （仍长于后端一整轮 4 次快试），超时文案「40 秒内」→「30 秒内」。
+- 顺带清掉已保存网络配置里残留的 BSSID 绑定（见根因第 2 条）。
+- 测试 `tests/webui-portal.test.cjs`：文档断言同步（主网信道并入、6.5 秒超时与宽限、
+  `secondIfaceUp`、提前撤单、83/83）。
+
+### 验证
+
+- `node --test tests/webui-portal.test.cjs`：**83/83**；`sh build.sh` dex 编译通过；
+  设备上 dex 与包内 md5 一致（`eff3d8341b88b28bdb2e11012781cd50`）。
+- 真机实测（Y700 TB322FC / Android 16，最终 dex）：连续 3 批基准共 **18/18 轮全部建成**
+  （100%，每轮前停守护再拉起，复现冷启动）。耗时：约一半 **4.3~5.9 秒（中位 ~5.1 秒）**，
+  其余 6~12 秒，个别 14~21 秒。长尾经日志确认为 2.4G 目标 AP 多轮扫不到触发提前换候选、
+  下一两轮即成功，不是流程卡死。
+- 环境说明：13:35~13:36 实测观测到 2.4G 上 WHUT-DORM 全部消失（边缘覆盖波动）。
+  全程主网 WHUT-DORM 5G `61:53` 保持连接未切、未断。
+- 遗留：守护日志 `/data/local/tmp/dualwifi-daemon.log` 已达 15MB 仍未轮转，
+  含历史 `DeadSystemRuntimeException` 刷屏（来源待查）。
+
+## v1.28（2026-12-17）· 支持 KernelSU 热安装：装完即生效，不用重启
+
+### 改了什么
+
+- **KSU 热安装协议**（新增 `customize.sh`）：安装器导出 `KSU_HAS_HOT_INSTALL=true` 时
+  （KernelSU 4.2.1+ / YukiSU / SukiSU 等支持该协议的管理器），请求
+  `MODULE_HOT_INSTALL_REQUEST=true` 并指定 `MODULE_HOT_RUN_SCRIPT=hot-install.sh`。
+  安装器装完不落 `update` 标记，直接把 `modules_update/dualwifi` 换到
+  `modules/dualwifi` 并运行 `hot-install.sh`；不支持该协议的安装器会忽略这两个变量，
+  自动退回“重启后生效”，行为不变。
+- **热切换收尾**（新增 `hot-install.sh`）：安装器不会替模块停旧守护，也不会执行
+  `service.sh` 的开机流程。脚本先同步 `sh service.sh stop` 停掉还跑着旧 dex 的守护
+  （新旧守护不能同时写 `status.json`），再后台 `sh service.sh hot`：拉起新守护并
+  核对/更新门户 APK（`pm install` 慢设备上可能超过安装器 30 秒等待，放后台不受
+  安装器退出影响）；`sys.boot_completed` 不是 1 时不抢跑，交给下次开机。
+- **`service.sh` 新增 `hot` 分支**：不走开机那套等 `boot_completed` + 8 秒，
+  直接 `start_daemon` + `ensure_portal_app`；`DUALWIFI_ENABLE=0` 时保持停用不拉起。
+- **打包**：`package.sh` 把 `customize.sh`、`hot-install.sh` 收进 zip；剥离注释流程不变。
+
+### 验证
+
+- `node --test tests/webui-portal.test.cjs`：79/79（新增断言：热安装请求条件、
+  实际 source `customize.sh` 的变量行为、`hot-install.sh` 停旧/起新顺序、`service.sh`
+  `hot` 分支、打包清单）。
+- 真机热安装（联想 Y700 TB322FC / `ksud 4.2.1`）：`ksud module install` 输出
+  `- Hot install requested` → `- Running hot-install.sh` → `- Module installed
+  successfully, no reboot required!`，全程约 1 秒。模块目录已换 v1.28、无 `update`
+  标记、`modules_update/dualwifi` 不存在；旧目录进 `hot_install_trash`。日志：
+  `hot-install begin → daemon 698 stopped → daemon started pid=24574 → portal app
+  up to date`；新守护 cmdline 指向新 dex，主网 WHUT-DORM 5G 保持 VALIDATED，门户归属
+  仍 `module`（系统解析落 `dualwifi.portal/.PortalEntry`），dex / portal.apk 与包内 md5 一致。
+
+## v1.27（2026-12-17）· 面板增量渲染与视觉令牌；状态稳定时不再每 2 秒重写磁盘
+
+### 改了什么
+
+- **WebUI 性能（按行签名复用）**：列表原来每次 `render()` 都 `replaceChildren()` 整表重建；
+  巡检/扫描刷新时会重建所有 `<li>`、重绑点击监听器，还会无条件关掉正在输入的密码面板。
+  现在按 `ssid|band|bssid` 缓存行节点，行签名（连接/门户/验证/可用/信号档位等可见事实）
+  没变就一个节点都不碰；只有变化行重建并尽量把焦点还回去。
+  点击改为列表容器上的事件委托，行复用时读缓存里最新的状态。
+- **WebUI 美化/可访问性**：新增字号、圆角、动效时长与缓动令牌；状态点待机呼吸
+  （`prefers-reduced-motion` 下停）；数字列等宽；主卡片装饰光晕用伪元素叠；
+  桌面 hover、触屏较大点击区、360px 以下小屏适配；新增 `prefers-contrast: more`、
+  `forced-colors: active` 支持；`theme-color` 交给系统减少启动色闪。
+  设置浮层打开时主界面整块 `inert`、Tab 焦点圈住对话框、设置按钮同步 `aria-expanded`。
+- **守护写盘（性能 + 契约对齐）**：`publish()` 原来每次巡检（约每 2 秒）都重写一份
+  几乎相同的 `status.json`。现在先算出不含时间戳的内容签名，内容没变就直接返回；
+  每 60 秒最多补写一次主网确认时间；顶层 `ts` 只在状态变化时前进（与 `文档/状态契约.md`
+  “最后一次状态变化、不是心跳”一致）。有变化仍然立刻原子替换，写盘失败不会推进签名。
+
+### 验证
+
+- `node --test tests/webui-portal.test.cjs`：78/78（新增两条：面板增量渲染/a11y 基线与
+  publish 签名跳过写盘）。
+
+## v1.26（2026-12-17）· 门户登录切换改用系统的“默认打开方式”，不再整包禁用系统门户
+
+### 现场与机制
+
+- 反编译本机 `ConnectivityService.startCaptivePortalAppInternal`：系统打开门户登录窗发的是
+  **隐式 intent** `android.net.conn.CAPTIVE_PORTAL`（+ `CATEGORY_DEFAULT`），不带包名，
+  由 PackageManager 解析——和“默认打开方式”是同一套机制。AOSP 默认只有
+  `com.android.captiveportallogin` 声明它；部分 ROM 换成自己的门户/浏览器组件，
+  第三方 app 若也声明该 action 也会成为候选，多个候选并存时系统弹选择器。
+- **实测 Android 16 会把 activity intent-filter 的 `android:priority` 清零**：
+  给门户入口设 `priority=1000`，`cmd package query-activities` 仍显示 priority=0，
+  两个处理者并存直接弹 `ResolverActivity`。所以“靠优先级自动胜出”不成立。
+- 用 root 调隐藏接口 `IPackageManager.addPreferredActivity` 写入首选 Activity
+  （`set` 必须是查询到的全部候选，只带自己或 null 都不生效，已实测），
+  清除用 `clearPackagePreferredActivities("dualwifi.portal")`。
+
+### 改动（模块 v1.26 / 门户 2.9，versionCode 11）
+
+- **门户 APK**：新增 `activity-alias` `dualwifi.portal.PortalEntry`（默认
+  `enabled=false`，声明 `android.net.conn.CAPTIVE_PORTAL` + DEFAULT，DUMP 权限，
+  仅系统/shell/root 可拉起）；`PortalActivity` 兼容系统 intent 的 extras：
+  `android.net.extra.NETWORK`、`android.net.extra.CAPTIVE_PORTAL_URL`，
+  与模块自己的 `networkHandle`/`probeUrl` 走同一套绑定与探测。
+- **新增 `PortalRouting.java`**：查询当前候选（不写死包名）、写/清首选 Activity、
+  读取真实解析结果 `currentHandler()`。
+- **切换逻辑（CLI + 守护）**：`module` = 启用入口别名 + 写首选 Activity；
+  `system` = 清首选 + 停用别名。系统 `com.android.captiveportallogin` **全程保持启用**，
+  旧版本曾 `pm disable-user` 的现场由 `pm enable` 自动恢复；成败按系统真实解析路由判。
+- **守护**：启动时 `enforcePortalOwner()` 落一次；`checkPortal` 每轮 `refreshPortalOwner()`，
+  面板切换后内存里的归属不再滞后。开户 APK 晚于守护安装时由 `service.sh` 补应用一次。
+- **还原/卸载**：清首选、停用别名，并兼容恢复旧版本禁用的系统门户包。
+- **面板文案**：切换提示改为“系统登录窗保留，可随时切回”。
+
+### 设备实测
+
+- 切到 `module`：`route=dualwifi.portal/dualwifi.portal.PortalEntry`，解析直落模块入口；
+- 切回 `system`：`route=com.android.captiveportallogin/...CaptivePortalLoginActivity`，
+  系统门户包未被禁用；
+- 再次切回 `module` 立即生效；`portal-owner.log` 记录路由与 pm 原始输出。
+- 回归 76/76（新增断言钉住别名默认关闭、首选写入与清除、动态候选、系统包不整包禁用）。
+
+## v1.25（2026-12-17）· 登录成功后别卡在「门户认证中」，点进去别再是百度
+
+### 现场
+
+用户反馈：面板写「门户认证中」，点进去看到的却是百度首页。
+
+设备上两份日志把因果钉死：
+
+- `portal.log`：00:59 探测 `baidu → 302 → 302 → 校园登录页`，自动填表、登录成功、
+  加载 `success.html`；01:05 再打开时 `baidu → 200`，已经直通。
+- `status.json` + `dumpsys connectivity`：副链 `network{101}` 仍是
+  `CAPTIVE_PORTAL`、没有 `VALIDATED`，守护每 2 秒照实写 `PORTAL`。
+
+两个缺口叠在一起：
+
+1. 守护请求系统重测（`reportNetworkConnectivity(network, false)`）的前置探针
+   写死只认 `gstatic generate_204 == 204`。国内校园网拿不到这个 204，于是
+   **一次重测请求都没发出去**，系统一直停在旧判定上。
+2. 系统没配 `captive_portal_http_url`（`settings get` 返回 `null`），守护回落到
+   `http://www.baidu.com/` 当探针起点；登录成功后百度直接 200，探针自然探不到
+   登录页，旧 `showNoPortal` 把起点直接塞进 WebView —— 用户看到的就是百度。
+
+### 改动
+
+- **守护 `probeSaysOpen`**：与门户浏览器同判据。起点优先用系统配置的
+  `captive_portal_http_url`，没配就用 baidu；跟随最多 4 跳，204 判放行、
+  跨站 3xx 判被拦、200 要查 `/favicon.ico` 排除网关替换的登录 HTML。
+  任何异常算「不知道」，不发请求。
+- **守护 `askSystemToRecheck`**：反编译本机 `ConnectivityService` 证实
+  `if (z == nai.isValidated()) return;`——未验证时传 `false` 与当前状态相同，
+  系统直接 no-op（实测连发 3 次 CAPTIVE_PORTAL 纹丝不动）。改为传 `true`
+  报告「探针确认网关已放行」，系统才 `forceReevaluation`；VALIDATED 仍由系统验证后给。
+  15 秒节流 + 单飞不变。主网 `readPrimary` 未验证时也接上同一重测请求。
+- **门户浏览器 `showNoPortal`**：起点是防呆探针（baidu）且没探到登录页时，
+  不再直接展示百度，改说明页「没探到登录页」（带「仍然打开起点页面」出口）；
+  系统配置的探针地址仍直接打开。
+
+### 测试
+
+- 回归 76/76；新增断言：`probeSaysOpen` 不许再只认 gstatic、必须查 favicon；
+  `showNoPortal` 对百度起点必须走说明页，非 fallback 才直接打开；
+  `reportNetworkConnectivity` 必须传 `true`。
+- 真机实测（01:18）：新守护发出 `re-evaluate 102` 后 1 秒内主网变 `VALIDATED`，
+  `status.json` 的 `primaryLink.portal` 变 `false`。
+- 门户 2.8（versionCode 10）。
+
 ## v1.24（2026-12-07）· 不再把"已经通了"变成"闪一下"
 
 ### 现场
