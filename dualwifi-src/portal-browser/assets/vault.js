@@ -142,6 +142,49 @@
     }
   }
 
+  // ---- 静默模式：宿主以 silent 打开时，填完自己点登录，用户不必进浏览器 ----
+  let silentSubmitted = false;
+  function silentClick(pwd) {
+    if (silentSubmitted || window.__cfPortalSilent !== true) return;
+    silentSubmitted = true;
+    state("submitting");
+    try { api.log("silent auto submit"); } catch (e) { }
+    try {
+      const form = pwd.form || pwd.closest("form");
+      const scope = form || pwd.ownerDocument || document;
+      const cands = Array.prototype.filter.call(
+        scope.querySelectorAll('button, input[type="submit"], input[type="image"], a'), visible);
+      let btn = null;
+      for (let i = 0; i < cands.length; i++) {
+        const el = cands[i];
+        const label = ((el.innerText || el.value || el.getAttribute("aria-label") || "") + " "
+          + (el.name || "") + " " + (el.id || "") + " " + (el.type || "")).toLowerCase();
+        if (/登录|登陆|login|sign\s*in|submit|确定|连接/.test(label)) { btn = el; break; }
+        if (!btn && /^submit$/i.test(el.type || "")) btn = el;
+      }
+      if (btn && typeof btn.click === "function") {
+        btn.click();
+        state("submitted-button");
+      } else if (form && typeof form.requestSubmit === "function") {
+        form.requestSubmit();
+        state("submitted-form");
+      } else if (form) {
+        form.submit();
+        state("submitted-native");
+      } else {
+        silentSubmitted = false;
+        state("no-submit");
+      }
+    } catch (e) {
+      silentSubmitted = false;
+      state("submit-failed");
+    }
+  }
+  function scheduleSilentSubmit(pwd) {
+    if (silentSubmitted) return;
+    setTimeout(function () { silentClick(pwd); }, 600);
+  }
+
   function fill() {
     const now = Date.now();
     if (now - lastAttempt < 500) return;
@@ -165,6 +208,7 @@
     pwd.__cfFilledAt = now;
     state("filled");
     try { api.filled(); } catch (e) { }
+    if (window.__cfPortalSilent === true) scheduleSilentSubmit(pwd);
   }
 
   // 只认用户真正动过的输入框：账号框、密码框、邮箱/手机号框。

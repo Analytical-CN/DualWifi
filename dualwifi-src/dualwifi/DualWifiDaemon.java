@@ -226,6 +226,11 @@ public final class DualWifiDaemon {
   /** 本轮连续几次试探没成。0 = 没有在快速重试；
    *  到 QUICK_TRIES 才算一轮真失败（记失败退避、凭据检查、模式检查）。 */
   private static int quickTries = 0;
+  /** 点选目标连续多久选不出候选后放宽到其它已保存网络（回退模式）。
+   *  只在"连续 90 秒都选不出候选"时生效；用户重新点选（偏好变化）立即退出回退。 */
+  private static final long FALLBACK_AFTER_MS = 90000L;
+  private static boolean fallbackActive = false;
+  private static long targetMissingSince = 0L;
   /** 上一轮读到的已保存网络集合；快试期间复用，省掉每轮一条 cmd wifi list-networks。 */
   private static Saved savedSnapshot = null;
   /** 上一张申请单的目标。快试期间系统的强制扫描会把旧的目标频段结果覆盖掉，此时 pick
@@ -428,6 +433,9 @@ public final class DualWifiDaemon {
     if (changed) {
       // 偏好变了说明 WebUiCli 刚动过已保存配置（输密码/点选），已保存列表的缓存立刻作废。
       invalidateSavedCache();
+      // 用户重新点选 = 重新指定目标，回退模式退出。
+      fallbackActive = false;
+      targetMissingSince = 0;
       // 只有用户换了目标（SSID/频段/接入点）才释放旧链路。
       // 这里不再把模式降到 0：释放回调后已无申请单，降模式纯属多余，
       // 反而会让系统在 0↔1 之间反复重启并发能力，请求必然赶不上就绪。
@@ -653,6 +661,18 @@ public final class DualWifiDaemon {
         scheduleCycle(15000);
         return;
       }
+      // 用户点选的目标持续不可用（扫不到 / 冷却 / 信号一直不达标）→ 90 秒后放宽到其它
+      // 已保存网络（仍按常规 RSSI 门槛），别让一条选错的目标把副链永远卡死。
+      if (!secondPref.ssid.isEmpty() && !fallbackActive) {
+        if (targetMissingSince == 0) targetMissingSince = now;
+        if (now - targetMissingSince >= FALLBACK_AFTER_MS) {
+          log("selected target " + secondPref.ssid + " unavailable "
+              + (now - targetMissingSince) + "ms → fallback to any saved network");
+          fallbackActive = true;
+          scheduleCycle(200);
+          return;
+        }
+      }
       // 本轮扫描里没有候选。分两种情况：池子里最近出现过（采样漏了，再扫还能等到），
       // 或压根没出现过（这个频段现在真的没这个网络）。
       // 扫描与多链路模式无关，这里不降 mode：频繁改模式会让系统内部状态刷新不过来、
@@ -702,6 +722,7 @@ public final class DualWifiDaemon {
     }
     // 有候选了：连续的"没候选"计时归零，下次缺链要重新从零算起。
     noCandidateSince = 0;
+    targetMissingSince = 0;
     // 连续失败时，这一轮扫到的接入点多半只是采样残留。系统发单只认当前扫描缓存
     // （池子里记着的发不出去），所以先重扫一次，让缓存吐出同频段的其它接入点再挑。
     if (failStreak >= 2 && now - lastScanAt > 10000) {
@@ -1625,7 +1646,8 @@ public final class DualWifiDaemon {
       String ssid = s.ssid;                              // 键已是 SSID|频段，SSID 存在值里
       if (!saved.ssids.contains(ssid)) continue;         // 未保存 → 会要求输密码，跳过
       if (s.band != wantBand) continue;                  // 只要与目标频段互补的
-      if (!secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;
+      // 回退模式：目标持续不可用时放宽到任意已保存网络（仍按常规 RSSI 门槛，不加点选加权）。
+      if (!fallbackActive && !secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;
       if (ssid.equals(primarySsid) && primaryBand == s.band) continue;
       // 新鲜度门（判据见 SCAN_TTL_PICK_MS）：系统发单后只认它自己那轮扫描，
       // 缓存里留着、系统已经扫不到的接入点，发出去就是白等超时。
@@ -1719,7 +1741,7 @@ public final class DualWifiDaemon {
       if (onlyRecent && !feedRecent(s.bssid)) continue;
       if (!saved.ssids.contains(s.ssid)) continue;
       if (s.band != wantBand) continue;
-      if (!secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;
+      if (!fallbackActive && !secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;
       if (s.ssid.equals(primarySsid) && primaryBand == s.band) continue;
       if (bssidHardCooling(s.bssid)) continue;
       boolean pinnedSsid = !secondPref.ssid.isEmpty() && s.ssid.equals(secondPref.ssid);
@@ -2058,6 +2080,7 @@ public final class DualWifiDaemon {
   private static final Runnable checkPortal = new Runnable() {
     @Override public void run() {
       try {
+        ensureNotificationPresent();
         // 面板切换门户归属只写文件 + 由 WebUiCli 当场应用路由；守护这里同步内存里的
         // portalOwner，否则自动开窗仍按开机时的旧值判断，切了 ownership 也不生效。
         refreshPortalOwner();
@@ -2093,7 +2116,7 @@ public final class DualWifiDaemon {
               if (!expected.isEmpty() && !portalSelectionMatches(new JSONObject(expected), isPrimary, network)) {
                 portalResult = "所选 Wi-Fi 已切换或断开，请刷新后重试";
               } else {
-                portalResult = "browser".equals(mode) ? openPortalBrowser(network) : openPortal(network);
+                portalResult = "browser".equals(mode) ? openPortalBrowser(network, false) : openPortal(network);
               }
             } catch (Exception e) { portalResult = "未能处理门户登录请求，请重试"; }
             finally { claimed.delete(); }
@@ -2223,11 +2246,35 @@ public final class DualWifiDaemon {
     handler.postDelayed(new Runnable() {
       @Override public void run() {
         try {
-          String result = openPortalBrowser(network);
+          // 有保存的门户账号时先走静默登录（后台 WebView 自动填表+提交，不弹窗）；15 秒未验证
+          // 再回退打开可视化窗口。DUALWIFI_SILENT_PORTAL=0 可关掉静默先试。
+          boolean silent = "1".equals(readConf("DUALWIFI_SILENT_PORTAL", "1"));
+          String result = openPortalBrowser(network, silent);
           portalResult = result;
           portalTs = System.currentTimeMillis();
           writeStatus(lastState, lastSsid, lastBand, lastNote);
-          log("auto portal " + role + " → " + result);
+          log("auto portal " + role + (silent ? " (silent)" : "") + " → " + result);
+          if (silent) {
+            handler.postDelayed(new Runnable() {
+              @Override public void run() {
+                try {
+                  Network ns = secondary.get();
+                  if (ns == null) return;
+                  NetworkCapabilities nc = cm.getNetworkCapabilities(ns);
+                  if (nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    log("silent portal validated");
+                    return;
+                  }
+                  log("silent portal not validated in 15s → open visible window");
+                  String r = openPortalBrowser(network, false);
+                  portalResult = r;
+                  portalTs = System.currentTimeMillis();
+                  writeStatus(lastState, lastSsid, lastBand, lastNote);
+                  log("silent fallback → " + r);
+                } catch (Throwable t) { log("silent check err " + t.getClass().getSimpleName()); }
+              }
+            }, 15000L);
+          }
         } catch (Throwable t) { log("auto portal " + role + " err " + t.getClass().getSimpleName()); }
       }
     }, 800);   // 等系统把这条链路的门户标记稳定下来再开
@@ -2366,7 +2413,7 @@ public final class DualWifiDaemon {
     }
   }
 
-  private static String openPortalBrowser(Network network) {
+  private static String openPortalBrowser(Network network, boolean silent) {
     // 不用 CAPTIVE_PORTAL 能力位当开门条件：那只是验证结果的瞬时快照，用户点进来时
     // 经常已经变空，按它拦人就是"点了没反应"，而网关其实还在拦。
     // 判据只留"这条网络还在"，门户到底有没有交给浏览器里的探测回答。
@@ -2394,17 +2441,21 @@ public final class DualWifiDaemon {
     // 起点不用 gstatic：那是对外可通地址，校园网关常直接回 204，与"有门户"的判定矛盾。
     // 国内大站被拦概率高，但放行同样会发生，所以浏览器侧不把"起点自己回 200"当登录页，
     // 另行证伪；这里只把候选地址递过去，判定权在那边。
-    String result = runArgs("/system/bin/am", "start", "--user", "current",
+    // silent=true：后台静默登录（有保存的门户账号时，不进浏览器窗口）；失败由调用方回退可视化窗口。
+    java.util.List<String> am = new java.util.ArrayList<String>();
+    java.util.Collections.addAll(am, "/system/bin/am", "start", "--user", "current",
         "-n", "dualwifi.portal/.PortalActivity", "-a", "dualwifi.portal.OPEN",
         "--el", "networkHandle", Long.toString(network.getNetworkHandle()), "--es", "probeUrl", probe);
-    if (launched(result)) return "已请求打开内置门户浏览器";
+    if (silent) { am.add("--ez"); am.add("silent"); am.add("true"); }
+    String[] amArgs = am.toArray(new String[0]);
+    String okText = silent ? "已尝试静默登录门户" : "已请求打开内置门户浏览器";
+    String result = runArgs(amArgs);
+    if (launched(result)) return okText;
     // 打不开最常见的原因不是没装，而是升级后旧包占着包名 / 开机时装包失败。
     // 补一次覆盖安装再重试，别让用户对着安装提示无从下手。
     log("portal activity launch failed: " + result.trim());
-    if (installPortalApk() && launched(result = runArgs("/system/bin/am", "start", "--user", "current",
-        "-n", "dualwifi.portal/.PortalActivity", "-a", "dualwifi.portal.OPEN",
-        "--el", "networkHandle", Long.toString(network.getNetworkHandle()), "--es", "probeUrl", probe))) {
-      return "已更新门户浏览器并打开";
+    if (installPortalApk() && launched(result = runArgs(amArgs))) {
+      return silent ? "已尝试静默登录门户" : "已更新门户浏览器并打开";
     }
     return "未能打开门户浏览器，请重启模块后再试，或改用系统登录";
   }
@@ -2614,11 +2665,15 @@ public final class DualWifiDaemon {
    *  所以只能共用 tag：后一条就地覆盖前一条，通知栏里永远只有"现在是什么状态"。
    *  代价是同一时刻只能表达一件事——这本来就是通知栏该有的样子。 */
   private static final String NOTIFY_TAG = "dualwifi";
+  /** 最后发出的通知：被用户划掉后 30 秒内原样补回（见 ensureNotificationPresent）。 */
+  private static String lastNotifyLabel = "", lastNotifyTitle = "", lastNotifyText = "";
+  private static long lastNotifyCheckAt = 0L;
 
   /** 需要人工介入时才发通知；由调用方保证只在状态切换时调用，否则会重复提醒。
    *  label 只用于日志区分来源，真正写进通知栏的 tag 一律是 NOTIFY_TAG。 */
   private static void notifyOnce(final String label, final String title, final String text) {
     if (!NOTIFY) return;
+    lastNotifyLabel = label; lastNotifyTitle = title; lastNotifyText = text;
     // 通知必须异步：它要走 su 降权（root 直发会被系统丢弃），而 su 可能不返回，
     // 同步发会把主循环一起卡死。但异步不能乱序或丢最新：只保留最新一条待发，
     // 正在发的照发、发完接着发最新的，中间旧状态被覆盖——不积压、不丢最终状态。
@@ -2654,6 +2709,23 @@ public final class DualWifiDaemon {
   /** 只保留最后一条待发通知；旧状态没有价值，通知栏只需要"现在"。 */
   private static final java.util.concurrent.atomic.AtomicReference<String[]> notifyPending =
       new java.util.concurrent.atomic.AtomicReference<>();
+
+  /** 通知栏那一条是模块对外唯一的"现在是什么"：用户误划掉后原实现不会再发（状态没变就没有
+   *  触发点）＝永久静音。这里 30 秒核对一次列表，缺了就把最后一条原样补回。
+   *  只在发过通知后才检查（1 次 su fork / 30 秒），没有通知的冷启动零额外开销。 */
+  private static void ensureNotificationPresent() {
+    if (!NOTIFY || lastNotifyTitle.isEmpty()) return;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastNotifyCheckAt < 30_000L) return;
+    lastNotifyCheckAt = now;
+    String out = runArgs("su", "2000", "-c", "cmd notification list");
+    for (String line : out.split("\n")) {
+      String[] f = line.trim().split("\\|");
+      if (f.length >= 4 && NOTIFY_TAG.equals(f[3])) return;
+    }
+    log("notification missing → repost");
+    notifyOnce(lastNotifyLabel, lastNotifyTitle, lastNotifyText);
+  }
 
   /** 清掉旧版本留下的多条通知。本机 cmd notification 没有 cancel，程序化撤销只能
    *  snooze（推到很远的将来）。只处理壳包名下的旧 dualwifi* tag，跳过当前统一 tag

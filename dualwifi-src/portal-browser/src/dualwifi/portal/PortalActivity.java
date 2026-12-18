@@ -11,8 +11,12 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.http.SslError;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.SslErrorHandler;
@@ -85,6 +89,13 @@ public final class PortalActivity extends Activity {
   /** 当前页面地址，供「窗口被系统重建」时回到原处：重建后若重新探测，表单会被清空、跳回门户首页。
    *  manifest 的 configChanges 已写全，但 ROM 仍可能因内存紧张或显示模式切换重建 Activity。 */
   private String lastUrl;
+  /** 静默模式（extra silent=true）：窗口透明、不拦触摸，后台填表并自动提交，不进浏览器界面。 */
+  private boolean silent;
+  /** 系统每轮验证失败都可能重发 CAPTIVE_PORTAL intent；20 秒内同一链路的重复自动拉起直接吞掉，
+   *  否则关掉窗口后会被"反复回弹"。手动的 ACTION_OPEN 不受影响。 */
+  private static volatile long lastSystemAutoAt = 0L;
+  private static volatile long lastSystemAutoHandle = 0L;
+  private boolean returnedToManager;
   /** 本次请求的原始句柄。不可拿 network.getNetworkHandle() 比较：绕过 Private DNS 会返回
    *  另一个 Network 对象、句柄不同，据此判断会把同一网络误判为别网而关窗。 */
   private long requestedHandle = -1L;
@@ -114,6 +125,7 @@ public final class PortalActivity extends Activity {
   @Override protected void onCreate(Bundle state) {
     super.onCreate(state);
     vault = new VaultStore(this);
+    silent = getIntent() != null && getIntent().getBooleanExtra("silent", false);
     if (state != null) {
       String saved = state.getString(STATE_URL);
       if (saved != null && validWebUrl(saved)) lastUrl = saved;
@@ -168,8 +180,27 @@ public final class PortalActivity extends Activity {
     String probeUrl = probeUrlOf(intent);
     if (fromSystem) {
       fileLog("system captive portal intent url=" + probeUrl + " handle=" + handle);
+      long nowM = SystemClock.elapsedRealtime();
+      if (handle == lastSystemAutoHandle && nowM - lastSystemAutoAt < 20000L) {
+        fileLog("duplicate system captive portal intent suppressed handle=" + handle);
+        finish();
+        return;
+      }
+      lastSystemAutoHandle = handle;
+      lastSystemAutoAt = nowM;
     }
     if (handle <= 0 || !validHttpProbe(probeUrl)) { showError("门户检测请求无效"); return; }
+    if (silent && vault.hostNames().isEmpty()) {
+      fileLog("silent requested but vault empty → abort");
+      finish();
+      return;
+    }
+    if (silent) new Handler(Looper.getMainLooper()).postDelayed(() -> {
+      if (!closed && !closing) {
+        fileLog("silent timeout 18s → finish");
+        finish();
+      }
+    }, 18000L);
     this.probeUrl = probeUrl;
     this.requestedHandle = handle;
 
@@ -515,6 +546,17 @@ public final class PortalActivity extends Activity {
       });
       webView.addJavascriptInterface(new VaultBridge(), "CFPortalVault");
 
+      if (silent) {
+        // 窗口全透明且不拦触摸；WebView 仍需正常尺寸布局，否则页面把表单判成不可见就不填了。
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+        getWindow().getDecorView().setAlpha(0f);
+        setContentView(webView);
+        webView.loadUrl(url);
+        fileLog("silent browser start url=" + url);
+        return;
+      }
+
       FrameLayout root = new FrameLayout(this);
       root.setBackgroundColor(Color.WHITE);
       LinearLayout layout = new LinearLayout(this);
@@ -686,7 +728,7 @@ public final class PortalActivity extends Activity {
     fileLog("network validated");
     if (closed) return;
     // 还在探测阶段就没有页面可看，直接收。
-    finishSoon(webView == null ? 0L : VALIDATED_HOLD_MS, "validated");
+    finishSoon(webView == null || silent ? 0L : VALIDATED_HOLD_MS, "validated");
   }
 
   private void finishSoon(long delayMs, String why) {
@@ -723,6 +765,7 @@ public final class PortalActivity extends Activity {
         android.util.Log.w(TAG, "vault.js missing from assets");
         return;
       }
+      if (silent) view.evaluateJavascript("window.__cfPortalSilent=true", null);
       view.evaluateJavascript(vaultJs, value ->
           fileLog("vault inject -> " + value));
       // 延迟读脚本记录的试填结论（no-form / no-vault / user-typed / filled，见 vault.js），
@@ -899,6 +942,7 @@ public final class PortalActivity extends Activity {
   /** 链路已通（系统验证或探针连续两次 204）时给一页结论，而非关窗：
    *  关窗信息量最低，用户无从判断是成功、失败还是点错，这里给出判断依据和下一步。 */
   private void showAlreadyOpen(final String startUrl) {
+    if (silent) { validated = true; finishSoon(0L, "silent already open"); return; }
     LinearLayout box = new LinearLayout(this);
     box.setOrientation(LinearLayout.VERTICAL);
     box.setPadding(56, 120, 56, 48);
@@ -935,6 +979,7 @@ public final class PortalActivity extends Activity {
    *  "没探到"原因多样（网关只认 HTTPS、探针被白名单放行、favicon 404、meta refresh 等），
    *  应让 WebView 亲自试一次。 */
   private void showNoPortal(final String probeUrl) {
+    if (silent) { finishSoon(0L, "silent no portal"); return; }
     // 系统未配 captive_portal_http_url 时守护回落到通用起点，该起点并非登录入口；
     // 直接打开会让用户以为"点登录结果是百度"。故防呆起点改给说明页，系统配置的探针地址仍直接打开。
     if (sameSite(probeUrl, FALLBACK_PROBE)) {
@@ -948,6 +993,7 @@ public final class PortalActivity extends Activity {
   /** 起点是防呆探针（非登录入口）且未探到登录页，说明网关已不再拦截：给说明页，
    *  并留"仍然打开起点页面"出口。 */
   private void showNoPortalStart(final String probeUrl) {
+    if (silent) { finish(); return; }
     LinearLayout box = new LinearLayout(this);
     box.setOrientation(LinearLayout.VERTICAL);
     box.setPadding(56, 120, 56, 48);
@@ -981,9 +1027,37 @@ public final class PortalActivity extends Activity {
   }
 
   private void showError(String message) {
+    if (silent) { finish(); return; }
     TextView text = new TextView(this);
     text.setText(message); text.setTextSize(18); text.setPadding(32, 32, 32, 32);
     text.setGravity(Gravity.CENTER); setContentView(text);
+  }
+
+  /** 可视窗口关闭后把管理器（模块面板所在处）拉回前台，别让用户滑回桌面再找面板。
+   *  静默模式不抢前台。只认已知管理器包名，找不到就保持系统默认。 */
+  @Override public void finish() {
+    if (!silent && !returnedToManager) {
+      returnedToManager = true;
+      returnToManager();
+    }
+    super.finish();
+  }
+
+  private void returnToManager() {
+    try {
+      String[] pkgs = {"com.sukisu.ultra", "com.rifsxd.ksunext", "me.weishu.kernelsu",
+          "com.dergoogler.mmrl", "com.dergoogler.mmrl.wx"};
+      for (String pkg : pkgs) {
+        android.content.Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+        if (launch != null) {
+          launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+              | android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+          startActivity(launch);
+          fileLog("return to manager " + pkg);
+          return;
+        }
+      }
+    } catch (Throwable t) { android.util.Log.w(TAG, "return to manager failed", t); }
   }
 
   @Override public void onBackPressed() {

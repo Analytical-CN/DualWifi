@@ -76,4 +76,4 @@ KernelSU 里装下载的 zip。新版管理器装完即生效，旧管理器重�
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+GNU General Public License v3.0（GPL-3.0），见 [LICENSE](LICENSE)。

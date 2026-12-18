@@ -55,6 +55,8 @@
   let pending = null;
   let portalMinTs = 0;
   let lastPortalTs = 0;
+  /** 等待系统结果期间的自刷新定时器（见 syncWatch）。 */
+  let watchTimer = 0;
   let portalOwner = 'system';
   /** 列表增量渲染：key（ssid|band|bssid）→ 已建好的行节点与上次行签名。
    *  面板没有定时轮询，刷新来自扫描返回 / 用户操作后的 render；同一套复用照样生效：
@@ -656,7 +658,34 @@
       };
     }
     controls();
+    syncWatch();
   }
+
+  /** 等待态自刷新：链路协商中 / 需要网页登录时，系统给结果的那一刻面板就能看到——
+   *  原来面板不轮询，通知都更新了面板还停在"门户认证中"。
+   *  只在"等结果"这段时间自调度 2 秒定时器，走常驻命令通道（约 50ms）；状态一落定、
+   *  页面隐藏或离开就立刻停表，不留常驻定时器，也不在正常状态产生任何请求。 */
+  function waitingForSystem() {
+    if (document.visibilityState === 'hidden') return false;
+    if (links.some((link) => link.pending || link.portal)) return true;
+    return status.state === 'PORTAL' || status.state === 'REQUESTING';
+  }
+  function syncWatch() {
+    if (watchTimer || !waitingForSystem()) return;
+    watchTimer = setTimeout(watchTick, 2000);
+  }
+  async function watchTick() {
+    watchTimer = 0;
+    if (!waitingForSystem()) return;
+    if (busy) { syncWatch(); return; }
+    try { renderStatus(await request('status', [], 5000)); render(); } catch (_) {}
+    if (!waitingForSystem()) return;
+    syncWatch();
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { clearTimeout(watchTimer); watchTimer = 0; }
+    else syncWatch();
+  });
 
   const portalArgs = (role, target) => [role, 'browser', target.ssid, target.bssid, target.band];
   function openPortal(role, target) {
@@ -1023,7 +1052,7 @@
     if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitPassword(); }
     if (event.key === 'Escape' && !busy) closePassword(true);
   });
-  window.addEventListener('pagehide', () => closePassword());
+  window.addEventListener('pagehide', () => { clearTimeout(watchTimer); watchTimer = 0; closePassword(); });
   if (hasBridge) boot();
   else {
     showNoSkeleton();

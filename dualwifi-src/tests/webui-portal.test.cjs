@@ -1775,3 +1775,75 @@ test('面板操作走常驻命令通道，守护不在才退回起 JVM', () => {
   assert.match(tail, /via_channel connect && exit 0/);
   assert.match(tail, /via_channel apply && exit 0/);
 });
+
+test('等待系统结果期间面板自动刷新，且只在等待态轮询', () => {
+  const src = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
+  assert.match(src, /let watchTimer = 0;/);
+  assert.match(src, /function syncWatch\(\)/);
+  const wait = src.slice(src.indexOf('function waitingForSystem()'), src.indexOf('function syncWatch()'));
+  assert.match(wait, /document\.visibilityState === 'hidden'/, '页面不可见不许轮询');
+  assert.match(wait, /link\.pending \|\| link\.portal/, '只有协商中/待登录才自刷新');
+  assert.match(wait, /status\.state === 'PORTAL' \|\| status\.state === 'REQUESTING'/);
+  assert.match(src, /setTimeout\(watchTick, 2000\)/);
+  assert.ok(!/setInterval/.test(src), '必须自调度，不许 setInterval 常驻');
+  assert.ok(src.includes("document.addEventListener('visibilitychange'"), '切走页面要停表、回来再续');
+  assert.ok(src.includes('clearTimeout(watchTimer)'), '隐藏/离开页面必须清掉定时器');
+  // render() 结尾要重新评估是否该继续等待
+  const renderEnd = src.slice(src.indexOf('    controls();\n    syncWatch();'));
+  assert.ok(renderEnd.startsWith('    controls();\n    syncWatch();'), 'render 结束要同步等待态');
+});
+
+test('点选目标持续不可用才放宽到其它已保存网络，重新点选即退出回退', () => {
+  assert.match(daemon, /FALLBACK_AFTER_MS = 90000L/);
+  assert.ok(daemon.includes('if (!fallbackActive && !secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;'),
+    'pick 的目标过滤必须受 fallbackActive 放开');
+  assert.ok(daemon.includes('if (!fallbackActive && !secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;'),
+    '候选池兜底同样要放开');
+  assert.match(daemon, /if \(!secondPref\.ssid\.isEmpty\(\) && !fallbackActive\) \{\s*\n\s*if \(targetMissingSince == 0\) targetMissingSince = now;/);
+  assert.match(daemon, /fallbackActive = true;\s*\n\s*scheduleCycle\(200\);/);
+  // 重新点选（偏好变化）必须退出回退
+  assert.match(daemon, /fallbackActive = false;\s*\n\s*targetMissingSince = 0;/);
+  // 选出候选后连续缺失计时归零
+  assert.match(daemon, /noCandidateSince = 0;\s*\n\s*targetMissingSince = 0;/);
+});
+
+test('通知被划掉后 30 秒内自动补回最后一条', () => {
+  assert.match(daemon, /private static void ensureNotificationPresent\(\)/);
+  assert.match(daemon, /lastNotifyLabel = label; lastNotifyTitle = title; lastNotifyText = text;/);
+  assert.match(daemon, /lastNotifyCheckAt < 30_000L/);
+  assert.match(daemon, /NOTIFY_TAG\.equals\(f\[3\]\)/, '只认 tag 字段等于 dualwifi 的那条');
+  const chk = daemon.slice(daemon.indexOf('private static final Runnable checkPortal'), daemon.indexOf('private static boolean portalSelectionMatches'));
+  assert.match(chk, /ensureNotificationPresent\(\);/, '每 2 秒巡检要顺带核对通知还在不在');
+  assert.match(daemon, /notifyOnce\(lastNotifyLabel, lastNotifyTitle, lastNotifyText\);/);
+});
+
+test('门户默认先静默登录，15 秒未验证再回退可视化窗口', () => {
+  assert.match(daemon, /private static String openPortalBrowser\(Network network, boolean silent\)/);
+  assert.match(daemon, /if \(silent\) \{ am\.add\("--ez"\); am\.add\("silent"\); am\.add\("true"\); \}/);
+  assert.match(daemon, /readConf\("DUALWIFI_SILENT_PORTAL", "1"\)/);
+  assert.match(daemon, /String result = openPortalBrowser\(network, silent\);/);
+  assert.match(daemon, /silent portal not validated in 15s/);
+  assert.match(daemon, /\}, 15000L\);/);
+  // 用户主动点「网页登录」仍直接开可见窗口
+  assert.match(daemon, /"browser"\.equals\(mode\) \? openPortalBrowser\(network, false\) : openPortal\(network\)/);
+  assert.match(config, /DUALWIFI_SILENT_PORTAL=1/, 'config.sh 要有一键关闭静默的开关（默认开）');
+});
+
+test('门户浏览器：静默模式自动提交、无凭据即退、关窗回面板、重复系统拉起去重', () => {
+  const pa = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  const vj = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/assets/vault.js'), 'utf8');
+  assert.match(pa, /getBooleanExtra\("silent", false\)/);
+  assert.match(pa, /if \(silent && vault\.hostNames\(\)\.isEmpty\(\)\)/, '保险箱为空时静默立即退出，不占窗口');
+  assert.match(pa, /duplicate system captive portal intent suppressed/);
+  assert.match(pa, /nowM - lastSystemAutoAt < 20000L/);
+  assert.match(pa, /if \(silent\) view\.evaluateJavascript\("window\.__cfPortalSilent=true", null\);/);
+  assert.match(pa, /if \(silent\) \{[\s\S]{0,400}FLAG_NOT_TOUCHABLE/);
+  assert.match(pa, /silent timeout 18s/);
+  assert.match(pa, /returnToManager\(\);/);
+  assert.match(pa, /getLaunchIntentForPackage\(pkg\)/);
+  // 自动提交只在静默模式，且同一页面最多一次
+  assert.match(vj, /window\.__cfPortalSilent !== true/);
+  assert.match(vj, /silentSubmitted = true;/);
+  assert.match(vj, /if \(window\.__cfPortalSilent === true\) scheduleSilentSubmit\(pwd\);/);
+  assert.match(vj, /setTimeout\(function \(\) \{ silentClick\(pwd\); \}, 600\);/);
+});
