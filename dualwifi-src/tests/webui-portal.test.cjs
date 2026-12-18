@@ -1515,7 +1515,7 @@ test('扫描缓存为空时用候选池兜底发单，扫描坏了也能继续�
   assert.match(fn, /POOL_TTL_MS/);
 });
 
-test('面板美化与渲染基线：细滚动条、骨架首屏、空态图标、合成友好动效、无整屏模糊', () => {
+test('面板美化与渲染基线：细滚动条、进入即界面（无骨架）、局部加载动效、空态图标、无整屏模糊', () => {
   const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
   const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
@@ -1524,16 +1524,23 @@ test('面板美化与渲染基线：细滚动条、骨架首屏、空态图标�
   assert.match(css, /::-webkit-scrollbar \{ width: 4px; height: 4px; \}/, '要有自定义细滚动条');
   assert.match(css, /::-webkit-scrollbar-thumb \{ background: var\(--soft-2\); border-radius: var\(--r-pill\); \}/);
 
-  // 骨架屏：只在首屏扫描结果未到且未失败时出现，读到/失败就撤，绝不常驻
-  assert.match(page, /id="list-skeleton"[^>]*aria-hidden="true"/, '骨架是纯装饰，必须 aria-hidden');
-  assert.match(js, /const skeleton = !scanned && !scanFailed;/, '骨架条件必须是"没扫到且没失败"');
-  assert.match(js, /\$\('list-skeleton'\)\.hidden = !skeleton;/, '骨架必须由脚本撤掉');
-  assert.match(js, /\$\('empty'\)\.hidden = group\.length > 0 \|\| skeleton;/, '骨架显示时不许叠空态文案');
-  assert.match(js, /scanFailed = true;[\s\S]{0,80}throw error;/, '扫描失败要记账，否则骨架常驻');
-  // 骨架扫光只动 transform（合成器友好），reduced-motion 下停
-  assert.match(css, /@keyframes shimmer \{ to \{ transform: translateX\(100%\); \} \}/);
-  assert.match(css, /\.skeleton \.bone::after \{ animation: none; display: none; \}/, '减少动效时骨架扫光要停');
-  assert.match(css, /body\[data-skeleton="1"\] \.loading-bar \{ display: none; \}/, '骨架出现时不叠进度条');
+  // 进入即界面：不再有骨架占位/转圈；加载动效只挂在扩展 WLAN 标题下的细流光条上，
+  // 延迟 280ms 才点亮（快路径不闪），等待结束/页面隐藏即撤。
+  assert.ok(!page.includes('list-skeleton'), 'HTML 不许再有骨架占位');
+  assert.ok(!/\.skeleton|shimmer|data-skeleton/.test(css), 'CSS 不再有骨架/扫光样式');
+  assert.ok(!/const skeleton =/.test(js), '脚本不再切骨架屏');
+  assert.match(page, /<div id="empty" class="empty">/, '空态容器默认可见（第一帧即完整界面）');
+  assert.match(js, /const LOADING_SHOW_MS = 280;/, '加载动效延迟出现，避免快路径闪烁');
+  assert.match(js, /const loadingNow = \(\) => booting \|\| scanning;/, '首屏等待与真扫描共用加载态');
+  assert.match(js, /function syncLoading\(\)/, '渲染末尾同步加载态');
+  assert.match(js, /if \(loadingShown \|\| loadingTimer\) return;/, '延迟定时器不重复起、不被每帧重置');
+  assert.match(js, /document\.body\.dataset\.loading = '1';/);
+  assert.match(js, /delete document\.body\.dataset\.loading;/, '等待结束必须撤掉动效');
+  assert.match(js, /scanFailed = true;[\s\S]{0,80}throw error;/, '扫描失败仍要记账');
+  assert.match(css, /\@keyframes sweep \{/, '流光条走 transform 扫动');
+  assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{/);
+  assert.match(css, /body\[data-loading="1"\] \.empty-icon \{ animation: breathe/, '等待时空态图标呼吸');
+  assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{ animation: none; width: 100%; opacity: \.5; \}/, '减少动效时停');
 
   // 图标体系：内联 SVG、24 网格、统一 1.7 线宽（HTML 与脚本生成的列表图标都算）
   const widths = new Set([
@@ -1546,7 +1553,7 @@ test('面板美化与渲染基线：细滚动条、骨架首屏、空态图标�
   // 空态：图标 + 文案分开放（textContent 只改 #empty-text，不能把图标抹掉）
   assert.match(page, /<div id="empty" class="empty"/, '空态要有容器装图标');
   assert.match(page, /<p id="empty-text">/, '空态文案要有独立节点');
-  assert.match(js, /\$\('empty-text'\)\.textContent = scanning/, '脚本只写 #empty-text');
+  assert.match(js, /\$\('empty-text'\)\.textContent = group\.length > 0 \? ''/, '脚本只写 #empty-text');
   assert.ok(!/\$\('empty'\)\.textContent/.test(js), '不许再对 #empty 整体 textContent（会抹掉图标）');
 
   // 性能：整屏遮罩不再做背景模糊；行近似虚拟化；焦点环不吃元素圆角
@@ -1584,7 +1591,7 @@ test('设计令牌闭环：字号/圆角/时长只引用变量；默认档色板
   // 动效：transition 时长必须走 --dur-*；入场/淡入动画走令牌（呼吸/扫描/扫光是循环节奏，不算过渡）
   const rawDur = [...noComments.matchAll(/transition:\s*([^;]+);/g)].filter((m) => /\d+(\.\d+)?m?s/.test(m[1]));
   assert.deepEqual(rawDur.map((m) => m[0]), [], 'transition 时长必须走 --dur-* 令牌');
-  for (const name of ['rise', 'fade', 'sheet-up']) {
+  for (const name of ['fade', 'sheet-up']) {
     const m = noComments.match(new RegExp(`animation: ${name} ([^;]+);`));
     assert.ok(m, `缺少 ${name} 动画声明`);
     assert.ok(!/\d/.test(m[1]), `${name} 的时长/缓动必须走令牌，不能写裸值`);
@@ -1787,8 +1794,8 @@ test('等待系统结果期间面板自动刷新，且只在等待态轮询', ()
   assert.ok(src.includes("document.addEventListener('visibilitychange'"), '切走页面要停表、回来再续');
   assert.ok(src.includes('clearTimeout(watchTimer)'), '隐藏/离开页面必须清掉定时器');
   // render() 结尾要重新评估是否该继续等待
-  const renderEnd = src.slice(src.indexOf('    controls();\n    syncWatch();'));
-  assert.ok(renderEnd.startsWith('    controls();\n    syncWatch();'), 'render 结束要同步等待态');
+  const renderEnd = src.slice(src.indexOf('    controls();\n    syncLoading();\n    syncWatch();'));
+  assert.ok(renderEnd.startsWith('    controls();\n    syncLoading();\n    syncWatch();'), 'render 结束要同步加载态与等待态');
 });
 
 test('点选目标持续不可用才放宽到其它已保存网络，重新点选即退出回退', () => {
@@ -1905,7 +1912,7 @@ test('开屏不等系统扫描：缓存先上屏，过期/无缓存后台补扫'
     '无缓存占位必须在走扫描通道之前返回');
   assert.match(scanBranch, /if \[ "\$fresh" = 0 \]; then[\s\S]{0,400}no cache; panel will refresh[\s\S]{0,40}exit 0/);
   // 面板 loadScan 的 fresh 改后台，不阻塞首屏
-  const load = app.slice(app.indexOf('function loadScan()'), app.indexOf('function showNoSkeleton'));
+  const load = app.slice(app.indexOf('function loadScan()'), app.indexOf('function showUnavailable'));
   assert.match(load, /refreshScan\(true\)\.then\(/, 'loadScan 的 fresh 要在后台补');
   assert.ok(!load.includes('await refreshScan(true)'), 'loadScan 不得再 await 真扫描');
   // 用户主动点「刷新」仍要等新结果
@@ -1939,7 +1946,8 @@ test('开屏先画不快扫：快照/骨架首帧可见，数据请求推到双 
   assert.match(remember, /lastStatusData \|\| !lastScanData/, '缺少任一响应不写快照');
   assert.match(remember, /localStorage\.setItem\(SNAPSHOT_KEY/);
   assert.match(boot, /rememberSnapshot\(\);/, 'boot 成功后刷新快照');
-  assert.match(html, /id="list-skeleton"/);
+  assert.ok(!html.includes('list-skeleton'), '不再骨架占位，先显示界面');
+  assert.match(html, /<div id="empty" class="empty">/, '空态默认可见（第一帧即完整界面）');
 });
 
 test('开屏一条 boot 命令同时取回状态与扫描缓存（合并 status + scan 两次 exec）', () => {
@@ -1956,7 +1964,7 @@ test('开屏一条 boot 命令同时取回状态与扫描缓存（合并 status 
   assert.match(app, /if \(!bridgeStyle && readable\)/);
   const boot = app.slice(app.indexOf('async function boot()'), app.indexOf("$('scan').addEventListener"));
   assert.ok(!boot.includes("request('scan'"), '开屏不许再单独请求 scan');
-  const load = app.slice(app.indexOf('function loadScan()'), app.indexOf('function showNoSkeleton'));
+  const load = app.slice(app.indexOf('function loadScan()'), app.indexOf('function showUnavailable'));
   assert.ok(!load.includes('refreshScan(false)'), '缓存已随 boot 回来，不再发读缓存 exec');
 });
 
@@ -1996,7 +2004,36 @@ test('webui 首屏视觉升级：品牌竖条、版本胶囊、渐变主卡、�
   assert.match(css, /\.feedback:empty \{ display: none; \}/, '空反馈不占灰条');
   assert.match(css, /\.privacy \{[\s\S]{0,180}border-top: 1px solid var\(--divider\)/);
   // 首屏块不再排队延迟出现（旧 nth-child 延迟让内容晚 0.16 秒才完全显现）
-  assert.ok(!/\.shell > \*:nth-child/.test(css), '入场不得再排队 delay');
-  assert.match(css, /\.shell > \* \{ animation: rise var\(--dur-fast\) var\(--ease-emphasized\) both; \}/,
-    '入场缩到最快一档');
+  assert.ok(!/\.shell > \* \{ animation/.test(css), '首屏块不做入场动画：打开即见界面');
+  assert.ok(!/animation: rise/.test(css), '不再有整块 rise 入场');
+  assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{/, '加载动效挂在扩展 WLAN 标题下的流光条');
+});
+
+
+test('进入即 webui：无骨架/转圈，加载动效只在扩展 WLAN 下且延迟出现', () => {
+  const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
+  // 整页不再有骨架/扫光/整块入场：第一帧就是完整界面
+  assert.ok(!/list-skeleton|data-skeleton|class="skeleton"|shimmer/.test(page + css + js), '骨架/扫光已全部移除');
+  assert.ok(!/animation: rise/.test(css), '整块入场动画已移除');
+  assert.match(page, /<div id="empty" class="empty">/, '空态容器默认可见（无 hidden）');
+  assert.match(page, /<p id="empty-text">正在读取附近网络…<\/p>/, '首帧空态就有文案，不等脚本');
+  // 加载动效位置：扩展 WLAN 标题下的卡片顶部（.group > .card 内 .loading-bar）
+  const group = page.slice(page.indexOf('id="ext-title"'), page.indexOf('</section>', page.indexOf('id="ext-title"')));
+  assert.ok(group.indexOf('<div class="loading-bar"') > 0, '动效条必须在扩展 WLAN 组内');
+  assert.match(css, /\.loading-bar \{ height: 3px; margin: 2px 8px 3px;/, '细流光条紧贴标题下');
+  // 状态机：booting/scanning → 280ms 延迟 → data-loading；结束/隐藏/离开即清
+  assert.match(js, /let booting = true;/);
+  assert.match(js, /const loadingNow = \(\) => booting \|\| scanning;/);
+  assert.match(js, /setTimeout\(\(\) => \{[\s\S]{0,220}document\.body\.dataset\.loading = '1';[\s\S]{0,60}\}, LOADING_SHOW_MS\);/);
+  const boot = js.slice(js.indexOf('async function boot()'), js.indexOf("$('scan').addEventListener"));
+  assert.ok(boot.indexOf('booting = false;') > boot.indexOf("request('boot'"), 'boot 回话后才结束首屏等待');
+  assert.match(js, /clearTimeout\(loadingTimer\); loadingTimer = 0;[\s\S]{0,120}syncLoading\(\); syncWatch\(\);/,
+    '页面隐藏清加载定时器，回来补判');
+  assert.match(js, /clearTimeout\(loadingTimer\); loadingTimer = 0;[\s\S]{0,60}closePassword\(\);/,
+    '离开页面清加载定时器');
+  // 空态等待文案与失败文案分开；失败不挂动效
+  assert.match(js, /loadingNow\(\) \? \(scanning \? '正在扫描附近 Wi-Fi…' : '正在读取附近网络…'\)/);
+  assert.match(js, /function showUnavailable\(\) \{\s*\n\s*\$\('empty'\)\.hidden = false;\s*\n\s*\$\('empty-text'\)\.textContent = '尚未扫描';/);
 });

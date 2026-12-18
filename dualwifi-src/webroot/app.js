@@ -93,6 +93,32 @@
   let scanFailed = false;
   let scanTs = 0;
   let scanning = false;
+  /** 首屏 boot 尚未回话（初始 true）。加载态 = booting || scanning。 */
+  let booting = true;
+  /** 加载动效只在等待超过 LOADING_SHOW_MS 才点亮（快路径不闪），结束/离开即撤。 */
+  const LOADING_SHOW_MS = 280;
+  let loadingTimer = 0;
+  let loadingShown = false;
+  const loadingNow = () => booting || scanning;
+  /** 在「扩展 WLAN」标题下的细流光条上反映等待状态：只改 body 的一个标记，
+   *  样式由表决定；定时器只在等待期间存在，结束就清，不是常驻轮询。 */
+  function syncLoading() {
+    if (!loadingNow()) {
+      if (loadingTimer) { clearTimeout(loadingTimer); loadingTimer = 0; }
+      if (loadingShown) {
+        loadingShown = false;
+        delete document.body.dataset.loading;
+      }
+      return;
+    }
+    if (loadingShown || loadingTimer) return;
+    loadingTimer = setTimeout(() => {
+      loadingTimer = 0;
+      if (!loadingNow()) return;
+      loadingShown = true;
+      document.body.dataset.loading = '1';
+    }, LOADING_SHOW_MS);
+  }
   let pending = null;
   let portalMinTs = 0;
   let lastPortalTs = 0;
@@ -623,16 +649,14 @@
     // 不能把用户刚敲的字清掉——渲染不该抢用户正在做的事。
     if (pending && !group.some((net) => rowKey(net) === rowKey(pending.net))) closePassword();
 
-    // 首屏骨架只在"还没读到任何扫描结果、也没失败"时出现；读到或失败就撤掉，
-    // 之后不再回来——骨架是加载占位，不是空态。
-    const skeleton = !scanned && !scanFailed;
-    $('list-skeleton').hidden = !skeleton;
-    document.body.dataset.skeleton = skeleton ? '1' : '0';
-    $('empty').hidden = group.length > 0 || skeleton;
-    $('empty-text').textContent = scanning ? '正在扫描附近 Wi-Fi…'
-      : !scanned ? (scanFailed ? '暂时读不到附近的网络，点右上角“刷新”重试。' : '尚未扫描')
-        : hasPrimary ? '这一频段暂时没扫到网络，点右上角“刷新”再试。'
-          : '请先在系统 Wi-Fi 设置里连上主网络。';
+    // 不再有骨架占位/转圈：空态容器第一帧就可见（HTML 默认显示），有列表就藏起来。
+    // 等待数据时只在「扩展 WLAN」卡片顶部的细流光条上做动效（见 syncLoading）。
+    $('empty').hidden = group.length > 0;
+    $('empty-text').textContent = group.length > 0 ? ''
+      : loadingNow() ? (scanning ? '正在扫描附近 Wi-Fi…' : '正在读取附近网络…')
+        : !scanned ? (scanFailed ? '暂时读不到附近的网络，点右上角“刷新”重试。' : '尚未扫描')
+          : hasPrimary ? '这一频段暂时没扫到网络，点右上角“刷新”再试。'
+            : '请先在系统 Wi-Fi 设置里连上主网络。';
     const hint = $('hint');
     const note = typeof status.note === 'string' ? status.note : '';
     if (!hasPrimary && scanned) {
@@ -731,6 +755,7 @@
       };
     }
     controls();
+    syncLoading();
     syncWatch();
   }
 
@@ -756,8 +781,10 @@
     syncWatch();
   }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') { clearTimeout(watchTimer); watchTimer = 0; }
-    else syncWatch();
+    if (document.visibilityState === 'hidden') {
+      clearTimeout(watchTimer); watchTimer = 0;
+      clearTimeout(loadingTimer); loadingTimer = 0;
+    } else { syncLoading(); syncWatch(); }
   });
 
   const portalArgs = (role, target) => [role, 'browser', target.ssid, target.bssid, target.band];
@@ -962,18 +989,16 @@
     refreshScan(true).then(() => { if (!busy) feedback(scanResult()); }).catch(() => {});
   }
 
-  /** 读不到扫描数据（没桥接 / 状态都取不到）时把首屏骨架换成普通空态：
-   *  骨架只在"马上要出结果"时占位，连接失败还挂着就是在骗人。 */
-  function showNoSkeleton() {
-    $('list-skeleton').hidden = true;
-    document.body.dataset.skeleton = '0';
+  /** 真读不到扫描数据（没桥接 / 状态都取不到）时落在普通空态上：没有骨架要撤，
+   *  也不留加载动效——不能让人以为还在等结果。 */
+  function showUnavailable() {
     $('empty').hidden = false;
     $('empty-text').textContent = '尚未扫描';
   }
 
   /** 开屏分三段（先把画面给出来，再谈数据）：
    *  ① 同步画上次快照（localStorage）：0 等待，打开第一帧就是上次的完整面板；
-   *     没有快照时 HTML 自带的骨架先画出来。
+   *     没有快照时也是完整的静态界面 + 空态文案（不再有骨架/转圈占位）。
    *  ② 双 rAF 之后才发命令：首帧先上屏，不让 exec 阻塞进入。
    *  ③ 一条 `boot` 命令同时取回状态与扫描缓存（原来 status + scan 两次 exec 串行），
    *     再按需在后台补一次真扫描。 */
@@ -991,6 +1016,7 @@
     let data;
     try {
       data = await request('boot', [], 5000);
+      booting = false;
       renderStatus({
         ok: true, version: data.version, status: data.status,
         running: data.running, stale: data.stale
@@ -999,8 +1025,10 @@
       rememberSnapshot();
       render();
     } catch (error) {
+      booting = false;
+      render();
       if (!snap) {
-        showNoSkeleton();
+        showUnavailable();
         badge('未连接设备', 'error');
       }
       feedback(error.message, true);
@@ -1145,10 +1173,15 @@
     if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitPassword(); }
     if (event.key === 'Escape' && !busy) closePassword(true);
   });
-  window.addEventListener('pagehide', () => { clearTimeout(watchTimer); watchTimer = 0; closePassword(); });
+  window.addEventListener('pagehide', () => {
+    clearTimeout(watchTimer); watchTimer = 0;
+    clearTimeout(loadingTimer); loadingTimer = 0;
+    closePassword();
+  });
   if (hasBridge) boot();
   else {
-    showNoSkeleton();
+    booting = false;
+    showUnavailable();
     badge('未连接设备', 'error');
     feedback('未检测到 KernelSU 桥接。请从管理器的模块页面打开本面板。');
   }

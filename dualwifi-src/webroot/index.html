@@ -72,24 +72,20 @@
         </span>
       </header>
       <div class="card">
-        <!-- 扫描进度条：只在扫描时显示，让"点了没反应"变成"正在扫"。 -->
+        <!-- 加载动效：只在「扩展 WLAN」标题下的卡片顶部跑一条细流光带（首屏等待 / 扫描，
+             延迟 280ms 才点亮，见 app.js）。不再有骨架占位/转圈，打开就是完整界面。 -->
         <div class="loading-bar" aria-hidden="true"></div>
-        <!-- 首屏骨架：还没读到任何扫描结果时占三行，读到或失败就由脚本撤掉。纯装饰，不参与判定。 -->
-        <div class="skeleton" id="list-skeleton" aria-hidden="true">
-          <div class="skeleton-row"><span class="bone bone-icon"></span><span class="bone bone-line"></span></div>
-          <div class="skeleton-row"><span class="bone bone-icon"></span><span class="bone bone-line"></span></div>
-          <div class="skeleton-row"><span class="bone bone-icon"></span><span class="bone bone-line"></span></div>
-        </div>
         <ul id="list" class="networks"></ul>
-        <!-- 空态：图标 + 一句说明 + 下一步。文案由脚本写进 #empty-text，图标不跟着被 textContent 抹掉。 -->
-        <div id="empty" class="empty" hidden>
+        <!-- 空态：图标 + 一句说明 + 下一步。默认可见：第一帧就有完整界面，不等数据。
+             文案由脚本写进 #empty-text，图标不跟着被 textContent 抹掉。 -->
+        <div id="empty" class="empty">
           <svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
             <path d="M2.6 8.6a15 15 0 0 1 18.8 0"/>
             <path d="M5.9 12.3a10 10 0 0 1 12.2 0"/>
             <path d="M9.1 15.9a5 5 0 0 1 5.8 0"/>
             <circle cx="12" cy="19.2" r="1.4" fill="currentColor" stroke="none"/>
           </svg>
-          <p id="empty-text">尚未扫描</p>
+          <p id="empty-text">正在读取附近网络…</p>
         </div>
       </div>
       <p class="hint" id="hint" hidden></p>
