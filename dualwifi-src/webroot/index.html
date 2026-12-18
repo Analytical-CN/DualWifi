@@ -137,7 +137,7 @@
       <!-- ============================================================ 设置页 -->
       <section class="panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
         <section class="card">
-          <div class="card-title">门户登录窗口</div>
+          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M3.5 9.5h17"/><path d="M12 12.2v5"/><path d="M9.5 14.7h5"/></svg></span>门户登录窗口</div>
           <p class="card-desc">需要网页认证时，由系统登录页还是模块浏览器来打开。</p>
           <div class="seg" id="portal-owner-seg" data-owner="system" role="radiogroup" aria-label="门户登录窗口">
             <span class="seg-ind" aria-hidden="true"></span>
@@ -148,7 +148,7 @@
           <p class="hint">系统窗口是 Android 自带的登录页；模块窗口是模块自带浏览器，会从密码保险箱里把账号预先填好，点一下即可登录。系统窗口保留，可随时切回。</p>
         </section>
         <section class="card" id="relay-proxy-card">
-          <div class="card-title">本地代理出口</div>
+          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M3.7 12h16.6"/><path d="M12 3.5c2.6 2.4 3.9 5.2 3.9 8.5s-1.3 6.1-3.9 8.5c-2.6-2.4-3.9-5.2-3.9-8.5S9.4 5.9 12 3.5z"/></svg></span>本地代理出口</div>
           <p class="card-desc">在 127.0.0.1 监听一个混合代理（SOCKS5 / HTTP），出站固定走扩展 WLAN；扩展 WLAN 未通过验证时自动停。</p>
           <div class="relay-row">
             <div class="relay-info">
@@ -169,7 +169,7 @@
           <p class="hint">把下载器、加速器或命令行工具的 SOCKS5 / HTTP 代理设为 127.0.0.1 加这个端口即可。只监听本机，无账号认证。</p>
         </section>
         <section class="card" id="relay-split-card">
-          <div class="card-title">按应用分流</div>
+          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="2"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="2"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="2"/><path d="M13.5 16.75h6.5M16.75 13.5v6.5"/></svg></span>按应用分流</div>
           <p class="card-desc">把所选应用未自行绑定网络的连接从扩展 WLAN 出口走；关闭或扩展 WLAN 未验证时立即撤销。共享 uid 的应用会一起生效。</p>
           <div class="relay-row">
             <div class="relay-info">
@@ -186,7 +186,7 @@
           <button type="button" id="split-add" class="btn ghost sm" disabled>添加应用</button>
         </section>
         <section class="card" id="tunnel-card">
-          <div class="card-title">多路径隧道</div>
+          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.4"/><circle cx="19" cy="12" r="2.4"/><path d="M7.4 12h9.2"/><path d="M11 8.6 14.4 12 11 15.4"/></svg></span>多路径隧道</div>
           <p class="card-desc">使用自建服务端：主网与扩展 WLAN 各连一条通道，同一条 TCP 流可同时占用两条链路；UDP 双发去重。服务器地址、端口和令牌都由你填写，模块不内置任何公共服务器。</p>
           <div class="relay-row">
             <div class="relay-info">
@@ -232,7 +232,7 @@
           <p class="hint">用 root TUN 接管所选普通应用的 IPv4 流量：经本机 SOCKS5 进入多路径隧道，不占系统 VPN 槽位，也不改默认出口。系统 DNS 与 IPv6 仍走原网络；扩展 WLAN 未验证、隧道断开或停守护时自动撤销。</p>
         </section>
         <section class="card about">
-          <div class="card-title">双频并联</div>
+          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 9.3a13.2 13.2 0 0 1 17.2 0"/><path d="M6.5 12.8a8.8 8.8 0 0 1 11 0"/><circle cx="12" cy="17" r="1.2" fill="currentColor" stroke="none"/></svg></span>双频并联</div>
           <p class="card-desc">主 WLAN 保持不动，在互补频段上并行建立一条扩展链路。面板只调用本机模块接口，不访问门户网页，也不收集或重放登录凭据。</p>
           <p class="card-foot">GPL-3.0 · 状态与配置都落在设备本地</p>
         </section>
@@ -243,9 +243,9 @@
     <nav class="tabbar" aria-label="主导航">
       <div class="tabbar-inner" id="tabs" role="tablist" aria-label="功能页" data-tab="link">
         <span class="tab-ind" aria-hidden="true"></span>
-        <button type="button" class="tab-btn" id="tab-link" role="tab" aria-selected="true" aria-controls="panel-link">连接</button>
-        <button type="button" class="tab-btn" id="tab-diag" role="tab" aria-selected="false" aria-controls="panel-diag">诊断</button>
-        <button type="button" class="tab-btn" id="tab-settings" role="tab" aria-selected="false" aria-controls="panel-settings">设置</button>
+        <button type="button" class="tab-btn" id="tab-link" role="tab" aria-selected="true" aria-controls="panel-link"><svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 9.1a13 13 0 0 1 17.6 0"/><path d="M6.4 12.7a8.5 8.5 0 0 1 11.2 0"/><circle cx="12" cy="17.1" r="1.2" fill="currentColor" stroke="none"/></svg><span>连接</span></button>
+        <button type="button" class="tab-btn" id="tab-diag" role="tab" aria-selected="false" aria-controls="panel-diag"><svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12h3.8l2.2-5.5 4.4 11 2.2-5.5h4.4"/></svg><span>诊断</span></button>
+        <button type="button" class="tab-btn" id="tab-settings" role="tab" aria-selected="false" aria-controls="panel-settings"><svg class="tab-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7.5h8.2M17.4 7.5H20"/><circle cx="15" cy="7.5" r="2"/><path d="M4 16.5h3.2M12.4 16.5H20"/><circle cx="9.9" cy="16.5" r="2"/></svg><span>设置</span></button>
       </div>
     </nav>
   </div>

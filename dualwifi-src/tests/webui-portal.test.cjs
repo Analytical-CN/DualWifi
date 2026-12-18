@@ -2460,3 +2460,49 @@ test('v1.34 原生组件随包：MIT 许可证、可执行位、部署/打包/�
   }
   assert.match(bs, /APP_ABI=arm64-v8a/);
 });
+
+
+// ---- v1.35 WebUI 性能减负 + 视觉升级 ----
+
+test('v1.35 面板渲染减负：controls 签名缓存、主网卡签名跳过、动态行 epoch 失效', () => {
+  assert.match(app, /let controlsSig = '';\n  let controlsEpoch = 0;/);
+  assert.match(app, /const sig = \[busy, ready, scanning, ownerBusy, controlsEpoch\]\.join\('\|'\);/);
+  assert.match(app, /if \(sig === controlsSig\) return;/);
+  assert.match(app, /let heroRenderSig = '';/);
+  assert.match(app, /if \(heroSig !== heroRenderSig\) \{/);
+  assert.match(app, /if \(rowsChanged\) controlsEpoch \+= 1;/);
+  for (const fn of ['renderSplitApps', 'renderCaptureApps', 'renderAppCandidates']) {
+    const at = app.indexOf('function ' + fn);
+    assert.ok(at > 0, 'missing ' + fn);
+    const body = app.slice(at, at + 700);
+    assert.ok(body.includes('controlsEpoch += 1;'), fn + ' 重建列表后必须让 controls 缓存失效');
+  }
+  // 不新增常驻轮询；等待态仍只按需 2 秒自调度
+  assert.ok(!/setInterval\(/.test(app), '面板不得引入 setInterval 常驻轮询');
+  assert.match(app, /watchTimer = setTimeout\(watchTick, 2000\);/);
+});
+
+test('v1.35 视觉升级：卡片/标签图标、主卡装饰、渐变主按钮与选中态，令牌与可达性不回退', () => {
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  const html = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
+  const cards = (html.match(/class="card-ico"/g) || []).length;
+  assert.ok(cards >= 5, '设置页卡片应有统一图标');
+  assert.equal((html.match(/class="tab-ico"/g) || []).length, 3, '三个底部标签各有一个图标');
+  assert.equal((html.match(/class="tab-ico"/g) || []).length, 3);
+  assert.match(css, /--card-glow: rgba\(255, 255, 255, \.58\);/);
+  assert.match(css, /--card-grad: linear-gradient\(180deg, rgba\(255, 255, 255, \.5\) 0%, rgba\(255, 255, 255, 0\) 46%\);/);
+  assert.match(css, /--accent-grad: linear-gradient\(135deg, #2D74FF 0%, #0D51FF 55%, #0A45E0 100%\);/);
+  assert.match(css, /\.card-ico \{[\s\S]{0,260}border-radius: var\(--r-md\)/);
+  assert.match(css, /\.hero::before \{[\s\S]{0,260}linear-gradient\(90deg, transparent, var\(--accent\), var\(--accent-2\), transparent\)/);
+  assert.match(css, /\.hero::after \{[\s\S]{0,300}radial-gradient\(var\(--accent\) 1px, transparent 1\.2px\)/);
+  assert.match(css, /\.tab-ico \{ width: 17px; height: 17px;/);
+  assert.match(css, /\.tab-btn \{[\s\S]{0,700}display: inline-flex; align-items: center; justify-content: center; gap: 6px;/);
+  assert.match(css, /\.btn\.primary \{[\s\S]{0,220}background-image: var\(--accent-grad\);/);
+  assert.match(css, /\.network\[data-current="1"\] \{[\s\S]{0,260}background-image: linear-gradient\(90deg, var\(--ok-soft\), transparent 82%\)/);
+  // CSS 合法背景：渐变层不能和颜色值混写在同一 background 简写里
+  assert.ok(!/background: var\(--ico-bg\),/.test(css), '渐变层与颜色需分开写 background-image/background-color');
+  // 原有纯色背景/品牌/无模糊约束仍在
+  assert.ok(!/backdrop-filter/.test(css));
+  assert.ok(!/body::before/.test(css));
+  assert.match(css, /\.topbar \{[\s\S]{0,280}background: var\(--bg\);/);
+});

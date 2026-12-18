@@ -156,6 +156,8 @@
    *  面板没有定时轮询，刷新来自扫描返回 / 用户操作后的 render；同一套复用照样生效：
    *  没有变化的行不重建 DOM，滚动位置、焦点、读屏焦点都保住。 */
   const rowCache = new Map();
+  /** 主网卡再按可见内容签名跳过 DOM 写入：等待/翻页刷新时主网信息通常没变。 */
+  let heroRenderSig = '';
 
   /* ---------------------------------------------------------------------
    * 错误翻译表（后端每个已知错误码都要说人话；未知码原样带出来，不统一糊成一句）
@@ -460,7 +462,15 @@
       $(panelOf[item]).hidden = !on;
     }
   }
+  /** controls 写入的都是 busy/ready/scanning/ownerBusy + 动态行重建后的状态；
+   *  同一签名重复调用（每次 status 刷新都会走 render→controls）直接返回，省掉
+   *  querySelectorAll 与二十多次 DOM 属性写入。动态列表变动会递增 controlsEpoch。 */
+  let controlsSig = '';
+  let controlsEpoch = 0;
   function controls() {
+    const sig = [busy, ready, scanning, ownerBusy, controlsEpoch].join('|');
+    if (sig === controlsSig) return;
+    controlsSig = sig;
     // 扫描状态只做视觉/禁用；加载流光条看 body[data-loading]（延迟 280ms 才亮）。
     document.body.dataset.scanning = scanning ? '1' : '0';
     // 扫描期间也禁用「刷新」：开屏首扫是静默跑的，不禁用的话用户点一下就会
@@ -588,6 +598,7 @@
     $('capture-empty').hidden = apps.length > 0;
     if (sig === captureAppsSig) return;
     captureAppsSig = sig;
+    controlsEpoch += 1;
     const list = $('capture-apps');
     list.textContent = '';
     for (const pkg of apps) {
@@ -740,6 +751,7 @@
     $('split-empty').hidden = apps.length > 0;
     if (sig === splitAppsSig) return;
     splitAppsSig = sig;
+    controlsEpoch += 1;
     const list = $('split-apps');
     list.textContent = '';
     for (const pkg of apps) {
@@ -823,6 +835,7 @@
   function renderAppCandidates() {
     const list = $('app-candidates');
     list.textContent = '';
+    controlsEpoch += 1;
     if (!appCatalog) {
       list.append(text('li', '正在读取应用列表…', 'app-empty'));
       return;
@@ -1167,35 +1180,40 @@
       && bands.includes(String(status.primaryBand || ''));
     const extBand = extensionBand();
 
-    $('primary-ssid').textContent = hasPrimary ? status.primary : '未连接';
-    $('primary-ssid').dataset.state = hasPrimary ? 'on' : 'off';
-    const primaryChip = $('primary-chip');
-    primaryChip.hidden = !hasPrimary;
-    if (hasPrimary) primaryChip.textContent = bandShort[String(status.primaryBand)];
     // 主网需要登录时也必须留一个入口：这个 ROM 常常不给 CAPTIVE_PORTAL 位（只有
     // VALIDATED），只认那个位的话，主网掉认证时用户看不到入口、也没有任何地方能点。
     // 放宽到「连上但没验证」，与副链的判据一致。
     const primaryLink = links.find((item) => item.role === 'primary');
     const primaryNeedsLogin = !!primaryLink
       && (primaryLink.portal === true || primaryLink.validated === false);
-    $('primary-portal').hidden = !(hasPrimary && primaryNeedsLogin);
     // 状态点只画"确定的事实"：不知道就整个不画（删掉属性，样式表因此隐藏它），
     // 不许把"不知道"画成"正常"。
     const dotState = !hasPrimary ? 'off'
       : primaryNeedsLogin ? 'warn'
         : primaryLink && primaryLink.validated === true ? 'ok' : '';
-    if (dotState) $('primary-dot').dataset.state = dotState;
-    else delete $('primary-dot').dataset.state;
-    // 主网一句话状态（只复用契约字段；同样不把"不知道"写成"已验证"）。
-    const meta = $('primary-meta');
-    const metaText = !hasPrimary ? '未连接主网络 · 先在系统 Wi-Fi 设置里连上'
-      : primaryNeedsLogin ? '已连接，需要网页认证才能上网'
-        : primaryLink && primaryLink.validated === true ? '已验证，可以正常上网'
-          : '已连接 · 验证状态未知';
-    meta.textContent = metaText;
-    if (dotState) meta.dataset.state = dotState;
-    else delete meta.dataset.state;
-    $('ext-title').textContent = '扩展 WLAN（' + bandNames[extBand] + '）';
+    const heroSig = [hasPrimary, hasPrimary ? status.primary : '', hasPrimary ? status.primaryBand : '',
+      primaryNeedsLogin, dotState, primaryLink ? primaryLink.validated : null, extBand].join('\u001f');
+    if (heroSig !== heroRenderSig) {
+      heroRenderSig = heroSig;
+      $('primary-ssid').textContent = hasPrimary ? status.primary : '未连接';
+      $('primary-ssid').dataset.state = hasPrimary ? 'on' : 'off';
+      const primaryChip = $('primary-chip');
+      primaryChip.hidden = !hasPrimary;
+      if (hasPrimary) primaryChip.textContent = bandShort[String(status.primaryBand)];
+      $('primary-portal').hidden = !(hasPrimary && primaryNeedsLogin);
+      if (dotState) $('primary-dot').dataset.state = dotState;
+      else delete $('primary-dot').dataset.state;
+      // 主网一句话状态（只复用契约字段；同样不把"不知道"写成"已验证"）。
+      const meta = $('primary-meta');
+      const metaText = !hasPrimary ? '未连接主网络 · 先在系统 Wi-Fi 设置里连上'
+        : primaryNeedsLogin ? '已连接，需要网页认证才能上网'
+          : primaryLink && primaryLink.validated === true ? '已验证，可以正常上网'
+            : '已连接 · 验证状态未知';
+      meta.textContent = metaText;
+      if (dotState) meta.dataset.state = dotState;
+      else delete meta.dataset.state;
+      $('ext-title').textContent = '扩展 WLAN（' + bandNames[extBand] + '）';
+    }
 
     const list = $('list');
     // 只列一个频段：主网占了 5 GHz 就只列 2.4 GHz，反之亦然。
@@ -1239,6 +1257,7 @@
     const existing = Array.from(list.children);
     const wanted = [];
     let refocusKey = '';
+    let rowsChanged = false;
     for (const net of group) {
       const link = linkFor(net);
       // 名字避开全局的 pending（那是密码面板的待处理网络）。
@@ -1288,6 +1307,7 @@
         if (oldItem) oldItem.remove();
         entry = { sig, item, pick };
         rowCache.set(key, entry);
+        rowsChanged = true;
         if (hadFocus) refocusKey = key;
       }
       // 点击委托在触发时读这些当前值：复用行不会拿着上一轮的闭包状态。
@@ -1300,10 +1320,14 @@
     }
     const wantedKeys = new Set(group.map((net) => rowKey(net)));
     for (const [key, entry] of rowCache) {
-      if (!wantedKeys.has(key)) { entry.item.remove(); rowCache.delete(key); }
+      if (!wantedKeys.has(key)) { entry.item.remove(); rowCache.delete(key); rowsChanged = true; }
     }
     const sameOrder = existing.length === wanted.length && wanted.every((node, i) => node === existing[i]);
-    if (!sameOrder) for (const node of wanted) list.append(node);
+    if (!sameOrder) {
+      for (const node of wanted) list.append(node);
+      rowsChanged = true;
+    }
+    if (rowsChanged) controlsEpoch += 1;
     if (refocusKey && rowCache.has(refocusKey)) rowCache.get(refocusKey).pick.focus({ preventScroll: true });
     // 「重输密码」只在"已保存但这次没连上"时出现，并且指名道姓是哪一条。
     const retype = retypeTarget();
