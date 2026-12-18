@@ -49,6 +49,7 @@
   let status = {};
   let rows = [];
   let scanned = false;
+  let scanFailed = false;
   let scanTs = 0;
   let scanning = false;
   let pending = null;
@@ -56,7 +57,8 @@
   let lastPortalTs = 0;
   let portalOwner = 'system';
   /** 列表增量渲染：key（ssid|band|bssid）→ 已建好的行节点与上次行签名。
-   *  每 2 秒巡检刷新时，没有变化的行不重建 DOM，滚动位置、焦点、读屏焦点都保住。 */
+   *  面板没有定时轮询，刷新来自扫描返回 / 用户操作后的 render；同一套复用照样生效：
+   *  没有变化的行不重建 DOM，滚动位置、焦点、读屏焦点都保住。 */
   const rowCache = new Map();
 
   const errorMessages = new Map([
@@ -482,7 +484,7 @@
       path.setAttribute('d', d);
       path.setAttribute('fill', 'none');
       path.setAttribute('stroke', 'currentColor');
-      path.setAttribute('stroke-width', '1.8');
+      path.setAttribute('stroke-width', '1.7');
       path.setAttribute('stroke-linecap', 'round');
       svg.append(path);
     }
@@ -546,9 +548,14 @@
     // 不能把用户刚敲的字清掉——渲染不该抢用户正在做的事。
     if (pending && !group.some((net) => rowKey(net) === rowKey(pending.net))) closePassword();
 
-    $('empty').hidden = group.length > 0;
-    $('empty').textContent = scanning ? '正在扫描附近 Wi-Fi…'
-      : !scanned ? '尚未扫描'
+    // 首屏骨架只在"还没读到任何扫描结果、也没失败"时出现；读到或失败就撤掉，
+    // 之后不再回来——骨架是加载占位，不是空态。
+    const skeleton = !scanned && !scanFailed;
+    $('list-skeleton').hidden = !skeleton;
+    document.body.dataset.skeleton = skeleton ? '1' : '0';
+    $('empty').hidden = group.length > 0 || skeleton;
+    $('empty-text').textContent = scanning ? '正在扫描附近 Wi-Fi…'
+      : !scanned ? (scanFailed ? '暂时读不到附近的网络，点右上角“刷新”重试。' : '尚未扫描')
         : hasPrimary ? '这一频段暂时没扫到网络，点右上角“刷新”再试。'
           : '请先在系统 Wi-Fi 设置里连上主网络。';
     const hint = $('hint');
@@ -594,6 +601,9 @@
         const pick = button('', available ? 'select' : 'unavailable');
         pick.className = 'network';
         pick.dataset.key = key;
+        // 选中态（底色 + 内高光）只给"已联网"的那一行：已连接但待登录的行配的是橙色提示，
+        // 给它铺绿底会把两种语义搅在一起。verified 依赖的三个量都在 sig 里，变了就重建。
+        pick.dataset.current = connected && !portal && link?.validated === true ? '1' : '0';
         const body = text('div', '');
         body.className = 'net-body';
         body.append(text('bdi', net.ssid || '隐藏网络'));
@@ -727,8 +737,12 @@
     // 等待必须长于后端的一轮试探，并留足一轮快速重试，
     // 否则会在后端还没认输时就先报"超时"。
     const deadline = startedAt + 34000;
-    for (let i = 0; i < 20 && Date.now() < deadline; i += 1) {
-      if (i) await new Promise((resolve) => setTimeout(resolve, 1800));
+    // 轮询间隔就是"建好了却还没告诉你"的时长；每次 status 只读本地文件（~35ms 快路径），
+    // 调密到 1 秒不会堆请求。轮数必须让覆盖总时长 ≥ deadline，否则会先于上限自己退出。
+    const pollMs = 1000;
+    const maxPolls = 36;
+    for (let i = 0; i < maxPolls && Date.now() < deadline; i += 1) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, pollMs));
       if (document.visibilityState === 'hidden') return;
       try { renderStatus(await request('status', [], 4000)); }
       catch (_) { continue; }
@@ -799,6 +813,11 @@
     try {
       readScan(await request('scan', fresh ? ['fresh'] : []));
       ready = true;
+      scanFailed = false;
+    } catch (error) {
+      // 记下"读失败过"：否则首屏骨架会一直挂着，用户看不到空态和原因。
+      scanFailed = true;
+      throw error;
     } finally {
       scanning = false;
       render();
@@ -841,6 +860,15 @@
     if (!busy) feedback(scanResult());
   }
 
+  /** 读不到扫描数据（没桥接 / 状态都取不到）时把首屏骨架换成普通空态：
+   *  骨架只在"马上要出结果"时占位，连接失败还挂着就是在骗人。 */
+  function showNoSkeleton() {
+    $('list-skeleton').hidden = true;
+    document.body.dataset.skeleton = '0';
+    $('empty').hidden = false;
+    $('empty-text').textContent = '尚未扫描';
+  }
+
   /** 开屏分两段：先把"已经在连的"画出来，再去扫附近的网络。
    *  两者代价完全不同——状态读本地文件极快，扫描要等系统数秒；
    *  串在一条线上会让开屏先空白几秒、所有东西一起蹦出来。 */
@@ -851,6 +879,7 @@
       renderStatus(data);
       render();
     } catch (error) {
+      showNoSkeleton();
       badge('未连接设备', 'error');
       feedback(error.message, true);
       return;
@@ -997,6 +1026,7 @@
   window.addEventListener('pagehide', () => closePassword());
   if (hasBridge) boot();
   else {
+    showNoSkeleton();
     badge('未连接设备', 'error');
     feedback('未检测到 KernelSU 桥接。请从管理器的模块页面打开本面板。');
   }

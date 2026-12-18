@@ -469,7 +469,9 @@ public final class DualWifiDaemon {
   }
 
   private static void sampleStatus() {
-    readPrimary();
+    // 主网刚在 cycle() 开头读过（同一轮，间隔毫秒级）。这里不再读第二次：
+    // 每读一次就是一轮 getAllNetworks + 反射，纯属重复 binder。只有 sampleStatus 被
+    // cycle() 调用这一条路径，所以"读过"是这里的入口保证。
     Network link = secondary.get();
     // cycle() 只在 secondary != null 时调这里；真的为空就直接退出，不要写状态。
     // 副链为空的原因（扫到什么、差多少 dB、是不是未保存）只有 ensureTarget 知道，
@@ -1986,6 +1988,11 @@ public final class DualWifiDaemon {
     return nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
   }
 
+  /** 门户巡检周期：无人操作时也在跑的常态心跳。常规定时器（tick）20 秒一轮、亮屏广播、
+   *  失败重扫都是额外的触发；这一条决定了空转时的唤醒频率。不许为了让某项操作快一点点
+   *  就把它调密——操作响应有各自的即时路径。 */
+  private static final long CHECK_PORTAL_MS = 2000L;
+
   private static final Runnable checkPortal = new Runnable() {
     @Override public void run() {
       try {
@@ -2035,7 +2042,7 @@ public final class DualWifiDaemon {
       } catch (Throwable t) { log("portal check failed: " + t.getClass().getSimpleName()); }
       // 巡检周期不宜过短：每轮要读偏好、跑 getAllNetworks + 反射，过密只是拿系统服务
       // 换取几乎无感的响应速度。
-      finally { handler.postDelayed(this, 2000); }
+      finally { handler.postDelayed(this, CHECK_PORTAL_MS); }
     }
   };
 
@@ -2072,15 +2079,35 @@ public final class DualWifiDaemon {
     return true;
   }
 
+  /** 门户归属文件的读取缓存：巡检每 2 秒跑一次，这个文件通常几小时不变。
+   *  只认 (存在, 长度, mtime) 三元组，没变就不读盘、不建字符串；变了立刻重读。
+   *  WebUiCli 写它是原子替换（tmp → rename），mtime 一定前进，不会漏读。
+   *  mtime 被文件系统截到毫秒级，但这是人手点的操作，两次写之间至少隔一次 JVM 启动（~1s）。 */
+  private static boolean portalOwnerSeen = false;
+  private static long portalOwnerLen = -1L, portalOwnerMtime = -1L;
+
   private static void refreshPortalOwner() {
     try {
-      String s = PORTAL_OWNER_FILE.isFile()
+      boolean exists = PORTAL_OWNER_FILE.isFile();
+      long len = exists ? PORTAL_OWNER_FILE.length() : -1L;
+      long mtime = exists ? PORTAL_OWNER_FILE.lastModified() : -1L;
+      if (exists == portalOwnerSeen && len == portalOwnerLen && mtime == portalOwnerMtime) return;
+      portalOwnerSeen = exists;
+      portalOwnerLen = len;
+      portalOwnerMtime = mtime;
+      String s = exists
           ? new String(Files.readAllBytes(PORTAL_OWNER_FILE.toPath()), StandardCharsets.UTF_8).trim()
           : "";
       String owner = "module".equals(s) ? "module" : "system";
       if (!owner.equals(portalOwner)) log("portal owner → " + owner);
       portalOwner = owner;
-    } catch (Exception e) { portalOwner = "system"; }
+    } catch (Exception e) {
+      // 读坏了把缓存清掉，下一轮重试；不能把"读失败"缓存成"没变"。
+      portalOwnerSeen = false;
+      portalOwnerLen = -1L;
+      portalOwnerMtime = -1L;
+      portalOwner = "system";
+    }
   }
 
   /** 把"门户归属"落到系统路由上（开机时应用一次；面板切换由 WebUiCli 当场应用）。
@@ -2358,10 +2385,22 @@ public final class DualWifiDaemon {
     }
   }
 
+  /** preferences.json 的读取缓存：巡检每 2 秒调一次，文件只有用户点选时才变。
+   *  按 (存在, 长度, mtime) 判，没变就不再读盘、不再解析 JSON、不再分配 Preference。 */
+  private static boolean prefSeen = false;
+  private static long prefLen = -1L, prefMtime = -1L;
+
   private static boolean readPreferences() {
     try {
       File file = new File(STATE_DIR, "preferences.json");
-      JSONObject json = file.isFile()
+      boolean exists = file.isFile();
+      long len = exists ? file.length() : -1L;
+      long mtime = exists ? file.lastModified() : -1L;
+      if (exists == prefSeen && len == prefLen && mtime == prefMtime) return false;
+      prefSeen = exists;
+      prefLen = len;
+      prefMtime = mtime;
+      JSONObject json = exists
           ? new JSONObject(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8))
           : new JSONObject();
       Preference second = Preference.from(json.optJSONObject("secondary"));
@@ -2369,6 +2408,10 @@ public final class DualWifiDaemon {
       secondPref = second;
       return changed;
     } catch (Exception e) {
+      // 读坏了不能把坏状态记进缓存：下一轮必须重读，否则用户改了目标也永远看不见。
+      prefSeen = false;
+      prefLen = -1L;
+      prefMtime = -1L;
       log("preferences unavailable: " + e.getClass().getSimpleName());
       return false;
     }

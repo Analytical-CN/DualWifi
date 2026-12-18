@@ -372,6 +372,18 @@ public final class WebUiCli {
     return newest;
   }
 
+  /** 等扫描回填的采样步进：系统回填通常 1~3 秒，步进越粗，命中的那一刻就越晚被看见。
+   *  只影响"多快发现已回填"，不改总等待上限（上限是 SCAN_WAIT_MS，下面按 deadline 判）。 */
+  private static final long SCAN_POLL_MS = 150L;
+
+  /** 重扫采样的间隔与轮数：总窗口（轮数 × 间隔）必须保持在 ~3.2 秒附近，不能因为调密
+   *  采样而缩短窗口——窗口缩了，回填慢的那次扫描就永远等不到。7×450 改 16×200 是把
+   *  同样的窗口切细，命中延迟最多从 450ms 降到 200ms。 */
+  private static final long RESCAN_STEP_MS = 200L;
+  private static final int RESCAN_ROUNDS = 16;
+  /** 第几轮之后才放宽到"同 SSID 兄弟接入点"：按时间换算（≈1.4 秒），别按轮数照抄旧值。 */
+  private static final int RESCAN_SIBLING_FROM = 7;
+
   private static JSONObject scan() throws Exception {
     JSONObject stat = daemonRunning() ? readJson(STATUS) : null;
     // phase 是契约字段名；state 只在 v1.12 的旧快照里才有，一并认。
@@ -385,7 +397,7 @@ public final class WebUiCli {
       long deadline = android.os.SystemClock.elapsedRealtime() + SCAN_WAIT_MS;
       while (android.os.SystemClock.elapsedRealtime() < deadline) {
         if (newestStamp(wifi) > before) break;
-        Thread.sleep(400L);
+        Thread.sleep(SCAN_POLL_MS);
       }
     }
     JSONObject out = new JSONObject().put("ok", true).put("networks", scanNetworks())
@@ -467,9 +479,9 @@ public final class WebUiCli {
    *  放宽仅限"找哪台 AP"，SSID 不同绝不顶替。 */
   private static ScanResult rescanAp(WifiManager wifi, Target t) {
     try { wifi.startScan(); } catch (Exception ignored) { }
-    for (int i = 0; i < 7; i++) {
-      try { Thread.sleep(450); } catch (InterruptedException e) { return null; }
-      ScanResult hit = findAp(wifi, t, i >= 3);
+    for (int i = 0; i < RESCAN_ROUNDS; i++) {
+      try { Thread.sleep(RESCAN_STEP_MS); } catch (InterruptedException e) { return null; }
+      ScanResult hit = findAp(wifi, t, i >= RESCAN_SIBLING_FROM);
       if (hit != null) return hit;
     }
     return null;

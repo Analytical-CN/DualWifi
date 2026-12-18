@@ -76,6 +76,13 @@ test('等待窗口必须长于后端超时，否则前端先判死', () => {
   assert.ok(frontend > backend,
     `前端等待窗口 ${frontend}ms 必须长于后端超时 ${backend}ms，否则后端还没认输前端先报死了`);
   assert.match(confirm, /sawPending/);
+  // 轮询覆盖时间必须 ≥ 等待上限，否则循环次数先用完、明明还没到上限就先判死。
+  const pollMs = Number((confirm.match(/const pollMs = (\d+);/) || [])[1]);
+  const maxPolls = Number((confirm.match(/const maxPolls = (\d+);/) || [])[1]);
+  assert.ok(pollMs > 0 && maxPolls > 0, '轮询间隔与轮数必须是具名常量');
+  assert.ok(pollMs * maxPolls >= frontend,
+    `轮询覆盖 ${pollMs}×${maxPolls}ms 必须不短于前端上限 ${frontend}ms`);
+  assert.ok(pollMs <= 1500, '状态轮询不该慢于 1.5 秒：建好了却晚告诉用户');
   assert.ok(!confirm.includes('尚未检测到所选 BSSID'),
     '旧文案把"系统还没回话"说成"检测不到 BSSID"，与列表里的网络同时存在时显得自相矛盾');
 });
@@ -1022,13 +1029,29 @@ test('点连接时接入点不在扫描缓存里，模块必须自己重扫，�
     cli.indexOf('private static JSONObject apply()'));
   assert.match(body, /findAp\(wifi, target, false\)/, '先按快照里的接入点精确找');
   assert.match(body, /rescanAp\(wifi, target\)/, '找不到必须主动重扫再找');
-  assert.match(cli, /findAp\(wifi, t, i >= 3\)/, '重扫时先认原接入点，之后接受同 SSID 兄弟');
+  assert.match(cli, /findAp\(wifi, t, i >= RESCAN_SIBLING_FROM\)/, '重扫时先认原接入点，之后接受同 SSID 兄弟');
+  // 采样步进可以调密（更早命中），但总等待窗口不能跟着缩水：窗口缩了，回填慢的那次扫描就等不到。
+  const step = Number((cli.match(/RESCAN_STEP_MS\s*=\s*(\d+)L/) || [])[1]);
+  const rounds = Number((cli.match(/RESCAN_ROUNDS\s*=\s*(\d+)/) || [])[1]);
+  assert.ok(step > 0 && rounds > 0, '重扫步进与轮数必须是数字常量');
+  assert.ok(step * rounds >= 3000, `重扫总窗口不得小于 3 秒（现 ${step}×${rounds}）`);
+  assert.ok(step <= 250, '重扫采样步进不该比 250ms 更粗，否则命中延迟白等');
+  const siblingFrom = Number((cli.match(/RESCAN_SIBLING_FROM\s*=\s*(\d+)/) || [])[1]);
+  assert.ok(siblingFrom * step >= 1000, '放宽到兄弟接入点不得早于扫描 1 秒');
   assert.match(cli, /wifi\.startScan\(\)/, '重扫要真的发 startScan');
   // 放宽只针对"找哪台 AP"，SSID 必须仍然一致——不同 SSID 绝不能互相顶替。
   const find = cli.slice(cli.indexOf('private static ScanResult findAp'),
     cli.indexOf('private static ScanResult rescanAp'));
   assert.match(find, /if \(!t\.ssid\.equals\(ap\.SSID\)\) continue;/, 'SSID 不符必须跳过');
   assert.match(app, /access point not found; rescan/, '这个错误码必须有中文说明');
+});
+
+test('刷新扫描的等待循环只改采样步进，不许改掉总上限', () => {
+  const body = cli.slice(cli.indexOf('private static JSONObject scan()'), cli.indexOf('private static void writeCache'));
+  assert.match(body, /SCAN_WAIT_MS/, '等待上限仍由 SCAN_WAIT_MS 决定，且按 deadline 判');
+  assert.match(body, /Thread\.sleep\(SCAN_POLL_MS\)/, '轮询等待必须走具名步进常量');
+  const step = Number((cli.match(/SCAN_POLL_MS\s*=\s*(\d+)L/) || [])[1]);
+  assert.ok(step > 0 && step <= 250, `扫描回填轮询步进应在 1~250ms（现 ${step}）`);
 });
 
 // ---------------------------------------------------------------------------
@@ -1492,4 +1515,175 @@ test('扫描缓存为空时用候选池兜底发单，扫描坏了也能继续�
   assert.match(fn, /bssidHardCooling\(s\.bssid\)/);
   assert.match(fn, /MIN_RSSI - 10 : MIN_RSSI/);
   assert.match(fn, /POOL_TTL_MS/);
+});
+
+test('面板美化与渲染基线：细滚动条、骨架首屏、空态图标、合成友好动效、无整屏模糊', () => {
+  const js = fs.readFileSync(path.join(root, 'webroot/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'webroot/style.css'), 'utf8');
+  const page = fs.readFileSync(path.join(root, 'webroot/index.html'), 'utf8');
+
+  // 细滚动条（设置浮层是唯一滚动容器）
+  assert.match(css, /::-webkit-scrollbar \{ width: 4px; height: 4px; \}/, '要有自定义细滚动条');
+  assert.match(css, /::-webkit-scrollbar-thumb \{ background: var\(--soft-2\); border-radius: var\(--r-pill\); \}/);
+
+  // 骨架屏：只在首屏扫描结果未到且未失败时出现，读到/失败就撤，绝不常驻
+  assert.match(page, /id="list-skeleton"[^>]*aria-hidden="true"/, '骨架是纯装饰，必须 aria-hidden');
+  assert.match(js, /const skeleton = !scanned && !scanFailed;/, '骨架条件必须是"没扫到且没失败"');
+  assert.match(js, /\$\('list-skeleton'\)\.hidden = !skeleton;/, '骨架必须由脚本撤掉');
+  assert.match(js, /\$\('empty'\)\.hidden = group\.length > 0 \|\| skeleton;/, '骨架显示时不许叠空态文案');
+  assert.match(js, /scanFailed = true;[\s\S]{0,80}throw error;/, '扫描失败要记账，否则骨架常驻');
+  // 骨架扫光只动 transform（合成器友好），reduced-motion 下停
+  assert.match(css, /@keyframes shimmer \{ to \{ transform: translateX\(100%\); \} \}/);
+  assert.match(css, /\.skeleton \.bone::after \{ animation: none; display: none; \}/, '减少动效时骨架扫光要停');
+  assert.match(css, /body\[data-skeleton="1"\] \.loading-bar \{ display: none; \}/, '骨架出现时不叠进度条');
+
+  // 图标体系：内联 SVG、24 网格、统一 1.7 线宽（HTML 与脚本生成的列表图标都算）
+  const widths = new Set([
+    ...[...page.matchAll(/stroke-width="([0-9.]+)"/g)].map((m) => m[1]),
+    ...[...js.matchAll(/setAttribute\('stroke-width', '([0-9.]+)'\)/g)].map((m) => m[1])
+  ]);
+  assert.deepEqual([...widths], ['1.7'], '所有内联图标必须同一线宽 1.7');
+  assert.ok(!/viewBox="(?!0 0 24 24)/.test(page), '图标统一 24 网格');
+
+  // 空态：图标 + 文案分开放（textContent 只改 #empty-text，不能把图标抹掉）
+  assert.match(page, /<div id="empty" class="empty"/, '空态要有容器装图标');
+  assert.match(page, /<p id="empty-text">/, '空态文案要有独立节点');
+  assert.match(js, /\$\('empty-text'\)\.textContent = scanning/, '脚本只写 #empty-text');
+  assert.ok(!/\$\('empty'\)\.textContent/.test(js), '不许再对 #empty 整体 textContent（会抹掉图标）');
+
+  // 性能：整屏遮罩不再做背景模糊；行近似虚拟化；焦点环不吃元素圆角
+  assert.ok(!/backdrop-filter/.test(css), '整屏背景模糊已删');
+  assert.match(css, /content-visibility: auto;/, '列表行屏外跳过渲染');
+  assert.match(css, /contain-intrinsic-size: auto 56px;/, '记住真实行高，避免滚动条跳动');
+  assert.ok(!/:focus-visible \{ outline: 2px solid var\(--accent\); outline-offset: 2px; border-radius/.test(css),
+    '焦点环不能覆盖元素自身圆角');
+
+  // 状态反馈：已联网行选中态、禁用按钮去强调色
+  assert.match(js, /pick\.dataset\.current = connected && !portal && link\?\.validated === true \? '1' : '0';/,
+    '已联网行要有选中态，且只认已验证');
+  assert.match(css, /\.network\[data-current="1"\] \{ background: var\(--ok-soft\)/, '选中态用底色表达');
+  assert.match(css, /\.link-btn:disabled \{ color: var\(--secondary\)/, '禁用按钮要灰掉，不保留强调色');
+
+  // 触屏热区：视觉尺寸不变，用不可见扩边补到 ≥44px
+  assert.match(css, /\.icon-btn::after, \.link-btn::after, \.dialog-actions button::after \{[\s\S]{0,60}inset: -4px;/,
+    '触屏下缺的几像素要用伪元素扩边补齐');
+});
+
+test('设计令牌闭环：字号/圆角/时长只引用变量；默认档色板 AA 4.5:1；整卡不再裁剪', () => {
+  const css = fs.readFileSync(path.join(root, 'webroot/style.css'), 'utf8');
+  const noComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // 字号：组件里不许再有裸 px（必须全部走 --fs-*）
+  const rawFont = [...noComments.matchAll(/font-size:\s*([^;]+);/g)]
+    .filter((m) => !/^var\(--fs-[a-z0-9-]+\)$/.test(m[1].trim()));
+  assert.deepEqual(rawFont.map((m) => m[0]), [], 'font-size 必须全部走 --fs-* 令牌');
+
+  // 圆角：只许 --r-* 或 50%（圆点几何），不许再写裸 px（13/14/2px 这种散值全清）
+  const rawRadius = [...noComments.matchAll(/border-radius:\s*([^;]+);/g)]
+    .filter((m) => m[1].trim().split(/\s+/).some((part) => !/^var\(--r-[a-z]+\)$/.test(part) && part !== '0' && part !== '50%'));
+  assert.deepEqual(rawRadius.map((m) => m[0]), [], 'border-radius 只许 --r-* 令牌、0 或 50%（圆点）');
+
+  // 动效：transition 时长必须走 --dur-*；入场/淡入动画走令牌（呼吸/扫描/扫光是循环节奏，不算过渡）
+  const rawDur = [...noComments.matchAll(/transition:\s*([^;]+);/g)].filter((m) => /\d+(\.\d+)?m?s/.test(m[1]));
+  assert.deepEqual(rawDur.map((m) => m[0]), [], 'transition 时长必须走 --dur-* 令牌');
+  for (const name of ['rise', 'fade', 'sheet-up']) {
+    const m = noComments.match(new RegExp(`animation: ${name} ([^;]+);`));
+    assert.ok(m, `缺少 ${name} 动画声明`);
+    assert.ok(!/\d/.test(m[1]), `${name} 的时长/缓动必须走令牌，不能写裸值`);
+  }
+
+  // 卡片不再整卡裁剪：mask 只留给主网卡右上角那枚装饰光斑
+  assert.ok(!/\.card \{[^}]*overflow: hidden/.test(noComments), '列表卡不许整卡 overflow: hidden');
+  assert.match(noComments, /\.hero \{[^}]*overflow: hidden/, '主网卡保留圆角裁剪装饰光斑');
+
+  // 色板对比度：默认档（不是 high contrast 模式）就要达到 WCAG AA 4.5:1
+  const block = (re) => {
+    const m = noComments.match(re);
+    assert.ok(m, '找不到令牌块 ' + re);
+    return m[1];
+  };
+  const lightBlock = block(/\n:root \{([\s\S]*?)\n\}/);
+  const darkBlock = block(/@media \(prefers-color-scheme: dark\) \{\s*:root \{([\s\S]*?)\s*\}\s*\}/);
+  const toMap = (text) => new Map([...text.matchAll(/(--[a-z0-9-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+  const parse = (value) => {
+    const hex = value.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (hex) {
+      let h = hex[1];
+      if (h.length === 3) h = h.split('').map((c) => c + c).join('');
+      return { rgb: [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16)), a: 1 };
+    }
+    const fn = value.match(/^rgba?\(([^)]+)\)$/i);
+    assert.ok(fn, '无法解析颜色 ' + value);
+    const parts = fn[1].split(',').map((s) => Number(s.trim()));
+    return { rgb: parts.slice(0, 3), a: parts.length > 3 ? parts[3] : 1 };
+  };
+  const over = (fg, bgRgb) => fg.a >= 1 ? fg.rgb : fg.rgb.map((c, i) => Math.round(c * fg.a + bgRgb[i] * (1 - fg.a)));
+  const lum = (c) => {
+    const v = c.map((x) => x / 255).map((x) => x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4));
+    return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+  };
+  const ratio = (a, b) => {
+    const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p);
+    return (x + 0.05) / (y + 0.05);
+  };
+  const AA = 4.5;
+  const hcLight = toMap(block(/@media \(prefers-contrast: more\) \{\n  :root \{([\s\S]*?)\n  \}\n\}/));
+  const hcDark = toMap(block(/@media \(prefers-contrast: more\) and \(prefers-color-scheme: dark\) \{\n  :root \{([\s\S]*?)\n  \}\n\}/));
+  const merge = (a, b) => new Map([...a, ...b]);
+  const cases = [
+    ['light', toMap(lightBlock)],
+    ['dark', toMap(darkBlock)],
+    ['light-hc', merge(toMap(lightBlock), hcLight)],
+    ['dark-hc', merge(toMap(darkBlock), hcDark)]
+  ];
+  for (const [name, map] of cases) {
+    const T = (k) => parse(map.get(k));
+    const bg = T('--bg').rgb;
+    const card = T('--card').rgb;
+    const on = (token, base, under) => over(T(token), under ? over(T(under), base) : base);
+    const surfaces = [bg, card];
+    const checks = [
+      ['--secondary', surfaces, null],
+      ['--secondary', surfaces, '--soft'],
+      ['--accent', surfaces, null],
+      ['--accent', surfaces, '--soft'],
+      ['--accent', surfaces, '--accent-soft'],
+      ['--ok', surfaces, null],
+      ['--ok', surfaces, '--ok-soft'],
+      ['--warn', surfaces, null],
+      ['--danger', surfaces, null],
+      ['--danger', surfaces, '--danger-soft']
+    ];
+    for (const [token, bases, under] of checks) {
+      for (const base of bases) {
+        const r = ratio(on(token, base, under), under ? over(T(under), base) : base);
+        assert.ok(r >= AA, `${name} ${token}${under ? ' on ' + under : ''} 对比度 ${r.toFixed(2)} < ${AA}`);
+      }
+    }
+    const btn = ratio(T('--on-accent').rgb, T('--accent').rgb);
+    assert.ok(btn >= AA, `${name} --on-accent 在 --accent 上对比度 ${btn.toFixed(2)} < ${AA}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 空转开销护栏：没人操作时守护还在跑的东西，必须是有上限、不重复的。
+// ---------------------------------------------------------------------------
+test('常态巡检不许变密，且每轮的文件读取要走缓存', () => {
+  const cp = daemon.slice(daemon.indexOf('private static final Runnable checkPortal'),
+    daemon.indexOf('private static boolean portalSelectionMatches'));
+  assert.match(cp, /handler\.postDelayed\(this, CHECK_PORTAL_MS\)/, '巡检周期必须用具名常量');
+  const ms = Number((daemon.match(/CHECK_PORTAL_MS\s*=\s*(\d+)L/) || [])[1]);
+  assert.ok(ms >= 2000, `巡检周期不得短于 2 秒（现 ${ms}ms）：这是空转时的唤醒频率`);
+  // 两个每轮都要读的文件（偏好、门户归属）必须按 (存在, 长度, mtime) 缓存，没变不读盘不解析。
+  for (const fn of ['refreshPortalOwner', 'readPreferences']) {
+    const start = daemon.indexOf(`private static ${fn === 'readPreferences' ? 'boolean' : 'void'} ${fn}()`);
+    assert.ok(start > 0, `找不到 ${fn}()`);
+    const body = daemon.slice(start, start + 1600);
+    assert.match(body, /lastModified\(\)/, `${fn} 必须按 mtime 判断文件是否变化`);
+    assert.match(body, /==\s*[a-zA-Z]*Mtime/, `${fn} 内容没变时不得重读`);
+  }
+  // 同一轮里不许把主网读两遍（cycle 开头读过，sampleStatus 又读一次＝一轮两次 getAllNetworks）。
+  const sample = daemon.slice(daemon.indexOf('private static void sampleStatus()'),
+    daemon.indexOf('private static void ensureTarget()'));
+  assert.ok(!/readPrimary\(\)/.test(sample), 'sampleStatus 不得重复 readPrimary');
 });
