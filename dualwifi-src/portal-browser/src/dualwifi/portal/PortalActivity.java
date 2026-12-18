@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -124,6 +125,11 @@ public final class PortalActivity extends Activity {
 
   @Override protected void onCreate(Bundle state) {
     super.onCreate(state);
+    // 常驻状态通知的前台服务：用当前前台身份启动（允许），此后通知由系统持有、滑不掉。
+    // 守护从 root 拉起 app 进程会被 vivo 自启管理拦（实测 ZuiAutoRunManager），这里由 app
+    // 自己在前台启动不受限；失败不影响门户本身。
+    try { startForegroundService(new Intent(this, StatusService.class)); }
+    catch (Throwable ignore) { }
     vault = new VaultStore(this);
     silent = getIntent() != null && getIntent().getBooleanExtra("silent", false);
     if (state != null) {

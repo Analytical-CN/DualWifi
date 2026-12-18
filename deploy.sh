@@ -42,15 +42,16 @@ for arg in "$@"; do
 done
 
 # 要同步的文件清单。webui.sh 必须在内：它是面板所有命令的入口，改了不推等于没改。
-# 刻意逐个列出文件而不整目录递归：根目录的 config.sh / module.prop 等改动要重新打包
-# 安装才生效，不该被一次日常部署冲掉。
-set -- dualwifi-src/webroot/index.html dualwifi-src/webroot/style.css dualwifi-src/webroot/app.js webui.sh service.sh
+# 刻意逐个列出文件而不整目录递归：config.sh 用户可改，一次日常部署不冲掉它。
+# module.prop 必须在清单里：面板/管理器显示的版本号读的就是这份文件，不同步会出现
+# "面板已新、管理器还显示旧版本"的困惑。它覆盖后立即生效（无需重装模块）。
+set -- dualwifi-src/webroot/index.html dualwifi-src/webroot/style.css dualwifi-src/webroot/app.js webui.sh service.sh module.prop
 [ "$WITH_DEX" = 1 ] && set -- "$@" files/dualwifi.dex
 
 # 每个文件落到模块里的哪个目录。
 target_of() {
   case $1 in
-    webui.sh|service.sh) echo "$MODDIR" ;;
+    webui.sh|service.sh|module.prop) echo "$MODDIR" ;;
     dualwifi.dex) echo "$MODDIR/files" ;;
     *) echo "$MODDIR/webroot" ;;
   esac
@@ -75,7 +76,7 @@ adb_ shell "su -c '
   for f in $TMP/*; do
     b=\$(basename \$f)
     case \$b in
-      webui.sh|service.sh) d=$MODDIR ;;
+      webui.sh|service.sh|module.prop) d=$MODDIR ;;
       dualwifi.dex) d=$MODDIR/files ;;
       *) d=$MODDIR/webroot ;;
     esac
@@ -85,6 +86,7 @@ adb_ shell "su -c '
     chcon u:object_r:system_file:s0 \$d/\$b
   done
   rm -rf $TMP
+  rm -f $MODDIR/webroot/module.prop
 '" >/dev/null
 
 # 自证：本地与设备 md5 必须一一对上，对不上就报错退出。

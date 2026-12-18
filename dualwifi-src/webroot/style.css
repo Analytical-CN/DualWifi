@@ -155,6 +155,13 @@ h1, h2, p { margin: 0; }
 .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .titles { min-width: 0; }
 h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
+/* 版本号跟在标题后：小号沉色（信息辅助而不是第二标题），等宽数字不跳动。 */
+.version {
+  display: inline-block; margin-left: 8px; vertical-align: baseline;
+  font-size: var(--fs-sm); font-weight: 500; letter-spacing: 0;
+  color: var(--secondary); font-variant-numeric: tabular-nums;
+}
+.version:empty { display: none; }
 .lead { font-size: var(--fs-xs); color: var(--secondary); margin-top: 6px; }
 .badge {
   flex: none; display: inline-flex; align-items: center; gap: 6px;

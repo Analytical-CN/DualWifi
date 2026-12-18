@@ -362,6 +362,10 @@
       throw new Error('面板与模块版本不一致（状态结构 v' + (data.schema || '?') + '），请重新安装模块后再打开面板。');
     }
     ready = true;
+    // 版本号来自 status 的 version（守护/CLI 从 module.prop 读），页面不写死版本。
+    if (typeof data.version === 'string' && /^v[0-9A-Za-z._-]{1,31}$/.test(data.version)) {
+      $('version').textContent = data.version;
+    }
     // A fresh status snapshot supersedes connected/portal flags from an older scan.
     rows.forEach((row) => { row.connected = false; row.portal = false; row.role = ''; });
     const primary = readLink(raw, 'primary');
@@ -885,8 +889,9 @@
       if (!busy) feedback(scanResult());
       return;
     }
-    try { await refreshScan(true); } catch (_) { return; }
-    if (!busy) feedback(scanResult());
+    // 缓存已经上屏（旧表/空表）。真扫描（系统回填实测 ~2.7 秒）放后台补，不再 await——
+    // 首屏不再为等一次系统扫描卡住；到了就靠签名复用只更新变化的行，progress 条照常转。
+    refreshScan(true).then(() => { if (!busy) feedback(scanResult()); }).catch(() => {});
   }
 
   /** 读不到扫描数据（没桥接 / 状态都取不到）时把首屏骨架换成普通空态：

@@ -122,7 +122,25 @@ public final class WebUiCli {
     // 门户归属单独补：status.json 里的值可能过期，而面板只认此字段决定显示哪种窗口；
     // 守护没跑时不补会一律说成系统窗口，误导用户去点"改用模块"。
     out.put("portalOwner", readPortalOwner());
+    // 面板标题旁的版本号：唯一真源是 module.prop 的 version=（与管理器显示同一行），
+    // 页面不硬编码。读不到/格式不对给空串，面板就不显示，绝不编一个版本。
+    out.put("version", moduleVersion());
     return out;
+  }
+
+  /** module.prop 的 version= 值；只认 v[0-9A-Za-z._-] 字符集。唯一来源，别处不抄。 */
+  private static String moduleVersion() {
+    try {
+      java.util.List<String> lines = java.nio.file.Files.readAllLines(
+          java.nio.file.Paths.get("/data/adb/modules/dualwifi/module.prop"),
+          StandardCharsets.UTF_8);
+      for (String line : lines) {
+        if (!line.startsWith("version=")) continue;
+        String v = line.substring("version=".length()).trim();
+        return v.matches("v[0-9A-Za-z._-]{1,31}") ? v : "";
+      }
+    } catch (Throwable ignore) {}
+    return "";
   }
 
   /** 分段诊断「卡在哪一段」：选网 → 系统受理 → 链路 → 门户。

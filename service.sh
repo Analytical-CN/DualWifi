@@ -78,6 +78,8 @@ restore() {
     pm enable com.android.captiveportallogin >> /data/local/tmp/dualwifi-service.log 2>&1 \
       && log "system captive portal app enabled"
   fi
+  # 解除通知常驻/后台跑给模块浏览器加的豁免（改过的系统状态必须写进还原路径）。
+  cmd deviceidle whitelist -dualwifi.portal >/dev/null 2>&1
   # 模块自带的门户浏览器也一并卸掉：留着它没人能用（入口只在面板里），
   # 而且里面存着门户账号，模块都不要了就该清干净。
   if pm list packages 2>/dev/null | grep -qx 'package:dualwifi.portal'; then
@@ -93,6 +95,11 @@ restore() {
 # pm install -r 保留应用数据，门户账号不会被清掉。
 # 开机早期 PackageManager 可能还没就绪，所以要重试，不能一次失败就放弃。
 ensure_portal_app() {
+  # Android 13+ 发通知要运行时权限：模块浏览器负责常驻状态通知，装好就授予，
+  # 否则守护发的通知会静默消失（root 的 pm grant 可授）。
+  grant_notify_permission() {
+    pm grant dualwifi.portal android.permission.POST_NOTIFICATIONS >/dev/null 2>&1
+  }
   apk="$MODDIR/files/portal.apk"
   if [ ! -s "$apk" ]; then log "portal apk missing, skip"; return 0; fi
   want=$(md5sum "$apk" 2>/dev/null | cut -d' ' -f1)
@@ -102,6 +109,7 @@ ensure_portal_app() {
   [ -n "$p" ] && cur=$(md5sum "$p" 2>/dev/null | cut -d' ' -f1)
   if [ -n "$want" ] && [ "$cur" = "$want" ]; then
     log "portal app up to date"
+    grant_notify_permission
     return 0
   fi
   n=0
@@ -114,6 +122,7 @@ ensure_portal_app() {
       [ -n "$p" ] && cur=$(md5sum "$p" 2>/dev/null | cut -d' ' -f1)
       if [ "$cur" = "$want" ]; then
         log "portal app installed"
+        grant_notify_permission
         # 守护先于装包启动：它启动时新 APK 还没装、入口别名不存在。装完后按当前
         # 归属补应用一次，让系统门户 intent 立刻能路由到模块浏览器。
         if [ "$(cat /data/adb/dualwifi/portal-owner 2>/dev/null)" = "module" ]; then

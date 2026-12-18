@@ -1807,14 +1807,47 @@ test('点选目标持续不可用才放宽到其它已保存网络，重新点�
   assert.match(daemon, /noCandidateSince = 0;\s*\n\s*targetMissingSince = 0;/);
 });
 
-test('通知被划掉后 30 秒内自动补回最后一条', () => {
-  assert.match(daemon, /private static void ensureNotificationPresent\(\)/);
-  assert.match(daemon, /lastNotifyLabel = label; lastNotifyTitle = title; lastNotifyText = text;/);
-  assert.match(daemon, /lastNotifyCheckAt < 30_000L/);
-  assert.match(daemon, /NOTIFY_TAG\.equals\(f\[3\]\)/, '只认 tag 字段等于 dualwifi 的那条');
-  const chk = daemon.slice(daemon.indexOf('private static final Runnable checkPortal'), daemon.indexOf('private static boolean portalSelectionMatches'));
-  assert.match(chk, /ensureNotificationPresent\(\);/, '每 2 秒巡检要顺带核对通知还在不在');
-  assert.match(daemon, /notifyOnce\(lastNotifyLabel, lastNotifyTitle, lastNotifyText\);/);
+test('常驻通知由模块浏览器发 ongoing 通知，守护广播更新，不轮询补回', () => {
+  assert.ok(!daemon.includes('ensureNotificationPresent'), '不得再轮询补回通知（额外稳态开销）');
+  assert.ok(!/now - lastNotifyCheckAt/.test(daemon), '没有 30 秒核对通知列表的轮询');
+  const notify = daemon.slice(daemon.indexOf('private static void notifyOnce'),
+    daemon.indexOf('private static void retireLegacyNotifications'));
+  assert.match(notify, /\/system\/bin\/am", "start-foreground-service"/, '用前台服务启动/更新常驻通知（vivo 拦后台广播拉进程）');
+  assert.match(notify, /"-n", "dualwifi\.portal\/\.StatusService"/);
+  assert.match(notify, /"--es", "title", job\[1\], "--es", "text", job\[2\]/);
+  assert.match(notify, /cmd notification post/, '浏览器没装或被拦时退回命令行通知');
+  assert.ok(notify.indexOf('start-foreground-service') < notify.indexOf('cmd notification post'), '先走常驻服务，失败才降级');
+  // 前台服务：START_STICKY + startForeground（ongoing 通知由系统持有，滑不掉）
+  const svc = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/StatusService.java'), 'utf8');
+  assert.match(svc, /extends Service/);
+  assert.match(svc, /startForeground\(StatusNotifier\.ID, n\)/);
+  assert.match(svc, /return START_STICKY/);
+  assert.match(svc, /StatusNotifier\.buildNotification/, '通知构造只此一处，服务与兜底接收器共用');
+  // 接收器：ongoing（滑不掉）+ onlyAlertOnce（更新不响铃）+ 低重要级渠道
+  const recv = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/StatusNotifier.java'), 'utf8');
+  assert.match(recv, /setOngoing\(true\)/, '常驻不可划掉靠 ongoing');
+  assert.match(recv, /setOnlyAlertOnce\(true\)/);
+  assert.match(recv, /IMPORTANCE_LOW/);
+  assert.match(recv, /NotificationChannel/);
+  assert.match(recv, /getLaunchIntentForPackage/, '点通知回管理器');
+  assert.match(recv, /static Notification buildNotification\(Context context, String title, String text\)/);
+  const manifest = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/AndroidManifest.xml'), 'utf8');
+  assert.match(manifest, /android\.permission\.POST_NOTIFICATIONS/);
+  assert.match(manifest, /android:name="dualwifi\.portal\.StatusNotifier"/);
+  assert.match(manifest, /<action android:name="dualwifi\.portal\.STATUS" \/>/);
+  assert.match(manifest, /<receiver[^>]*android:permission="android\.permission\.DUMP"/, '只允许 root/system 伪造/触发');
+  assert.match(manifest, /android:name="dualwifi\.portal\.StatusService"[\s\S]{0,200}foregroundServiceType="specialUse"/, '常驻通知前台服务');
+  assert.match(manifest, /PROPERTY_SPECIAL_USE_FGS_SUBTYPE/);
+  assert.match(manifest, /FOREGROUND_SERVICE_SPECIAL_USE/);
+  assert.match(manifest, /<service[^>]*android:permission="android\.permission\.DUMP"/, '服务不许第三方启动/伪造');
+  assert.match(daemon, /pm grant dualwifi\.portal android\.permission\.POST_NOTIFICATIONS/, '启动要补运行时通知权限');
+  assert.match(daemon, /cmd appops set dualwifi\.portal " \+ op \+ " allow/, '后台/前台服务 appop 豁免（vivo 自启管理）');
+  assert.match(daemon, /deviceidle whitelist \+dualwifi\.portal/);
+  assert.match(daemon, /notifyOnce\("init", "双频并联"/, '守护启动即拉正常驻通知');
+  // 旧实现走的 shell 通知（含 tag=dualwifi）也要收起，否则会残留两条
+  const retire = daemon.slice(daemon.indexOf('private static void retireLegacyNotifications'),
+    daemon.indexOf('private static String shellQuote'));
+  assert.ok(!retire.includes('NOTIFY_TAG.equals(tag)'), '旧 shell 的 dualwifi 通知也要收起');
 });
 
 test('门户默认先静默登录，15 秒未验证再回退可视化窗口', () => {
@@ -1846,4 +1879,38 @@ test('门户浏览器：静默模式自动提交、无凭据即退、关窗回�
   assert.match(vj, /silentSubmitted = true;/);
   assert.match(vj, /if \(window\.__cfPortalSilent === true\) scheduleSilentSubmit\(pwd\);/);
   assert.match(vj, /setTimeout\(function \(\) \{ silentClick\(pwd\); \}, 600\);/);
+});
+
+test('标题后的版本号来自 module.prop，不硬编码', () => {
+  assert.ok(!/v1\.\d+/.test(html), 'HTML 里不许写死版本号');
+  assert.match(html, /<h1>双频并联<span id="version" class="version"/);
+  assert.match(app, /typeof data\.version === 'string' && \/\^v\[0-9A-Za-z\._-\]\{1,31\}\$\//);
+  assert.match(app, /\$\('version'\)\.textContent = data\.version/);
+  // 快路径与服务端都从 module.prop 读（同一真源），不各写一份
+  const st = webui.slice(webui.indexOf('if [ "$1" = status ]'), webui.indexOf('# 常驻命令通道'));
+  assert.match(st, /while IFS='=' read -r vk vv; do/);
+  assert.match(st, /if \[ "\$vk" = version \]; then ver=\$vv; break; fi/);
+  assert.match(st, /"version":"%s"/);
+  assert.match(cli, /out\.put\("version", moduleVersion\(\)\)/);
+  assert.match(cli, /module\.prop/);
+  // 部署清单要带 module.prop，否则平板管理器永远显示旧版本
+  const deploySh = fs.readFileSync(path.join(root, 'deploy.sh'), 'utf8');
+  assert.match(deploySh, /webui\.sh service\.sh module\.prop/);
+  assert.match(deploySh, /webui\.sh\|service\.sh\|module\.prop\) echo "\$MODDIR"/);
+});
+
+test('开屏不等系统扫描：缓存先上屏，过期/无缓存后台补扫', () => {
+  // 无缓存时 scan 不再起 JVM/等扫描，立即回空表让面板先开屏
+  const scanBranch = webui.slice(webui.indexOf('if [ "$1" = scan ]'), webui.indexOf('# 面板上的「启动服务」'));
+  assert.ok(scanBranch.includes('"note":"no cache; panel will refresh"'), '无缓存回空表占位');
+  assert.ok(scanBranch.indexOf('no cache; panel will refresh') < scanBranch.indexOf('via_channel scan'),
+    '无缓存占位必须在走扫描通道之前返回');
+  assert.match(scanBranch, /if \[ "\$fresh" = 0 \]; then[\s\S]{0,400}no cache; panel will refresh[\s\S]{0,40}exit 0/);
+  // 面板 loadScan 的 fresh 改后台，不阻塞首屏
+  const load = app.slice(app.indexOf('async function loadScan()'), app.indexOf('function showNoSkeleton'));
+  assert.match(load, /refreshScan\(true\)\.then\(/, 'loadScan 的 fresh 要在后台补');
+  assert.ok(!load.includes('await refreshScan(true)'), 'loadScan 不得再 await 真扫描');
+  // 用户主动点「刷新」仍要等新结果
+  const scanFn = app.slice(app.indexOf('const scan = () => operate('), app.indexOf('async function loadScan'));
+  assert.match(scanFn, /await refreshScan\(true\)/, '手动刷新必须等新扫描');
 });

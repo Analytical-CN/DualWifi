@@ -3,6 +3,11 @@
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+  <!-- 状态常驻通知（StatusNotifier/StatusService）：Android 13+ 需运行时授权，安装后由守护/安装脚本 pm grant。 -->
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <!-- 前台服务常驻通知（像 currentfish/LSPosed 那样滑不掉）：specialUse 类型无时限。 -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
   <application android:label="DualWiFi Portal" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:usesCleartextTraffic="true">
     <!-- configChanges 必须写全。这台设备的 display 被 override 成 3179x5075@735dpi，
          全局配置的序列号一直在跳（s.5127 ↔ s.5335），只要有一个配置位没声明，
@@ -36,5 +41,17 @@
         <category android:name="android.intent.category.DEFAULT" />
       </intent-filter>
     </activity-alias>
+    <!-- 状态通知接收器：守护（root，持 DUMP）每次状态变化广播一次，这里发 ongoing 通知。
+         exported + DUMP 权限：只有 system/root 能触发，普通应用伪造不了。 -->
+    <!-- 前台服务：ongoing 通知（滑不掉、被系统回收后 START_STICKY 自动回来）。
+         exported + DUMP：只允许 root/system 启动/更新状态，普通应用无法伪造。 -->
+    <service android:name="dualwifi.portal.StatusService" android:exported="true"
+             android:foregroundServiceType="specialUse"
+             android:permission="android.permission.DUMP">
+      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="dual wifi link status notification" />
+    </service>
+    <receiver android:name="dualwifi.portal.StatusNotifier" android:exported="true" android:permission="android.permission.DUMP">
+      <intent-filter><action android:name="dualwifi.portal.STATUS" /></intent-filter>
+    </receiver>
   </application>
 </manifest>

@@ -317,6 +317,9 @@ public final class DualWifiDaemon {
       initScanFeed();
       registerScreenOn(ctx);
       refreshPortalOwner();
+      ensureNotifyPermission();
+      // 启动即有常驻通知（前台服务起来），不用等第一次状态变化。
+      notifyOnce("init", "双频并联", "服务已启动，正在工作");
       enforcePortalOwner();
       retireLegacyNotifications();
       WebUiCli.useContext(ctx);
@@ -336,6 +339,19 @@ public final class DualWifiDaemon {
       log("FATAL " + t);
       t.printStackTrace();
     }
+  }
+
+  /** Android 13+ 状态通知要运行时权限；模块浏览器装好却没授权，通知会静默消失。
+   *  root 直接授予一次（幂等）；仅在缺权限时补，已有权限无副作用。 */
+  private static void ensureNotifyPermission() {
+    try {
+      runCmd("pm grant dualwifi.portal android.permission.POST_NOTIFICATIONS");
+      // 后台启动/前台服务豁免：vivo 自启管理只认系统豁免位，不认 pm grant 之外的口头约定。
+      for (String op : new String[] {"START_FOREGROUND", "RUN_IN_BACKGROUND", "RUN_ANY_IN_BACKGROUND"}) {
+        runCmd("cmd appops set dualwifi.portal " + op + " allow");
+      }
+      runCmd("cmd deviceidle whitelist +dualwifi.portal");
+    } catch (Throwable ignore) { }
   }
 
   /** 息屏不掉线的关键：高性能 WifiLock 会阻止系统在息屏/待机时把 WLAN 挂起。
@@ -2080,7 +2096,6 @@ public final class DualWifiDaemon {
   private static final Runnable checkPortal = new Runnable() {
     @Override public void run() {
       try {
-        ensureNotificationPresent();
         // 面板切换门户归属只写文件 + 由 WebUiCli 当场应用路由；守护这里同步内存里的
         // portalOwner，否则自动开窗仍按开机时的旧值判断，切了 ownership 也不生效。
         refreshPortalOwner();
@@ -2665,15 +2680,11 @@ public final class DualWifiDaemon {
    *  所以只能共用 tag：后一条就地覆盖前一条，通知栏里永远只有"现在是什么状态"。
    *  代价是同一时刻只能表达一件事——这本来就是通知栏该有的样子。 */
   private static final String NOTIFY_TAG = "dualwifi";
-  /** 最后发出的通知：被用户划掉后 30 秒内原样补回（见 ensureNotificationPresent）。 */
-  private static String lastNotifyLabel = "", lastNotifyTitle = "", lastNotifyText = "";
-  private static long lastNotifyCheckAt = 0L;
 
   /** 需要人工介入时才发通知；由调用方保证只在状态切换时调用，否则会重复提醒。
    *  label 只用于日志区分来源，真正写进通知栏的 tag 一律是 NOTIFY_TAG。 */
   private static void notifyOnce(final String label, final String title, final String text) {
     if (!NOTIFY) return;
-    lastNotifyLabel = label; lastNotifyTitle = title; lastNotifyText = text;
     // 通知必须异步：它要走 su 降权（root 直发会被系统丢弃），而 su 可能不返回，
     // 同步发会把主循环一起卡死。但异步不能乱序或丢最新：只保留最新一条待发，
     // 正在发的照发、发完接着发最新的，中间旧状态被覆盖——不积压、不丢最终状态。
@@ -2685,11 +2696,23 @@ public final class DualWifiDaemon {
           String[] job = notifyPending.getAndSet(null);
           if (job != null) {
             try {
+              // 常驻通知由模块自己的 portal APK 前台服务持有（ongoing + FGS：滑不掉、清除全部也留，
+              // 像常驻应用那样；进程被回收 START_STICKY 自动拉起）。这里只负责启动/就地更新，
+              // 不轮询补回。vivo 自启管理会拦"后台广播拉进程"，所以用 start-foreground-service。
+              CommandResult viaApp = runArgsResult("/system/bin/am", "start-foreground-service",
+                  "--user", "0", "-n", "dualwifi.portal/.StatusService",
+                  "--es", "title", job[1], "--es", "text", job[2]);
+              if (viaApp.exitCode == 0 && !viaApp.output.contains("Error")
+                  && !viaApp.output.contains("Exception")) {
+                log("notify " + job[0] + " via app");
+                continue;
+              }
+              log("notify app path failed: " + viaApp.output.trim());
+              // 模块浏览器没装/被停用/启动被系统拦：退回 cmd notification post（可被划掉，降级路径）。
               CommandResult viaShell = runArgsResult("su", "2000", "-c",
                   "cmd notification post -t " + shellQuote(job[1]) + " "
                       + NOTIFY_TAG + " " + shellQuote(job[2]));
-              if (viaShell.exitCode == 0) { log("notify " + job[0] + " via shell"); continue; }
-              // 降权不可用时退回 root 直发：本机不会留在通知栏，但至少会弹一下，不能静默失败。
+              if (viaShell.exitCode == 0) { log("notify " + job[0] + " via shell fallback"); continue; }
               CommandResult viaRoot = runArgsResult("cmd", "notification", "post", "-t", job[1], NOTIFY_TAG, job[2]);
               log("notify " + job[0] + " fallback exit=" + viaRoot.exitCode);
             } catch (Throwable t) { log("notify " + job[0] + " err " + t.getClass().getSimpleName()); }
@@ -2710,23 +2733,6 @@ public final class DualWifiDaemon {
   private static final java.util.concurrent.atomic.AtomicReference<String[]> notifyPending =
       new java.util.concurrent.atomic.AtomicReference<>();
 
-  /** 通知栏那一条是模块对外唯一的"现在是什么"：用户误划掉后原实现不会再发（状态没变就没有
-   *  触发点）＝永久静音。这里 30 秒核对一次列表，缺了就把最后一条原样补回。
-   *  只在发过通知后才检查（1 次 su fork / 30 秒），没有通知的冷启动零额外开销。 */
-  private static void ensureNotificationPresent() {
-    if (!NOTIFY || lastNotifyTitle.isEmpty()) return;
-    long now = android.os.SystemClock.elapsedRealtime();
-    if (now - lastNotifyCheckAt < 30_000L) return;
-    lastNotifyCheckAt = now;
-    String out = runArgs("su", "2000", "-c", "cmd notification list");
-    for (String line : out.split("\n")) {
-      String[] f = line.trim().split("\\|");
-      if (f.length >= 4 && NOTIFY_TAG.equals(f[3])) return;
-    }
-    log("notification missing → repost");
-    notifyOnce(lastNotifyLabel, lastNotifyTitle, lastNotifyText);
-  }
-
   /** 清掉旧版本留下的多条通知。本机 cmd notification 没有 cancel，程序化撤销只能
    *  snooze（推到很远的将来）。只处理壳包名下的旧 dualwifi* tag，跳过当前统一 tag
    *  ——不能把自己刚发的状态通知也藏了。解析失败直接放弃：清理绝不能影响建链。 */
@@ -2741,7 +2747,9 @@ public final class DualWifiDaemon {
             // 列格式：序号|包名|通知id|tag|用户
             if (f.length < 5 || !"com.android.shell".equals(f[1])) continue;
             String tag = f[3];
-            if (!tag.startsWith("dualwifi") || NOTIFY_TAG.equals(tag)) continue;
+            // 旧实现走的 shell 通知（含 tag=dualwifi）一律收起；现在的常驻通知由模块浏览器
+            // 自己持有，包名不再是 com.android.shell（上面只筛 shell 的就是旧的）。
+            if (!tag.startsWith("dualwifi")) continue;
             runArgsResult("su", "2000", "-c",
                 "cmd notification snooze --for 315360000000 " + shellQuote(key));
             log("retired legacy notification " + tag);

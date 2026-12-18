@@ -47,7 +47,17 @@ if [ "$1" = status ] && [ "$#" -eq 1 ]; then
   [ "$alive" = true ] && [ "$fresh" = true ] && running=true
   stale=false
   [ "$alive" = true ] && [ "$fresh" = false ] && stale=true
-  printf '{"ok":true,"status":%s,"running":%s,"stale":%s}\n' "$st" "$running" "$stale"
+  # 版本号唯一来源 module.prop（面板标题旁显示，不硬编码在页面里）：read 内建读，
+  # 不 fork；值只收 v[0-9A-Za-z._-] 字符集，坏值回空串不破坏 JSON。
+  ver=''
+  while IFS='=' read -r vk vv; do
+    if [ "$vk" = version ]; then ver=$vv; break; fi
+  done < "$MODDIR/module.prop" 2>/dev/null
+  case $ver in
+    v[0-9A-Za-z._-]*) ;;
+    *) ver='' ;;
+  esac
+  printf '{"ok":true,"version":"%s","status":%s,"running":%s,"stale":%s}\n' "$ver" "$st" "$running" "$stale"
   exit 0
 fi
 
@@ -96,12 +106,17 @@ if [ "$1" = scan ]; then
   # 有就先给，不管多旧——旧数据也比空白强，用不用由面板按文件里的 ts 决定。
   # 这里如果再卡一个年龄，就变成"两处各判一次新鲜度"，两边阈值不一致时
   # 会出现"缓存明明能用却被判过期、于是又扫了一遍"。
-  if [ "$fresh" = 0 ] && [ -f "$STATE/scan.json" ]; then
+  if [ "$fresh" = 0 ]; then
     sc=''
-    read -r sc < "$STATE/scan.json" 2>/dev/null
+    [ -f "$STATE/scan.json" ] && read -r sc < "$STATE/scan.json" 2>/dev/null
     case $sc in
       '{'*) printf '%s\n' "$sc"; exit 0 ;;
     esac
+    # 没有扫描缓存：立刻回空表让面板先把界面画出来（约 30ms，快路径返回），
+    # 面板见到 ts=0 会在后台发一次 scan fresh 补数据。以前这里直接走系统扫描
+    # 把首屏卡 2.7 秒（骨架一直挂着）。
+    printf '%s\n' '{"ok":true,"networks":[],"ts":0,"note":"no cache; panel will refresh"}'
+    exit 0
   fi
   via_channel scan </dev/null && exit 0
   exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli scan
