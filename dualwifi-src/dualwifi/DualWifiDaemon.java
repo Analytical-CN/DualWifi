@@ -15,6 +15,11 @@ import android.net.MacAddress;
 import android.net.wifi.WifiManager;
 import android.os.IBinder;
 import java.io.File;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import dualwifi.tunnel.TunnelClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
@@ -183,6 +188,13 @@ public final class DualWifiDaemon {
   private static String lastRuleError = "";
   private static String lastRelaySig = "";
 
+  // ---- 多路径隧道（用户自建服务端；默认关闭，地址/令牌全来自 preferences.json）----
+  private static volatile TunnelPref tunnelPref = TunnelPref.DEFAULT;
+  private static volatile TunnelClient tunnelClient = null;
+  private static volatile String tunnelError = "";
+  private static String tunnelActiveSig = "";
+  private static String lastTunnelSig = "";
+
   /** 副链卡在哪一段——给人看的状态，不参与判断。与状态机的 lastState 分开：
    *  lastState 服务代码逻辑，同一个状态可能对应完全不同的处境；这里把用户关心的
    *  四个问题（选没选出目标、系统受理并扫到候选没、验证过没、门户弹出没）一一记录，
@@ -345,6 +357,7 @@ public final class DualWifiDaemon {
         @Override public void run() {
           try { localProxy.stop(); } catch (Throwable ignore) { }
           try { removeSplitRules(); } catch (Throwable ignore) { }
+          try { stopTunnelClient(); } catch (Throwable ignore) { }
         }
       }, "dualwifi-relay-cleanup"));
       startCommandChannel();
@@ -2566,6 +2579,7 @@ public final class DualWifiDaemon {
       secondPref = second;
       // relay 配置用默认值兜底；解析失败（文件写坏）保持上一份可用配置，不静默改用户设置。
       relayPref = RelayPref.from(json);
+      tunnelPref = TunnelPref.from(json);
       return changed;
     } catch (Exception e) {
       // 读坏了不能把坏状态记进缓存：下一轮必须重读，否则用户改了目标也永远看不见。
@@ -2652,6 +2666,10 @@ public final class DualWifiDaemon {
 
     boolean wasProxyRunning = relayProxyRunning;
     boolean wantProxy = rp.proxy && ready;
+    if (wantProxy && tunnelPref.enabled && tunnelPref.localPort == rp.port) {
+      wantProxy = false;
+      error = "本地端口与多路径隧道冲突（" + rp.port + "）";
+    }
     if (wantProxy) {
       try {
         localProxy.ensure(link, rp.port);
@@ -2712,6 +2730,170 @@ public final class DualWifiDaemon {
     if (!view.equals(lastRelaySig)) {
       lastRelaySig = view;
       publish();
+    }
+    // 转发/链路状态变化都可能影响隧道（副链是否可作第二条路径、端口冲突）；
+    // syncTunnel 稳态只比字段，不建连、不执行命令。
+    syncTunnel();
+  }
+
+  // ---- 多路径隧道配置与启停（服务器地址/端口/令牌由用户填写，仓库不内置任何默认值）----
+
+  private static final class TunnelPref {
+    static final TunnelPref DEFAULT =
+        new TunnelPref(false, "", 0, "", TunnelClient.DEFAULT_LOCAL_PORT);
+    final boolean enabled;
+    final String host;
+    final int port;
+    final String token;
+    final int localPort;
+
+    TunnelPref(boolean enabled, String host, int port, String token, int localPort) {
+      this.enabled = enabled;
+      this.host = host;
+      this.port = port;
+      this.token = token;
+      this.localPort = localPort;
+    }
+
+    static TunnelPref from(JSONObject prefs) {
+      JSONObject t = prefs == null ? null : prefs.optJSONObject("tunnel");
+      if (t == null) return DEFAULT;
+      boolean enabled = t.optBoolean("enabled", false);
+      String host = t.optString("host", "").trim();
+      if (!validTunnelHost(host)) host = "";
+      int port = t.optInt("port", 0);
+      if (port < 1 || port > 65535) port = 0;
+      String token = t.optString("token", "");
+      if (!validTunnelToken(token)) token = "";
+      int localPort = t.optInt("localPort", TunnelClient.DEFAULT_LOCAL_PORT);
+      if (localPort < LocalProxy.MIN_PORT || localPort > LocalProxy.MAX_PORT) {
+        localPort = TunnelClient.DEFAULT_LOCAL_PORT;
+      }
+      return new TunnelPref(enabled, host, port, token, localPort);
+    }
+
+    boolean configured() { return !host.isEmpty() && port > 0 && !token.isEmpty(); }
+  }
+
+  private static boolean validTunnelHost(String h) {
+    return h != null && h.length() <= 253
+        && h.matches("[A-Za-z0-9_:]([A-Za-z0-9._:-]{0,251}[A-Za-z0-9_:])?");
+  }
+
+  private static boolean validTunnelToken(String t) {
+    return t != null && t.matches("[A-Za-z0-9._~+/=-]{1,128}");
+  }
+
+  /** 主路径走系统默认网络；第二条路径出站 socket 绑定扩展 WLAN，解析也走它的 DNS。 */
+  private static final TunnelClient.PathOpener TUNNEL_OPENER = new TunnelClient.PathOpener() {
+    @Override public Socket open(int pathIndex, String host, int port) throws IOException {
+      Socket s = new Socket();
+      try {
+        s.setTcpNoDelay(true);
+        if (pathIndex == 1) {
+          Network link = secondary.get();
+          if (link == null || !validated || portalNeeded.get()) {
+            throw new IOException("secondary link not ready");
+          }
+          link.bindSocket(s);
+          InetAddress[] addrs = link.getAllByName(host);
+          IOException last = null;
+          for (InetAddress addr : addrs) {
+            try {
+              s.connect(new InetSocketAddress(addr, port), 6000);
+              last = null;
+              break;
+            } catch (IOException e) {
+              last = e;
+            }
+          }
+          if (last != null) throw last;
+        } else {
+          s.connect(new InetSocketAddress(host, port), 6000);
+        }
+        s.setKeepAlive(true);
+        return s;
+      } catch (IOException e) {
+        try { s.close(); } catch (Throwable ignore) { }
+        throw e;
+      }
+    }
+  };
+
+  /** 多路径隧道启停：只有用户配置完整且启用才起客户端；稳态只比较字段，不做事。 */
+  private static void syncTunnel() {
+    if (handler == null) return;
+    TunnelPref tp = tunnelPref;
+    Network link = secondary.get();
+    boolean alt = link != null && validated && !portalNeeded.get();
+    String error = "";
+    boolean want = tp.enabled && tp.configured();
+    if (tp.enabled && !tp.configured()) {
+      error = "请先填写隧道服务器地址、端口和令牌并保存";
+    }
+    if (want && relayPref.proxy && relayPref.port == tp.localPort) {
+      want = false;
+      error = "本地端口与副链代理端口冲突（" + tp.localPort + "）";
+    }
+    if (want) {
+      String sig = tp.host + "|" + tp.port + "|" + tp.token + "|" + tp.localPort;
+      if (tunnelClient == null || !sig.equals(tunnelActiveSig)) {
+        stopTunnelClient();
+        try {
+          TunnelClient c = new TunnelClient(tp.host, tp.port, tp.token, tp.localPort, TUNNEL_OPENER);
+          c.start();
+          tunnelClient = c;
+          tunnelActiveSig = sig;
+          log("tunnel start server=" + tp.host + ":" + tp.port + " local=" + tp.localPort);
+        } catch (Throwable t) {
+          tunnelActiveSig = "";
+          error = "隧道配置无效："
+              + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+        }
+      }
+      TunnelClient c = tunnelClient;
+      if (c != null) c.setAltAvailable(alt);
+    } else {
+      if (tunnelClient != null) log("tunnel stop");
+      stopTunnelClient();
+    }
+    tunnelError = error;
+    String view = buildTunnelView().toString();
+    if (!view.equals(lastTunnelSig)) {
+      lastTunnelSig = view;
+      publish();
+    }
+  }
+
+  private static void stopTunnelClient() {
+    TunnelClient c = tunnelClient;
+    tunnelClient = null;
+    tunnelActiveSig = "";
+    if (c != null) {
+      try { c.stop(); } catch (Throwable ignore) { }
+    }
+  }
+
+  /** 对外状态：绝不包含令牌原文，只给 hasToken。 */
+  private static JSONObject buildTunnelView() {
+    TunnelPref tp = tunnelPref;
+    TunnelClient c = tunnelClient;
+    TunnelClient.Snapshot snap = c == null ? null : c.snapshot();
+    String err = tunnelError;
+    if (err.isEmpty() && snap != null) err = snap.error;
+    try {
+      return new JSONObject()
+          .put("enabled", tp.enabled)
+          .put("host", tp.host)
+          .put("port", tp.port)
+          .put("localPort", tp.localPort)
+          .put("hasToken", !tp.token.isEmpty())
+          .put("state", snap == null ? "off" : snap.state)
+          .put("paths", snap == null ? 0 : snap.paths)
+          .put("localRunning", snap != null && snap.localRunning)
+          .put("error", err == null ? "" : err);
+    } catch (Throwable t) {
+      return new JSONObject();
     }
   }
 
@@ -2947,6 +3129,7 @@ public final class DualWifiDaemon {
           .put("splitEnabled", relayPref.split).put("apps", new JSONArray(relayPref.apps))
           .put("splitActive", relaySplitActive).put("splitUidCount", relayAppliedUids)
           .put("error", relayError);
+      JSONObject tunnelView = buildTunnelView();
       JSONObject json = new JSONObject()
           .put("schema", SCHEMA)
           .put("writer", android.os.Process.myPid())
@@ -2959,6 +3142,7 @@ public final class DualWifiDaemon {
           .put("portalResult", portalResult).put("portalTs", portalTs)
           .put("portalOwner", portalOwner)
           .put("relay", relayView)
+          .put("tunnel", tunnelView)
           // ---- v1.12 兼容键：只给旧面板/旧 CLI 读，不再承载新语义 ----
           .put("state", lastState).put("ssid", lastSsid).put("band", lastBand)
           .put("primary", primarySsid).put("primaryBand", primaryBand)
@@ -3148,10 +3332,10 @@ public final class DualWifiDaemon {
       byte[] stdin = Arrays.copyOfRange(data, stdinFrom, data.length);
       reply = WebUiCli.run(argv.toArray(new String[0]), stdin);
       // 面板改完转发设置立刻在主循环同步一次，不用等下一次 2 秒巡检。
-      if (argv.get(0).startsWith("relay-")) {
+      if (argv.get(0).startsWith("relay-") || argv.get(0).startsWith("tunnel-")) {
         final Handler h = handler;
         if (h != null) h.post(new Runnable() {
-          @Override public void run() { readPreferences(); syncRelay(); }
+          @Override public void run() { readPreferences(); syncRelay(); syncTunnel(); }
         });
       }
     } catch (Throwable t) {

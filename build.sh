@@ -16,9 +16,9 @@ rm -rf "$DIR/build/classes" "$DIR/build/dex"
 mkdir -p "$DIR/build/classes" "$DIR/build/dex"
 
 echo "=== javac ==="
-$JH/bin/javac -cp "$FW:$JAR" -d "$DIR/build/classes" "$DIR"/dualwifi-src/dualwifi/*.java
+$JH/bin/javac -cp "$FW:$JAR" -d "$DIR/build/classes" "$DIR"/dualwifi-src/dualwifi/*.java "$DIR"/dualwifi-src/tunnel/dualwifi/tunnel/*.java
 echo "=== d8 ==="
-$DEVKIT/bin/d8 --lib "$JAR" --output "$DIR/build/dex" "$DIR"/build/classes/dualwifi/*.class
+$DEVKIT/bin/d8 --lib "$JAR" --output "$DIR/build/dex" "$DIR"/build/classes/dualwifi/*.class "$DIR"/build/classes/dualwifi/tunnel/*.class
 cp "$DIR/build/dex/classes.dex" "$DIR/files/dualwifi.dex"
 echo "=== DEX OK ==="
 wc -c "$DIR/files/dualwifi.dex"

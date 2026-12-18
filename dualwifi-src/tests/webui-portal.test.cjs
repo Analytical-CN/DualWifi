@@ -2250,3 +2250,113 @@ test('转发状态由守护统一写进 status.relay，面板单点解析', () =
   assert.match(app, /relay = readRelay\(raw\.relay, data\.running === true\)/);
   assert.match(app, /renderRelay\(\);/);
 });
+
+
+// ---- v1.33 多路径隧道：软编码 / 配置校验 / 状态契约 / 面板白名单 ----
+
+test('隧道开源软编码：源码与面板不含调试服务器 IP / 令牌，也无默认公共服务器', () => {
+  const tunnelDir = path.join(root, 'dualwifi-src/tunnel/dualwifi/tunnel');
+  const sources = fs.readdirSync(tunnelDir).filter((f) => f.endsWith('.java'))
+    .map((f) => fs.readFileSync(path.join(tunnelDir, f), 'utf8'));
+  const all = [app, html, cli, daemon, sources.join('\n')].join('\n');
+  assert.ok(!/10\.79\.138\.77/.test(all), '源码不得写死调试主机 IP');
+  assert.ok(!/dw-debug-20261219/.test(all), '源码不得写死调试令牌');
+  // 默认配置是关闭、空地址、0 端口
+  assert.match(daemon, /new TunnelPref\(false, "", 0, "", TunnelClient\.DEFAULT_LOCAL_PORT\)/);
+  // 服务端必须要求令牌，且没有默认令牌/地址
+  const srv = fs.readFileSync(path.join(tunnelDir, 'TunnelServer.java'), 'utf8');
+  assert.match(srv, /token is required/);
+  assert.ok(!/String token = "[^"]+"/.test(srv), '服务端不得内置非空默认令牌');
+  assert.match(srv, /DWMP_TOKEN/);
+  // README 只给占位符，不写真实调试地址
+  const serverReadme = fs.readFileSync(path.join(root, 'relay-server/README.md'), 'utf8');
+  assert.ok(serverReadme.includes('<你自己生成的长随机令牌>'), 'README 用占位令牌示例');
+  assert.ok(!/10\.79\.138\.77/.test(serverReadme));
+});
+
+test('隧道配置校验：不完整拒绝开启；令牌可用 - 保留，对外永不回显原文', () => {
+  const cliT = cli.slice(cli.indexOf('private static JSONObject tunnelEnabled'),
+    cli.indexOf('private static JSONObject appList'));
+  assert.match(cliT, /tunnel host required/);
+  assert.match(cliT, /tunnel port must be 1\.\.65535/);
+  assert.match(cliT, /tunnel token required/);
+  assert.match(cliT, /tunnel local port must be 1024\.\.65535/);
+  assert.match(cliT, /invalid tunnel host/);
+  assert.match(cliT, /invalid tunnel token/);
+  assert.match(cliT, /"\-"\.equals\(token\)/);
+  assert.match(cliT, /hasToken/);
+  assert.ok(!/put\("token",\s*tokenRaw/.test(cliT));
+  // 校验失败不得写盘：抛错在 writeAtomic 之前
+  const beforeWrite = cliT.slice(0, cliT.indexOf('t.put("enabled"', cliT.indexOf('private static JSONObject tunnelEnabled')));
+  assert.ok(beforeWrite.includes('tunnel token required'));
+  assert.match(cli, /"tunnel-clear"\.equals\(args\[0\]\)/);
+  assert.match(cli, /prefs\.remove\("tunnel"\)/);
+  // 守护状态也不得输出令牌原文
+  const view = daemon.slice(daemon.indexOf('private static JSONObject buildTunnelView'),
+    daemon.indexOf('private static List<Integer> resolveRelayUids'));
+  assert.match(view, /\.put\("hasToken", !tp\.token\.isEmpty\(\)\)/);
+  assert.ok(!/\.put\("token"/.test(view), 'status.tunnel 不得包含令牌');
+});
+
+test('隧道状态由守护统一发布、面板单点解析并显示路径数', () => {
+  assert.match(daemon, /\.put\("tunnel", tunnelView\)/);
+  assert.match(daemon, /private static void syncTunnel\(\)/);
+  assert.match(daemon, /if \(!view\.equals\(lastTunnelSig\)\)/);
+  assert.match(daemon, /\.put\("state", snap == null \? "off" : snap\.state\)/);
+  assert.match(daemon, /\.put\("paths", snap == null \? 0 : snap\.paths\)/);
+  assert.match(daemon, /tunnelPref = TunnelPref\.from\(json\)/);
+  assert.match(daemon, /c\.setAltAvailable\(alt\)/);
+  // 开关/配置命令后主循环即时同步
+  assert.match(daemon, /startsWith\("tunnel-"\)/);
+  assert.match(daemon, /readPreferences\(\); syncRelay\(\); syncTunnel\(\);/);
+  const rt = app.slice(app.indexOf('function readTunnel'), app.indexOf('function renderTunnel'));
+  assert.match(rt, /state: \['off', 'connecting', 'up', 'error'\]\.includes\(t\.state\)/);
+  assert.match(app, /tunnel = readTunnel\(raw\.tunnel\)/);
+  assert.match(app, /renderTunnel\(\);/);
+  assert.match(app, /运行中 · ' \+ tunnel\.paths \+ ' 条路径/);
+});
+
+test('面板隧道命令白名单、参数校验与事件齐全（无令牌回显）', () => {
+  assert.match(app, /case 'tunnel-on': case 'tunnel-off':/);
+  assert.match(app, /case 'tunnel-config':/);
+  assert.match(app, /request\('tunnel-config', \[host, String\(port\), token \|\| '-', String\(localPort\)\]\)/);
+  assert.match(app, /request\(next \? 'tunnel-on' : 'tunnel-off'\)/);
+  assert.match(app, /tokenInput\.placeholder = tunnel\.hasToken \? '已保存令牌；留空保持不变' : '首次填写'/);
+  assert.ok(!/tokenInput\.value = tunnel\./.test(app), '面板不得把令牌回显到输入框');
+  for (const id of ['tunnel-card', 'tunnel-toggle', 'tunnel-state', 'tunnel-host', 'tunnel-port',
+    'tunnel-token', 'tunnel-local-port', 'tunnel-save', 'tunnel-error']) {
+    assert.ok(html.includes('id="' + id + '"'), '缺少 #' + id);
+  }
+  for (const id of ['tunnel-toggle', 'tunnel-host', 'tunnel-port', 'tunnel-token',
+    'tunnel-local-port', 'tunnel-save']) {
+    assert.ok(app.includes("'" + id + "'"), 'controls 未纳入 #' + id);
+  }
+  assert.match(app, /\$\('tunnel-toggle'\)\.addEventListener\('click', toggleTunnel\)/);
+  assert.match(app, /\$\('tunnel-save'\)\.addEventListener\('click', saveTunnel\)/);
+});
+
+test('隧道路径调度与稳定性约束：RTT 权重、发送缓冲上限、NACK 重发、服务端会话保留', () => {
+  const pc = fs.readFileSync(path.join(root, 'dualwifi-src/tunnel/dualwifi/tunnel/PathConn.java'), 'utf8');
+  const reorder = fs.readFileSync(path.join(root, 'dualwifi-src/tunnel/dualwifi/tunnel/ReorderBuffer.java'), 'utf8');
+  const client = fs.readFileSync(path.join(root, 'dualwifi-src/tunnel/dualwifi/tunnel/TunnelClient.java'), 'utf8');
+  const server = fs.readFileSync(path.join(root, 'dualwifi-src/tunnel/dualwifi/tunnel/TunnelServer.java'), 'utf8');
+  assert.match(pc, /setSendBufferSize\(512 \* 1024\)/);
+  assert.match(pc, /void onPong\(long pingSentAt\)/);
+  assert.match(client, /pathScore\(PathConn p\)/);
+  assert.match(server, /pathScore\(PathConn p\)/);
+  assert.match(reorder, /NACK_DELAY_MS = 120L/);
+  assert.match(reorder, /NACK_RETRY_MS = 240L/);
+  assert.match(reorder, /FIN_GAP_GIVEUP_MS = 2500L/);
+  assert.match(reorder, /MAX_BUFFERED = 8L \* 1024 \* 1024/);
+  assert.match(client, /if \(openPathCount\(\) == 0\)/);
+  assert.match(server, /EMPTY_SESSION_GRACE_MS = 45000L/);
+  assert.match(server, /case Frame\.PONG:/);
+  assert.match(client, /case Frame\.PONG:/);
+  // 构建必须编进 tunnel 包并进 dex
+  assert.match(fs.readFileSync(path.join(root, 'build.sh'), 'utf8'), /dualwifi-src\/tunnel\/dualwifi\/tunnel\/\*\.java/);
+  assert.match(fs.readFileSync(path.join(root, 'build.sh'), 'utf8'), /build\/classes\/dualwifi\/tunnel\/\*\.class/);
+  // 服务端可独立编译与测试
+  assert.ok(fs.existsSync(path.join(root, 'relay-server/build.sh')));
+  assert.ok(fs.existsSync(path.join(root, 'relay-server/run.sh')));
+  assert.ok(fs.existsSync(path.join(root, 'dualwifi-src/tests/tunnel-e2e.sh')));
+});

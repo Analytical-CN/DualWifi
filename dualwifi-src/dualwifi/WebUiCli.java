@@ -61,6 +61,15 @@ public final class WebUiCli {
     if (args.length == 2 && args[0].startsWith("relay-")) {
       return relayCommand(args[0], args[1]);
     }
+    if (args.length == 1 && ("tunnel-on".equals(args[0]) || "tunnel-off".equals(args[0]))) {
+      return tunnelEnabled("tunnel-on".equals(args[0]));
+    }
+    if (args.length == 1 && "tunnel-clear".equals(args[0])) {
+      return tunnelClear();
+    }
+    if (args.length == 5 && "tunnel-config".equals(args[0])) {
+      return tunnelConfig(args[1], args[2], args[3], args[4]);
+    }
     if (args.length == 1 && "applist".equals(args[0])) {
       return appList();
     }
@@ -818,6 +827,102 @@ public final class WebUiCli {
     prefs.put("relay", relay);
     writeAtomic(PREFS, prefs.toString());
     return new JSONObject().put("ok", true).put("relay", relay);
+  }
+
+  // ---- 多路径隧道配置（只写 preferences.json 的 tunnel 段；地址/令牌由用户自行填写）----
+
+  private static final String TUNNEL_HOST_RE =
+      "[A-Za-z0-9_:]([A-Za-z0-9._:-]{0,251}[A-Za-z0-9_:])?";
+  private static final String TUNNEL_TOKEN_RE = "[A-Za-z0-9._~+/=-]{1,128}";
+
+  /** 开关隧道；配置不完整时拒绝开启，避免用一个空地址去启动客户端。 */
+  private static JSONObject tunnelEnabled(boolean on) throws Exception {
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    JSONObject t = prefs.optJSONObject("tunnel");
+    if (t == null) t = new JSONObject();
+    String host = t.optString("host", "");
+    int port = t.optInt("port", 0);
+    String token = t.optString("token", "");
+    int localPort = t.optInt("localPort", 1081);
+    if (on) {
+      if (!host.matches(TUNNEL_HOST_RE)) throw new IllegalArgumentException("tunnel host required");
+      if (port < 1 || port > 65535) throw new IllegalArgumentException("tunnel port must be 1..65535");
+      if (!token.matches(TUNNEL_TOKEN_RE)) throw new IllegalArgumentException("tunnel token required");
+      if (localPort < 1024 || localPort > 65535) {
+        throw new IllegalArgumentException("tunnel local port must be 1024..65535");
+      }
+    }
+    t.put("enabled", on).put("host", host).put("port", port)
+        .put("token", token).put("localPort", localPort);
+    prefs.put("tunnel", t);
+    writeAtomic(PREFS, prefs.toString());
+    return new JSONObject().put("ok", true).put("tunnel", tunnelPublic(t));
+  }
+
+  /** 清空隧道配置并关闭（地址/令牌全部移除，回到默认状态）。 */
+  private static JSONObject tunnelClear() throws Exception {
+    JSONObject prefs = readJson(PREFS);
+    if (prefs != null && prefs.has("tunnel")) {
+      prefs.remove("tunnel");
+      writeAtomic(PREFS, prefs.toString());
+    }
+    return new JSONObject().put("ok", true).put("tunnel", new JSONObject()
+        .put("enabled", false).put("host", "").put("port", 0)
+        .put("localPort", 1081).put("hasToken", false));
+  }
+
+  /** host port token localPort；token 传 "-" 表示保留原令牌（面板不回显令牌原文）。 */
+  private static JSONObject tunnelConfig(String host, String portText, String token,
+      String localPortText) throws Exception {
+    if (host == null || !host.matches(TUNNEL_HOST_RE)) {
+      throw new IllegalArgumentException("invalid tunnel host");
+    }
+    int port, localPort;
+    try {
+      port = Integer.parseInt(portText);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("tunnel port must be 1..65535");
+    }
+    if (port < 1 || port > 65535) throw new IllegalArgumentException("tunnel port must be 1..65535");
+    try {
+      localPort = Integer.parseInt(localPortText);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException("tunnel local port must be 1024..65535");
+    }
+    if (localPort < 1024 || localPort > 65535) {
+      throw new IllegalArgumentException("tunnel local port must be 1024..65535");
+    }
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    JSONObject t = prefs.optJSONObject("tunnel");
+    if (t == null) t = new JSONObject();
+    String nextToken;
+    if ("-".equals(token)) {
+      String old = t.optString("token", "");
+      nextToken = old.matches(TUNNEL_TOKEN_RE) ? old : "";
+    } else {
+      if (token == null || !token.matches(TUNNEL_TOKEN_RE)) {
+        throw new IllegalArgumentException("invalid tunnel token");
+      }
+      nextToken = token;
+    }
+    t.put("enabled", t.optBoolean("enabled", false))
+        .put("host", host).put("port", port).put("token", nextToken).put("localPort", localPort);
+    prefs.put("tunnel", t);
+    writeAtomic(PREFS, prefs.toString());
+    return new JSONObject().put("ok", true).put("tunnel", tunnelPublic(t));
+  }
+
+  /** 回显配置但不含令牌原文，只给 hasToken。 */
+  private static JSONObject tunnelPublic(JSONObject t) throws Exception {
+    String token = t.optString("token", "");
+    return new JSONObject()
+        .put("enabled", t.optBoolean("enabled", false))
+        .put("host", t.optString("host", ""))
+        .put("port", t.optInt("port", 0))
+        .put("localPort", t.optInt("localPort", 1081))
+        .put("hasToken", token.matches(TUNNEL_TOKEN_RE));
   }
 
   /** 应用选择器数据源：有网络权限、非本模块的已安装应用（按名称排序）。按需调用，不缓存。 */

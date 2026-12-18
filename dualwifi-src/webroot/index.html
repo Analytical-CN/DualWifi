@@ -185,6 +185,38 @@
           <p class="inline-error" id="relay-error" role="status" hidden></p>
           <button type="button" id="split-add" class="btn ghost sm" disabled>添加应用</button>
         </section>
+        <section class="card" id="tunnel-card">
+          <div class="card-title">多路径隧道</div>
+          <p class="card-desc">使用自建服务端：主网与扩展 WLAN 各连一条通道，同一条 TCP 流可同时占用两条链路；UDP 双发去重。服务器地址、端口和令牌都由你填写，模块不内置任何公共服务器。</p>
+          <div class="relay-row">
+            <div class="relay-info">
+              <div class="relay-name">启用隧道</div>
+              <div class="relay-sub" id="tunnel-state">已关闭</div>
+            </div>
+            <button type="button" class="switch" id="tunnel-toggle" role="switch" aria-checked="false" aria-label="启用多路径隧道" disabled>
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </div>
+          <div class="tunnel-form">
+            <label for="tunnel-host">服务器地址</label>
+            <input id="tunnel-host" type="text" inputmode="url" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="253" placeholder="relay.example.com" disabled>
+            <div class="tunnel-pair">
+              <div>
+                <label for="tunnel-port">服务器端口</label>
+                <input id="tunnel-port" type="number" inputmode="numeric" min="1" max="65535" step="1" autocomplete="off" placeholder="9000" disabled>
+              </div>
+              <div>
+                <label for="tunnel-local-port">本地代理端口</label>
+                <input id="tunnel-local-port" type="number" inputmode="numeric" min="1024" max="65535" step="1" autocomplete="off" placeholder="1081" disabled>
+              </div>
+            </div>
+            <label for="tunnel-token">访问令牌</label>
+            <input id="tunnel-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="首次填写；留空保持不变" disabled>
+            <button type="button" id="tunnel-save" class="btn ghost sm" disabled>保存配置</button>
+          </div>
+          <p class="inline-error" id="tunnel-error" role="status" hidden></p>
+          <p class="hint">把下载器、加速器或命令行工具的 SOCKS5 / HTTP 代理指向 127.0.0.1 加本地端口即可（SOCKS5 还支持 UDP ASSOCIATE）；不会自动接管系统流量。服务端程序与用法见仓库 relay-server/。</p>
+        </section>
         <section class="card about">
           <div class="card-title">双频并联</div>
           <p class="card-desc">主 WLAN 保持不动，在互补频段上并行建立一条扩展链路。面板只调用本机模块接口，不访问门户网页，也不收集或重放登录凭据。</p>

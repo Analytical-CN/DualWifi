@@ -560,6 +560,14 @@ body[data-loading="1"] .empty-ico { animation: breathe 1.5s ease-in-out infinite
 .split-app-pkg { font-size: var(--fs-2xs); color: var(--secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .split-apps .btn { flex: none; }
 #relay-error { margin-top: 10px; }
+.tunnel-form { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.tunnel-form label { font-size: var(--fs-xs); color: var(--secondary); display: block; margin-bottom: 4px; }
+.tunnel-form input[type="text"], .tunnel-form input[type="password"], .tunnel-form input[type="number"] {
+  width: 100%; min-height: 40px; padding: 8px 10px; font-size: var(--fs-sm); box-sizing: border-box;
+}
+.tunnel-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+#tunnel-save { align-self: flex-start; margin-top: 4px; }
+#tunnel-error { margin-top: 10px; }
 #split-add { margin-top: 10px; }
 .app-sheet input[type="search"] { min-height: 42px; font-size: var(--fs-md); }
 .app-list {

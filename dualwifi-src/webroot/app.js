@@ -188,7 +188,13 @@
     ['port must be 1024..65535', '端口需在 1024–65535 之间。'],
     ['invalid package name', '应用包名无效。'],
     ['app not installed', '设备上没有这个应用。'],
-    ['too many apps', '最多选择 32 个应用。']
+    ['too many apps', '最多选择 32 个应用。'],
+    ['invalid tunnel host', '服务器地址无效：填域名或 IP，不带空格或端口。'],
+    ['tunnel host required', '请先填写服务器地址并保存。'],
+    ['tunnel port must be 1..65535', '服务器端口需在 1–65535 之间。'],
+    ['tunnel local port must be 1024..65535', '本地代理端口需在 1024–65535 之间。'],
+    ['tunnel token required', '请先填写访问令牌并保存。'],
+    ['invalid tunnel token', '令牌只能包含字母、数字和 . _ ~ + / = -，最多 128 个字符。']
   ]);
 
   /* ---------------------------------------------------------------------
@@ -243,6 +249,24 @@
         break;
       case 'applist':
         if (!args.length) return command + ' applist';
+        break;
+      // 多路径隧道：服务器地址/端口/令牌/本地端口全部由用户配置，先校验再进 shell。
+      case 'tunnel-on': case 'tunnel-off':
+        if (!args.length) return command + ' ' + action;
+        break;
+      case 'tunnel-config':
+        if (args.length === 4) {
+          const [host, port, token, localPort] = args;
+          const hostOk = typeof host === 'string' && host.length <= 253
+            && /^[A-Za-z0-9_:]([A-Za-z0-9._:-]{0,251}[A-Za-z0-9_:])?$/.test(host);
+          const tokOk = token === '-' || (typeof token === 'string'
+            && /^[A-Za-z0-9._~+/=-]{1,128}$/.test(token));
+          const p = Number(port), lp = Number(localPort);
+          if (hostOk && tokOk && /^[0-9]{1,5}$/.test(String(port)) && p >= 1 && p <= 65535
+              && /^[0-9]{4,5}$/.test(String(localPort)) && lp >= 1024 && lp <= 65535) {
+            return command + ' tunnel-config ' + quote(host) + ' ' + p + ' ' + quote(token) + ' ' + lp;
+          }
+        }
         break;
       case 'portal':
         if (args.length === 5 && sides.includes(args[0]) && args[1] === 'browser'
@@ -442,7 +466,8 @@
     for (const el of [ownerButtons.system, ownerButtons.module]) {
       if (el) el.disabled = busy || !ready || ownerBusy;
     }
-    for (const id of ['proxy-toggle', 'split-toggle', 'proxy-port', 'proxy-port-save', 'split-add']) {
+    for (const id of ['proxy-toggle', 'split-toggle', 'proxy-port', 'proxy-port-save', 'split-add',
+      'tunnel-toggle', 'tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port', 'tunnel-save']) {
       const el = $(id);
       if (el) el.disabled = busy || !ready;
     }
@@ -514,6 +539,110 @@
   let appReturnFocus = null;
   let relayRefreshTimer = 0;
   const APP_CATALOG_TTL_MS = 5 * 60 * 1000;
+  let tunnel = { enabled: false, host: '', port: 0, localPort: 1081, hasToken: false,
+    state: 'off', paths: 0, localRunning: false, error: '' };
+  let tunnelSig = '';
+  function readTunnel(value) {
+    const t = value && typeof value === 'object' ? value : {};
+    const hostOk = (h) => typeof h === 'string' && h.length <= 253
+      && (h === '' || /^[A-Za-z0-9_:]([A-Za-z0-9._:-]{0,251}[A-Za-z0-9_:])?$/.test(h));
+    const portOk = Number.isSafeInteger(t.port) && t.port >= 1 && t.port <= 65535;
+    const localOk = Number.isSafeInteger(t.localPort) && t.localPort >= 1024 && t.localPort <= 65535;
+    return {
+      enabled: t.enabled === true,
+      host: hostOk(t.host) ? t.host : '',
+      port: portOk ? t.port : 0,
+      localPort: localOk ? t.localPort : 1081,
+      hasToken: t.hasToken === true,
+      state: ['off', 'connecting', 'up', 'error'].includes(t.state) ? t.state : 'off',
+      paths: Number.isSafeInteger(t.paths) && t.paths >= 0 ? t.paths : 0,
+      localRunning: t.localRunning === true,
+      error: typeof t.error === 'string' ? t.error : ''
+    };
+  }
+  function renderTunnel() {
+    const sig = [tunnel.enabled, tunnel.host, tunnel.port, tunnel.localPort, tunnel.hasToken,
+      tunnel.state, tunnel.paths, tunnel.localRunning, tunnel.error].join('|');
+    if (sig === tunnelSig) return;
+    tunnelSig = sig;
+    $('tunnel-toggle').setAttribute('aria-checked', tunnel.enabled ? 'true' : 'false');
+    const hostInput = $('tunnel-host');
+    const portInput = $('tunnel-port');
+    const localInput = $('tunnel-local-port');
+    const tokenInput = $('tunnel-token');
+    if (document.activeElement !== hostInput) hostInput.value = tunnel.host;
+    if (document.activeElement !== portInput) portInput.value = tunnel.port ? String(tunnel.port) : '';
+    if (document.activeElement !== localInput) localInput.value = String(tunnel.localPort);
+    tokenInput.placeholder = tunnel.hasToken ? '已保存令牌；留空保持不变' : '首次填写';
+    let text;
+    if (!tunnel.enabled) text = '已关闭';
+    else if (tunnel.state === 'up') text = '运行中 · ' + tunnel.paths + ' 条路径 · 127.0.0.1:' + tunnel.localPort;
+    else if (tunnel.state === 'error') text = '已开启，启动失败';
+    else if (tunnel.state === 'connecting') text = '已开启，正在连接服务器…';
+    else text = '已开启，等待守护进程启动';
+    $('tunnel-state').textContent = text;
+    const err = tunnel.error || '';
+    $('tunnel-error').hidden = !err;
+    $('tunnel-error').textContent = err;
+  }
+  function applyTunnelReply(reply) {
+    const next = readTunnel(reply && reply.tunnel);
+    tunnel = Object.assign({}, tunnel, {
+      enabled: next.enabled, host: next.host, port: next.port, localPort: next.localPort,
+      hasToken: next.hasToken, error: ''
+    });
+    tunnelSig = '';
+    renderTunnel();
+    scheduleRelayRefresh();
+  }
+  function tunnelFormError(message, input) {
+    tunnel = Object.assign({}, tunnel, { error: message });
+    tunnelSig = '';
+    renderTunnel();
+    if (input && typeof input.focus === 'function') input.focus();
+  }
+  function saveTunnel() {
+    if (busy || !hasBridge || !ready) return;
+    const host = String($('tunnel-host').value || '').trim();
+    const portRaw = String($('tunnel-port').value || '').trim();
+    const localRaw = String($('tunnel-local-port').value || '').trim();
+    const token = String($('tunnel-token').value || '');
+    if (!/^[A-Za-z0-9_:]([A-Za-z0-9._:-]{0,251}[A-Za-z0-9_:])?$/.test(host)) {
+      return tunnelFormError('服务器地址无效：填域名或 IP（不带端口/空格）。', $('tunnel-host'));
+    }
+    const port = Number(portRaw);
+    if (!/^[0-9]{1,5}$/.test(portRaw) || port < 1 || port > 65535) {
+      return tunnelFormError('服务器端口需在 1–65535 之间。', $('tunnel-port'));
+    }
+    const localPort = Number(localRaw);
+    if (!/^[0-9]{4,5}$/.test(localRaw) || localPort < 1024 || localPort > 65535) {
+      return tunnelFormError('本地代理端口需在 1024–65535 之间。', $('tunnel-local-port'));
+    }
+    if (token !== '' && !/^[A-Za-z0-9._~+/=-]{1,128}$/.test(token)) {
+      return tunnelFormError('令牌只能包含字母、数字和 . _ ~ + / = -，最多 128 个字符。', $('tunnel-token'));
+    }
+    if (token === '' && !tunnel.hasToken) {
+      return tunnelFormError('首次配置需要填写访问令牌（与服务端启动时一致）。', $('tunnel-token'));
+    }
+    return operate('正在保存隧道配置…', async () => {
+      const reply = await request('tunnel-config', [host, String(port), token || '-', String(localPort)]);
+      applyTunnelReply(reply);
+      $('tunnel-token').value = '';
+      toast('隧道配置已保存');
+    });
+  }
+  function toggleTunnel() {
+    if (busy || !hasBridge || !ready) return;
+    const next = !tunnel.enabled;
+    if (next && (!tunnel.host || !tunnel.port || !tunnel.hasToken)) {
+      return tunnelFormError('请先填写服务器地址、端口和令牌并保存，再开启隧道。', $('tunnel-host'));
+    }
+    operate(next ? '正在开启多路径隧道…' : '正在关闭多路径隧道…', async () => {
+      const reply = await request(next ? 'tunnel-on' : 'tunnel-off');
+      applyTunnelReply(reply);
+      toast(next ? '多路径隧道已开启' : '多路径隧道已关闭');
+    });
+  }
 
   function readRelay(value, running) {
     const r = value && typeof value === 'object' ? value : {};
@@ -796,6 +925,7 @@
     lastStatusData = data;
     // 副链转发是可选加法字段：旧状态文件没有它时按全部关闭处理，不猜运行态。
     relay = readRelay(raw.relay, data.running === true);
+    tunnel = readTunnel(raw.tunnel);
     // 版本号来自 status 的 version（守护/CLI 从 module.prop 读），页面不写死版本。
     if (typeof data.version === 'string' && /^v[0-9A-Za-z._-]{1,31}$/.test(data.version)) {
       $('version').textContent = data.version;
@@ -824,6 +954,7 @@
     // 否则"服务停了"会把用户刚选的模块窗口显示回系统窗口。
     renderPortalOwner((raw.portalOwner || status.portalOwner) === 'module' ? 'module' : 'system');
     renderRelay();
+    renderTunnel();
     $('service-hint').hidden = !down;
     if (down) {
       badge(data.stale ? '服务无响应' : '服务未运行', 'error');
@@ -1577,6 +1708,15 @@
       }
     });
   });
+
+  /* ---- 多路径隧道：开关 / 保存配置 ---- */
+  $('tunnel-toggle').addEventListener('click', toggleTunnel);
+  $('tunnel-save').addEventListener('click', saveTunnel);
+  for (const id of ['tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port']) {
+    $(id).addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); saveTunnel(); }
+    });
+  }
 
   /* ---- 副链转发：开关 / 端口 / 应用列表事件（委托；控件禁用交给 controls） ---- */
   $('proxy-toggle').addEventListener('click', toggleProxy);
