@@ -194,6 +194,10 @@ public final class DualWifiDaemon {
   private static volatile String tunnelError = "";
   private static String tunnelActiveSig = "";
   private static String lastTunnelSig = "";
+  private static volatile String tunnelCaptureError = "";
+  private static final TunCapture.Logger TUN_LOG = new TunCapture.Logger() {
+    @Override public void log(String message) { log(message); }
+  };
 
   /** 副链卡在哪一段——给人看的状态，不参与判断。与状态机的 lastState 分开：
    *  lastState 服务代码逻辑，同一个状态可能对应完全不同的处境；这里把用户关心的
@@ -351,12 +355,14 @@ public final class DualWifiDaemon {
       enforcePortalOwner();
       retireLegacyNotifications();
       WebUiCli.useContext(ctx);
-      // 上一次进程若被强杀，可能留下分流规则；先按清单清干净再开始新一轮。
+      // 上一次进程若被强杀，可能留下分流规则或 TUN 策略路由；先清干净再开始新一轮。
       removeSplitRules();
+      TunCapture.cleanupResidual(TUN_LOG);
       Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
         @Override public void run() {
           try { localProxy.stop(); } catch (Throwable ignore) { }
           try { removeSplitRules(); } catch (Throwable ignore) { }
+          try { TunCapture.cleanupResidual(TUN_LOG); } catch (Throwable ignore) { }
           try { stopTunnelClient(); } catch (Throwable ignore) { }
         }
       }, "dualwifi-relay-cleanup"));
@@ -2740,19 +2746,26 @@ public final class DualWifiDaemon {
 
   private static final class TunnelPref {
     static final TunnelPref DEFAULT =
-        new TunnelPref(false, "", 0, "", TunnelClient.DEFAULT_LOCAL_PORT);
+        new TunnelPref(false, "", 0, "", TunnelClient.DEFAULT_LOCAL_PORT, false,
+            new ArrayList<String>());
     final boolean enabled;
     final String host;
     final int port;
     final String token;
     final int localPort;
+    /** 是否由 root TUN 接管所选应用（不占系统 VPN 槽位）。 */
+    final boolean capture;
+    final List<String> captureApps;
 
-    TunnelPref(boolean enabled, String host, int port, String token, int localPort) {
+    TunnelPref(boolean enabled, String host, int port, String token, int localPort,
+        boolean capture, List<String> captureApps) {
       this.enabled = enabled;
       this.host = host;
       this.port = port;
       this.token = token;
       this.localPort = localPort;
+      this.capture = capture;
+      this.captureApps = captureApps;
     }
 
     static TunnelPref from(JSONObject prefs) {
@@ -2769,7 +2782,16 @@ public final class DualWifiDaemon {
       if (localPort < LocalProxy.MIN_PORT || localPort > LocalProxy.MAX_PORT) {
         localPort = TunnelClient.DEFAULT_LOCAL_PORT;
       }
-      return new TunnelPref(enabled, host, port, token, localPort);
+      boolean capture = t.optBoolean("capture", false);
+      List<String> captureApps = new ArrayList<>();
+      JSONArray capArr = t.optJSONArray("captureApps");
+      if (capArr != null) {
+        for (int i = 0; i < capArr.length() && captureApps.size() < RelayPref.MAX_APPS; i++) {
+          String pkg = capArr.optString(i, "");
+          if (validRelayPackage(pkg) && !captureApps.contains(pkg)) captureApps.add(pkg);
+        }
+      }
+      return new TunnelPref(enabled, host, port, token, localPort, capture, captureApps);
     }
 
     boolean configured() { return !host.isEmpty() && port > 0 && !token.isEmpty(); }
@@ -2858,6 +2880,7 @@ public final class DualWifiDaemon {
       stopTunnelClient();
     }
     tunnelError = error;
+    syncTunCapture();
     String view = buildTunnelView().toString();
     if (!view.equals(lastTunnelSig)) {
       lastTunnelSig = view;
@@ -2891,10 +2914,50 @@ public final class DualWifiDaemon {
           .put("state", snap == null ? "off" : snap.state)
           .put("paths", snap == null ? 0 : snap.paths)
           .put("localRunning", snap != null && snap.localRunning)
-          .put("error", err == null ? "" : err);
+          .put("error", err == null ? "" : err)
+          .put("capture", tp.capture)
+          .put("captureApps", new JSONArray(tp.captureApps))
+          .put("captureActive", TunCapture.active())
+          .put("captureUidCount", TunCapture.uidCount())
+          .put("captureError", tunnelCaptureError == null ? "" : tunnelCaptureError);
     } catch (Throwable t) {
       return new JSONObject();
     }
+  }
+
+  /** 隧道 → TUN 接管：只有隧道配置完整且已连通时才对所选普通应用（uid 10000–19999）生效。 */
+  private static void syncTunCapture() {
+    TunnelPref tp = tunnelPref;
+    TunnelClient c = tunnelClient;
+    TunnelClient.Snapshot snap = c == null ? null : c.snapshot();
+    boolean tunnelUp = snap != null && "up".equals(snap.state) && snap.localRunning;
+    if (!tp.capture) {
+      TunCapture.sync(false, 0, new ArrayList<Integer>(), TUN_LOG);
+      tunnelCaptureError = "";
+      return;
+    }
+    String error = "";
+    List<Integer> uids = new ArrayList<Integer>();
+    if (!tp.enabled || !tp.configured()) {
+      error = "先开启多路径隧道并填好服务器配置，再接管应用";
+    } else if (tunnelUp) {
+      if (tp.captureApps.isEmpty()) {
+        error = "还没有选择要接管的应用";
+      } else {
+        for (int uid : resolveRelayUids(tp.captureApps)) {
+          if (uid >= 10000 && uid < 20000 && !uids.contains(uid)) uids.add(uid);
+        }
+        if (uids.isEmpty()) error = "所选应用不可用（只支持普通应用）";
+      }
+    }
+    if (!error.isEmpty()) {
+      TunCapture.sync(false, 0, new ArrayList<Integer>(), TUN_LOG);
+      tunnelCaptureError = error;
+      return;
+    }
+    boolean want = tunnelUp && !uids.isEmpty();
+    TunCapture.sync(want, tp.localPort, uids, TUN_LOG);
+    tunnelCaptureError = TunCapture.error();
   }
 
   private static List<Integer> resolveRelayUids(List<String> apps) {

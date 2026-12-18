@@ -567,7 +567,9 @@ body[data-loading="1"] .empty-ico { animation: breathe 1.5s ease-in-out infinite
 }
 .tunnel-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 #tunnel-save { align-self: flex-start; margin-top: 4px; }
-#tunnel-error { margin-top: 10px; }
+#tunnel-error, #capture-error { margin-top: 10px; }
+#capture-add { margin-top: 10px; }
+#tunnel-card .relay-row + .hint { margin-top: 6px; }
 #split-add { margin-top: 10px; }
 .app-sheet input[type="search"] { min-height: 42px; font-size: var(--fs-md); }
 .app-list {

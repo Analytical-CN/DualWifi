@@ -67,6 +67,13 @@ public final class WebUiCli {
     if (args.length == 1 && "tunnel-clear".equals(args[0])) {
       return tunnelClear();
     }
+    if (args.length == 2 && "tunnel-capture".equals(args[0])) {
+      return tunnelCaptureEnabled(args[1]);
+    }
+    if (args.length == 2 && ("tunnel-capture-add".equals(args[0])
+        || "tunnel-capture-remove".equals(args[0]))) {
+      return tunnelCaptureApp("tunnel-capture-add".equals(args[0]), args[1]);
+    }
     if (args.length == 5 && "tunnel-config".equals(args[0])) {
       return tunnelConfig(args[1], args[2], args[3], args[4]);
     }
@@ -869,7 +876,67 @@ public final class WebUiCli {
     }
     return new JSONObject().put("ok", true).put("tunnel", new JSONObject()
         .put("enabled", false).put("host", "").put("port", 0)
-        .put("localPort", 1081).put("hasToken", false));
+        .put("localPort", 1081).put("hasToken", false)
+        .put("capture", false).put("captureApps", new JSONArray()));
+  }
+
+  /** 开关“接管所选应用（TUN）”；实际是否生效由守护在隧道连通且选择应用后决定。 */
+  private static JSONObject tunnelCaptureEnabled(String value) throws Exception {
+    if (!"on".equals(value) && !"off".equals(value)) {
+      throw new IllegalArgumentException("tunnel capture value must be on or off");
+    }
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    JSONObject t = prefs.optJSONObject("tunnel");
+    if (t == null) t = new JSONObject();
+    t.put("capture", "on".equals(value));
+    prefs.put("tunnel", t);
+    writeAtomic(PREFS, prefs.toString());
+    return new JSONObject().put("ok", true).put("tunnel", tunnelPublic(t));
+  }
+
+  /** 添加/移除被 TUN 接管的应用（包名去重、最多 32 个，必须已安装）。 */
+  private static JSONObject tunnelCaptureApp(boolean add, String pkg) throws Exception {
+    if (pkg == null || pkg.length() > 128 || !pkg.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) {
+      throw new IllegalArgumentException("invalid package name");
+    }
+    if (add) {
+      try {
+        systemContext().getPackageManager().getPackageInfo(pkg, 0);
+      } catch (Throwable t) {
+        throw new IllegalArgumentException("app not installed");
+      }
+    }
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    JSONObject t = prefs.optJSONObject("tunnel");
+    if (t == null) t = new JSONObject();
+    JSONArray old = t.optJSONArray("captureApps");
+    JSONArray apps = new JSONArray();
+    boolean has = false;
+    if (old != null) {
+      for (int i = 0; i < old.length(); i++) {
+        String p = old.optString(i, "");
+        if (!p.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) continue;
+        if (p.equals(pkg)) {
+          has = true;
+          if (!add) continue;
+        }
+        boolean dup = false;
+        for (int j = 0; j < apps.length(); j++) {
+          if (p.equals(apps.optString(j, ""))) { dup = true; break; }
+        }
+        if (!dup) apps.put(p);
+      }
+    }
+    if (add && !has) {
+      if (apps.length() >= 32) throw new IllegalArgumentException("too many apps");
+      apps.put(pkg);
+    }
+    t.put("captureApps", apps);
+    prefs.put("tunnel", t);
+    writeAtomic(PREFS, prefs.toString());
+    return new JSONObject().put("ok", true).put("tunnel", tunnelPublic(t));
   }
 
   /** host port token localPort；token 传 "-" 表示保留原令牌（面板不回显令牌原文）。 */
@@ -917,12 +984,25 @@ public final class WebUiCli {
   /** 回显配置但不含令牌原文，只给 hasToken。 */
   private static JSONObject tunnelPublic(JSONObject t) throws Exception {
     String token = t.optString("token", "");
+    JSONArray capOld = t.optJSONArray("captureApps");
+    JSONArray capApps = new JSONArray();
+    if (capOld != null) {
+      for (int i = 0; i < capOld.length() && capApps.length() < 32; i++) {
+        String p = capOld.optString(i, "");
+        if (!p.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) continue;
+        boolean dup = false;
+        for (int j = 0; j < capApps.length(); j++) if (p.equals(capApps.optString(j, ""))) dup = true;
+        if (!dup) capApps.put(p);
+      }
+    }
     return new JSONObject()
         .put("enabled", t.optBoolean("enabled", false))
         .put("host", t.optString("host", ""))
         .put("port", t.optInt("port", 0))
         .put("localPort", t.optInt("localPort", 1081))
-        .put("hasToken", token.matches(TUNNEL_TOKEN_RE));
+        .put("hasToken", token.matches(TUNNEL_TOKEN_RE))
+        .put("capture", t.optBoolean("capture", false))
+        .put("captureApps", capApps);
   }
 
   /** 应用选择器数据源：有网络权限、非本模块的已安装应用（按名称排序）。按需调用，不缓存。 */

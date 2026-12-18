@@ -47,6 +47,38 @@ cleanup_relay_rules() {
   log "relay rules cleaned"
 }
 
+# TUN 接管（root TUN + hev-socks5-tunnel）留下的策略路由/接口/进程：
+# 规则清单 /data/adb/dualwifi/tun-rules 每行 "优先级 uid"；删除按 priority+uidrange+fwmark 精确匹配。
+# 路由表 881 是本模块专用；hev pid 文件先核对 cmdline 再杀，避免 pid 复用误杀。
+cleanup_tun_capture() {
+  f=/data/adb/dualwifi/tun-rules
+  p=/data/adb/dualwifi/hev-tunnel.pid
+  [ -f "$f" ] || [ -f "$p" ] || [ -d /sys/class/net/dualwifi_tun ] || return 0
+  if [ -f "$f" ]; then
+    while read -r pri uid; do
+      /system/bin/ip rule del priority "$pri" uidrange "$uid-$uid" fwmark 0/0x30000 2>/dev/null
+    done < "$f"
+    rm -f "$f"
+  fi
+  /system/bin/ip route flush table 881 2>/dev/null
+  if [ -f "$p" ]; then
+    pid=$(cat "$p" 2>/dev/null)
+    case "$pid" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ -d "/proc/$pid" ] && grep -q hev-socks5-tunnel "/proc/$pid/cmdline" 2>/dev/null; then
+          kill "$pid" 2>/dev/null
+          sleep 0.3
+          [ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
+        fi
+        ;;
+    esac
+    rm -f "$p"
+  fi
+  /system/bin/ip link del dualwifi_tun 2>/dev/null
+  log "tun capture cleaned"
+}
+
 stop_daemon() {
   log "stop daemon"
   pid=$(cat /data/adb/dualwifi/pid 2>/dev/null)
@@ -76,6 +108,7 @@ stop_daemon() {
     kill "$p" 2>/dev/null
   done
   cleanup_relay_rules
+  cleanup_tun_capture
 }
 
 # 卸载还原：KSU 卸载时 pre-fs 数据阶段仍可执行；moduleroot 存在 remove 标记即还原。

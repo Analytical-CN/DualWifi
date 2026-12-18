@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 # GitHub Actions 上没有 devkit（JDK17 + d8 + Gradle + Android SDK），
 # 发布包由本机编好、把 files/ 提交进仓库，CI 只负责拼包与发布。
 if [ "${SKIP_BUILD:-0}" = 1 ]; then
-  for f in files/dualwifi.dex files/portal.apk; do
+  for f in files/dualwifi.dex files/portal.apk files/hev-socks5-tunnel files/hev-socks5-tunnel.LICENSE; do
     [ -s "$f" ] || { echo "缺 $f：CI 包必须由本机先编好并提交" >&2; exit 1; }
   done
   echo "跳过编译，直接用已有 files/"
@@ -31,7 +31,7 @@ rm -rf "$REL"
 mkdir -p "$REL/files" "$REL/webroot"
 cp module.prop config.sh service.sh uninstall.sh webui.sh "$REL/"
 cp customize.sh hot-install.sh "$REL/"
-cp files/dualwifi.dex files/portal.apk "$REL/files/"
+cp files/dualwifi.dex files/portal.apk files/hev-socks5-tunnel files/hev-socks5-tunnel.LICENSE "$REL/files/"
 cp -R dualwifi-src/webroot/. "$REL/webroot/"
 if [ "${KEEP_COMMENTS:-0}" = 1 ]; then
   echo "保留注释（排障包）"

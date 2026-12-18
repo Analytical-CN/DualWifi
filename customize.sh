@@ -18,3 +18,5 @@ if [ "$KSU_HAS_HOT_INSTALL" = "true" ]; then
     echo "- 请求热安装：装完立即切换并重启守护，无需重启设备"
   fi
 fi
+# TUN 接管用的原生组件需要可执行位（模块解包不一定保留权限）。
+chmod 755 "$MODPATH/files/hev-socks5-tunnel" 2>/dev/null || true

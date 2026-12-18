@@ -2210,7 +2210,7 @@ test('按 uid 分流规则带 fwmark 0、优先级避开 netd，删除不依赖 
   assert.match(delFn, /"rule", "del", "priority", p/);
   assert.match(delFn, /"-6", "rule", "del"/);
   assert.match(daemon, /private static final File RELAY_RULES_FILE/);
-  assert.match(daemon, /removeSplitRules\(\);\s*\n\s*Runtime\.getRuntime\(\)\.addShutdownHook/,
+  assert.match(daemon, /removeSplitRules\(\);\s*\n\s*(?:TunCapture\.cleanupResidual\([^;]*\);\s*\n\s*)?Runtime\.getRuntime\(\)\.addShutdownHook/,
     '启动先清残留规则 + 退出钩子清理');
   assert.match(service, /cleanup_relay_rules/);
   assert.match(service, /\/system\/bin\/ip rule del priority "\$pri" uidrange "\$uid-\$uid" fwmark 0\/0xffffffff/);
@@ -2256,13 +2256,20 @@ test('转发状态由守护统一写进 status.relay，面板单点解析', () =
 
 test('隧道开源软编码：源码与面板不含调试服务器 IP / 令牌，也无默认公共服务器', () => {
   const tunnelDir = path.join(root, 'dualwifi-src/tunnel/dualwifi/tunnel');
+  const javaDir = path.join(root, 'dualwifi-src/dualwifi');
   const sources = fs.readdirSync(tunnelDir).filter((f) => f.endsWith('.java'))
-    .map((f) => fs.readFileSync(path.join(tunnelDir, f), 'utf8'));
-  const all = [app, html, cli, daemon, sources.join('\n')].join('\n');
+    .concat(fs.readdirSync(javaDir).filter((f) => f.endsWith('.java')))
+    .map((f) => {
+      const p1 = path.join(tunnelDir, f), p2 = path.join(javaDir, f);
+      return fs.readFileSync(fs.existsSync(p1) ? p1 : p2, 'utf8');
+    });
+  const nativeDocs = ['native/README.md', 'native/build-hev.sh']
+    .map((f) => fs.readFileSync(path.join(root, f), 'utf8')).join('\n');
+  const all = [app, html, cli, daemon, sources.join('\n'), nativeDocs].join('\n');
   assert.ok(!/10\.79\.138\.77/.test(all), '源码不得写死调试主机 IP');
   assert.ok(!/dw-debug-20261219/.test(all), '源码不得写死调试令牌');
   // 默认配置是关闭、空地址、0 端口
-  assert.match(daemon, /new TunnelPref\(false, "", 0, "", TunnelClient\.DEFAULT_LOCAL_PORT\)/);
+  assert.match(daemon, /new TunnelPref\(false, "", 0, "", TunnelClient\.DEFAULT_LOCAL_PORT, false,/);
   // 服务端必须要求令牌，且没有默认令牌/地址
   const srv = fs.readFileSync(path.join(tunnelDir, 'TunnelServer.java'), 'utf8');
   assert.match(srv, /token is required/);
@@ -2359,4 +2366,97 @@ test('隧道路径调度与稳定性约束：RTT 权重、发送缓冲上限、N
   assert.ok(fs.existsSync(path.join(root, 'relay-server/build.sh')));
   assert.ok(fs.existsSync(path.join(root, 'relay-server/run.sh')));
   assert.ok(fs.existsSync(path.join(root, 'dualwifi-src/tests/tunnel-e2e.sh')));
+});
+
+
+// ---- v1.34 步骤 4：TUN 接管所选应用（root TUN + hev-socks5-tunnel，不占 VPN 槽位） ----
+
+test('v1.34 TUN 接管：仅 IPv4/所选 uid 策略路由、fwmark 掩码跳过显式绑网、清理齐全', () => {
+  const tun = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/TunCapture.java'), 'utf8');
+  assert.match(tun, /static final String IFACE = "dualwifi_tun"/);
+  assert.match(tun, /static final int TABLE = 881/);
+  assert.match(tun, /static final int PRIORITY = 8800/);
+  assert.match(tun, /static final String FWMARK = "0\/0x30000"/);
+  assert.match(tun, /"rule", "add", "priority", String\.valueOf\(PRIORITY\),\s*"uidrange", uid \+ "-" \+ uid, "fwmark", FWMARK, "lookup"/);
+  assert.match(tun, /"route", "replace", "default", "dev", IFACE, "table"/);
+  assert.match(tun, /"rule", "del", "priority", p\[0\], "uidrange", p\[1\] \+ "-" \+ p\[1\],\s*"fwmark", FWMARK/);
+  assert.match(tun, /"route", "flush", "table"/);
+  assert.ok(!/"-6"|ip6tables|iptables|nft/.test(tun), '不碰 IPv6/iptables/nft');
+  assert.match(tun, /writeManifest\(uids\)/);
+  assert.match(tun, /hev-socks5-tunnel/);
+  assert.match(tun, /pid-file:/);
+  assert.match(tun, /cleanupResidual\(Logger logger\)/);
+  assert.match(tun, /30_000|30000L/);
+  // 守护只在隧道连通、配置完整、选了普通应用时才让接管生效
+  assert.match(daemon, /uid >= 10000 && uid < 20000/);
+  assert.match(daemon, /TunCapture\.sync\(want, tp\.localPort, uids, TUN_LOG\)/);
+  assert.match(daemon, /TunCapture\.cleanupResidual\(TUN_LOG\)/);
+  assert.match(daemon, /"up"\.equals\(snap\.state\) && snap\.localRunning/);
+  // 停守护/还原/卸载清理
+  assert.match(service, /cleanup_tun_capture\(\) \{/);
+  assert.match(service, /ip rule del priority "\$pri" uidrange "\$uid-\$uid" fwmark 0\/0x30000/);
+  assert.match(service, /ip route flush table 881/);
+  assert.match(service, /\/data\/adb\/dualwifi\/hev-tunnel\.pid/);
+  assert.match(service, /cleanup_relay_rules\n  cleanup_tun_capture/);
+  assert.match(service, /hev-socks5-tunnel/);
+});
+
+test('v1.34 面板与 CLI：capture 命令白名单/状态契约/应用弹层复用/令牌不回显', () => {
+  assert.match(cli, /"tunnel-capture"\.equals\(args\[0\]\)/);
+  assert.match(cli, /"tunnel-capture-add"\.equals\(args\[0\]\)/);
+  assert.match(cli, /private static JSONObject tunnelCaptureEnabled/);
+  assert.match(cli, /private static JSONObject tunnelCaptureApp/);
+  assert.match(cli, /\.put\("captureApps", capApps\)/);
+  assert.match(cli, /\.put\("capture", t\.optBoolean\("capture", false\)\)/);
+  assert.match(cli, /tunnel capture value must be on or off/);
+  assert.match(daemon, /\.put\("capture", tp\.capture\)/);
+  assert.match(daemon, /\.put\("captureActive", TunCapture\.active\(\)\)/);
+  assert.match(daemon, /\.put\("captureUidCount", TunCapture\.uidCount\(\)\)/);
+  assert.match(daemon, /\.put\("captureError", tunnelCaptureError/);
+  const tv = daemon.slice(daemon.indexOf('private static JSONObject buildTunnelView'),
+    daemon.indexOf('private static void syncTunCapture'));
+  assert.ok(!/\.put\("token"/.test(tv), 'view 不得输出 token');
+  assert.match(app, /case 'tunnel-capture':/);
+  assert.match(app, /case 'tunnel-capture-add': case 'tunnel-capture-remove':/);
+  assert.match(app, /request\('tunnel-capture', \[next \? 'on' : 'off'\]\)/);
+  assert.match(app, /request\(adding \? 'tunnel-capture-add' : 'tunnel-capture-remove', \[pkg\]\)/);
+  assert.match(app, /request\('tunnel-capture-remove', \[pkg\]\)/);
+  assert.match(app, /captureEnabled: t\.capture === true/);
+  assert.match(app, /captureActive: t\.captureActive === true/);
+  assert.match(app, /appSheetTarget === 'capture' \? captureApplications\(\) : relayApplications\(\)/);
+  assert.match(app, /\$\('capture-toggle'\)\.addEventListener\('click', toggleCapture\)/);
+  assert.match(app, /\$\('capture-add'\)\.addEventListener\('click', \(\) => openApps\('capture'\)\)/);
+  for (const id of ['capture-state', 'capture-toggle', 'capture-apps', 'capture-empty',
+    'capture-error', 'capture-add']) {
+    assert.ok(html.includes('id="' + id + '"'), '缺少 #' + id);
+    assert.ok(app.includes("'" + id + "'"), 'controls 未纳入 #' + id);
+  }
+  assert.match(webui, /WebUiCli "\$@" <\/dev\/null/);
+});
+
+test('v1.34 原生组件随包：MIT 许可证、可执行位、部署/打包/安装/忽略规则同步', () => {
+  const stat = fs.statSync(path.join(root, 'files/hev-socks5-tunnel'));
+  assert.ok(stat.size > 100000 && stat.size < 2 * 1024 * 1024, 'hev 二进制大小合理');
+  assert.ok((stat.mode & 0o111) !== 0, '本地二进制保留可执行位');
+  const lic = fs.readFileSync(path.join(root, 'files/hev-socks5-tunnel.LICENSE'), 'utf8');
+  assert.match(lic, /Permission is hereby granted, free of charge/);
+  assert.match(lic, /hev-socks5-tunnel @ f07a24852ef48b90173d2621633e798db0365e75/);
+  const pkg = fs.readFileSync(path.join(root, 'package.sh'), 'utf8');
+  assert.match(pkg, /files\/hev-socks5-tunnel/);
+  assert.match(pkg, /files\/hev-socks5-tunnel\.LICENSE/);
+  const dep = fs.readFileSync(path.join(root, 'deploy.sh'), 'utf8');
+  assert.match(dep, /hev-socks5-tunnel\) chmod 755/);
+  assert.match(dep, /hev-socks5-tunnel\) echo "\$MODDIR\/files"/);
+  assert.match(fs.readFileSync(path.join(root, 'customize.sh'), 'utf8'), /chmod 755 "\$MODPATH\/files\/hev-socks5-tunnel"/);
+  const gi = fs.readFileSync(path.join(root, '.gitignore'), 'utf8');
+  assert.match(gi, /!files\/hev-socks5-tunnel/);
+  assert.match(gi, /!files\/hev-socks5-tunnel\.LICENSE/);
+  // 可复现构建脚本钉住上游提交
+  const bs = fs.readFileSync(path.join(root, 'native/build-hev.sh'), 'utf8');
+  for (const sha of ['f07a24852ef48b90173d2621633e798db0365e75', '6a9b0040b9bde1a342ddfb6860b1ec08aea36e54',
+    '9d9ecaeda89b063111def23cce37c4737a5c177d', '0c82efd10dc67b9e7f159d2c7f5d1dc3c1b5bc11',
+    '8115cd6150ab32500db3d4d8bd8ad7ec6648534c']) {
+    assert.ok(bs.includes(sha), 'missing pinned commit ' + sha);
+  }
+  assert.match(bs, /APP_ABI=arm64-v8a/);
 });

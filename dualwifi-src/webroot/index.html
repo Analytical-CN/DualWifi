@@ -216,6 +216,20 @@
           </div>
           <p class="inline-error" id="tunnel-error" role="status" hidden></p>
           <p class="hint">把下载器、加速器或命令行工具的 SOCKS5 / HTTP 代理指向 127.0.0.1 加本地端口即可（SOCKS5 还支持 UDP ASSOCIATE）；不会自动接管系统流量。服务端程序与用法见仓库 relay-server/。</p>
+          <div class="relay-row">
+            <div class="relay-info">
+              <div class="relay-name">接管所选应用（TUN，无需 VPN）</div>
+              <div class="relay-sub" id="capture-state">已关闭</div>
+            </div>
+            <button type="button" class="switch" id="capture-toggle" role="switch" aria-checked="false" aria-label="接管所选应用" disabled>
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </div>
+          <ul class="split-apps" id="capture-apps"></ul>
+          <p class="hint" id="capture-empty">还没有选择应用。</p>
+          <p class="inline-error" id="capture-error" role="status" hidden></p>
+          <button type="button" id="capture-add" class="btn ghost sm" disabled>添加要接管的应用</button>
+          <p class="hint">用 root TUN 接管所选普通应用的 IPv4 流量：经本机 SOCKS5 进入多路径隧道，不占系统 VPN 槽位，也不改默认出口。系统 DNS 与 IPv6 仍走原网络；扩展 WLAN 未验证、隧道断开或停守护时自动撤销。</p>
         </section>
         <section class="card about">
           <div class="card-title">双频并联</div>

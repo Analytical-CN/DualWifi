@@ -8,6 +8,8 @@ build/
 files/*
 !files/dualwifi.dex
 !files/portal.apk
+!files/hev-socks5-tunnel
+!files/hev-socks5-tunnel.LICENSE
 
 # Gradle / 本地路径
 dualwifi-src/portal-browser/build/

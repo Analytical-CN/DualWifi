@@ -194,7 +194,8 @@
     ['tunnel port must be 1..65535', '服务器端口需在 1–65535 之间。'],
     ['tunnel local port must be 1024..65535', '本地代理端口需在 1024–65535 之间。'],
     ['tunnel token required', '请先填写访问令牌并保存。'],
-    ['invalid tunnel token', '令牌只能包含字母、数字和 . _ ~ + / = -，最多 128 个字符。']
+    ['invalid tunnel token', '令牌只能包含字母、数字和 . _ ~ + / = -，最多 128 个字符。'],
+    ['tunnel capture value must be on or off', '开关参数无效，请刷新面板后重试。']
   ]);
 
   /* ---------------------------------------------------------------------
@@ -266,6 +267,16 @@
               && /^[0-9]{4,5}$/.test(String(localPort)) && lp >= 1024 && lp <= 65535) {
             return command + ' tunnel-config ' + quote(host) + ' ' + p + ' ' + quote(token) + ' ' + lp;
           }
+        }
+        break;
+      case 'tunnel-capture':
+        if (args.length === 1 && (args[0] === 'on' || args[0] === 'off')) {
+          return command + ' tunnel-capture ' + args[0];
+        }
+        break;
+      case 'tunnel-capture-add': case 'tunnel-capture-remove':
+        if (args.length === 1 && validPackage(args[0])) {
+          return command + ' ' + action + " '" + args[0] + "'";
         }
         break;
       case 'portal':
@@ -441,7 +452,7 @@
     currentTab = name;
     $('tabs').dataset.tab = name;
     // 已经选过分流应用时，顺手补一次应用名称（有 5 分钟缓存；不选应用的用户零开销）。
-    if (name === 'settings' && relayApplications().length) ensureAppCatalog().catch(() => {});
+    if (name === 'settings' && (relayApplications().length || captureApplications().length)) ensureAppCatalog().catch(() => {});
     for (const item of tabs) {
       const on = item === name;
       tabEls[item].setAttribute('aria-selected', on ? 'true' : 'false');
@@ -467,11 +478,12 @@
       if (el) el.disabled = busy || !ready || ownerBusy;
     }
     for (const id of ['proxy-toggle', 'split-toggle', 'proxy-port', 'proxy-port-save', 'split-add',
-      'tunnel-toggle', 'tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port', 'tunnel-save']) {
+      'tunnel-toggle', 'tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port', 'tunnel-save',
+      'capture-toggle', 'capture-add']) {
       const el = $(id);
       if (el) el.disabled = busy || !ready;
     }
-    for (const el of document.querySelectorAll('[data-split-remove], .app-row')) {
+    for (const el of document.querySelectorAll('[data-split-remove], [data-capture-remove], .app-row')) {
       el.disabled = busy || !ready;
     }
     $('connect-password').disabled = busy || !ready;
@@ -540,8 +552,11 @@
   let relayRefreshTimer = 0;
   const APP_CATALOG_TTL_MS = 5 * 60 * 1000;
   let tunnel = { enabled: false, host: '', port: 0, localPort: 1081, hasToken: false,
-    state: 'off', paths: 0, localRunning: false, error: '' };
+    state: 'off', paths: 0, localRunning: false, error: '',
+    captureEnabled: false, captureApps: [], captureActive: false, captureUidCount: 0, captureError: '' };
   let tunnelSig = '';
+  let captureAppsSig = '';
+  let appSheetTarget = 'relay';
   function readTunnel(value) {
     const t = value && typeof value === 'object' ? value : {};
     const hostOk = (h) => typeof h === 'string' && h.length <= 253
@@ -557,13 +572,43 @@
       state: ['off', 'connecting', 'up', 'error'].includes(t.state) ? t.state : 'off',
       paths: Number.isSafeInteger(t.paths) && t.paths >= 0 ? t.paths : 0,
       localRunning: t.localRunning === true,
-      error: typeof t.error === 'string' ? t.error : ''
+      error: typeof t.error === 'string' ? t.error : '',
+      captureEnabled: t.capture === true,
+      captureApps: Array.isArray(t.captureApps)
+        ? t.captureApps.filter((p) => validPackage(p)) : [],
+      captureActive: t.captureActive === true,
+      captureUidCount: Number.isSafeInteger(t.captureUidCount) ? t.captureUidCount : 0,
+      captureError: typeof t.captureError === 'string' ? t.captureError : ''
     };
+  }
+  function captureApplications() { return Array.isArray(tunnel.captureApps) ? tunnel.captureApps : []; }
+  function renderCaptureApps() {
+    const apps = captureApplications();
+    const sig = apps.join('\n') + '|' + (appCatalog ? '1' : '0');
+    $('capture-empty').hidden = apps.length > 0;
+    if (sig === captureAppsSig) return;
+    captureAppsSig = sig;
+    const list = $('capture-apps');
+    list.textContent = '';
+    for (const pkg of apps) {
+      const entry = appEntry(pkg);
+      const li = document.createElement('li');
+      const info = text('div', '', 'split-app-info');
+      info.append(text('span', entry.label || pkg, 'split-app-name'), text('span', pkg, 'split-app-pkg'));
+      const remove = text('button', '移除', 'btn ghost sm');
+      remove.type = 'button';
+      remove.dataset.captureRemove = pkg;
+      remove.setAttribute('aria-label', '移除接管 ' + (entry.label || pkg));
+      li.append(info, remove);
+      list.append(li);
+    }
   }
   function renderTunnel() {
     const sig = [tunnel.enabled, tunnel.host, tunnel.port, tunnel.localPort, tunnel.hasToken,
-      tunnel.state, tunnel.paths, tunnel.localRunning, tunnel.error].join('|');
-    if (sig === tunnelSig) return;
+      tunnel.state, tunnel.paths, tunnel.localRunning, tunnel.error,
+      tunnel.captureEnabled, tunnel.captureActive, tunnel.captureUidCount, tunnel.captureError,
+      captureApplications().join('\u0001')].join('|');
+    if (sig === tunnelSig) { renderCaptureApps(); return; }
     tunnelSig = sig;
     $('tunnel-toggle').setAttribute('aria-checked', tunnel.enabled ? 'true' : 'false');
     const hostInput = $('tunnel-host');
@@ -584,12 +629,25 @@
     const err = tunnel.error || '';
     $('tunnel-error').hidden = !err;
     $('tunnel-error').textContent = err;
+    $('capture-toggle').setAttribute('aria-checked', tunnel.captureEnabled ? 'true' : 'false');
+    let ctext;
+    if (!tunnel.captureEnabled) ctext = '已关闭';
+    else if (tunnel.captureError) ctext = '已开启，未生效（见下方原因）';
+    else if (tunnel.captureActive) ctext = '已生效 · ' + tunnel.captureUidCount + ' 个应用经 TUN';
+    else if (!tunnel.enabled) ctext = '已开启，等待多路径隧道开启';
+    else ctext = '已开启，等待隧道连通所选应用';
+    $('capture-state').textContent = ctext;
+    const cerr = tunnel.captureError || '';
+    $('capture-error').hidden = !cerr;
+    $('capture-error').textContent = cerr;
+    renderCaptureApps();
   }
   function applyTunnelReply(reply) {
     const next = readTunnel(reply && reply.tunnel);
     tunnel = Object.assign({}, tunnel, {
       enabled: next.enabled, host: next.host, port: next.port, localPort: next.localPort,
-      hasToken: next.hasToken, error: ''
+      hasToken: next.hasToken, error: '',
+      captureEnabled: next.captureEnabled, captureApps: next.captureApps
     });
     tunnelSig = '';
     renderTunnel();
@@ -641,6 +699,16 @@
       const reply = await request(next ? 'tunnel-on' : 'tunnel-off');
       applyTunnelReply(reply);
       toast(next ? '多路径隧道已开启' : '多路径隧道已关闭');
+    });
+  }
+
+  function toggleCapture() {
+    if (busy || !hasBridge || !ready) return;
+    const next = !tunnel.captureEnabled;
+    operate(next ? '正在开启 TUN 接管…' : '正在关闭 TUN 接管…', async () => {
+      const reply = await request('tunnel-capture', [next ? 'on' : 'off']);
+      applyTunnelReply(reply);
+      toast(next ? '已开启 TUN 接管' : '已关闭 TUN 接管');
     });
   }
 
@@ -744,7 +812,9 @@
       appCatalogAt = Date.now();
       appCatalogLoading = null;
       splitAppsSig = '';
+      captureAppsSig = '';
       renderSplitApps();
+      renderCaptureApps();
       if (appSheetOpen) renderAppCandidates();
       return appCatalog;
     }, (error) => { appCatalogLoading = null; throw error; });
@@ -764,7 +834,7 @@
       list.append(text('li', '没有匹配的应用。', 'app-empty'));
       return;
     }
-    const selected = new Set(relayApplications());
+    const selected = new Set(appSheetTarget === 'capture' ? captureApplications() : relayApplications());
     for (const app of items) {
       const li = document.createElement('li');
       const row = document.createElement('button');
@@ -783,8 +853,13 @@
       list.append(li);
     }
   }
-  function openApps() {
+  function openApps(target) {
     if (busy || !hasBridge || !ready) return;
+    appSheetTarget = target === 'capture' ? 'capture' : 'relay';
+    $('app-title').textContent = appSheetTarget === 'capture' ? '选择要接管的应用' : '选择应用';
+    $('app-desc').textContent = appSheetTarget === 'capture'
+      ? '列出已授予网络权限的应用；点选即加/移除接管名单（普通应用生效，系统应用会被忽略）。'
+      : '列出已授予网络权限的应用；点选即保存，再点一次移除。';
     appSheetOpen = true;
     appReturnFocus = document.activeElement;
     appQuery = '';
@@ -815,12 +890,18 @@
   }
   async function toggleSplitApp(pkg) {
     if (busy || !hasBridge || !ready || !validPackage(pkg)) return;
-    const adding = !relayApplications().includes(pkg);
+    const capture = appSheetTarget === 'capture';
+    const adding = !(capture ? captureApplications() : relayApplications()).includes(pkg);
     busy = true;
     controls();
     try {
-      const reply = await request(adding ? 'relay-add' : 'relay-remove', [pkg]);
-      applyRelayReply(reply);
+      if (capture) {
+        const reply = await request(adding ? 'tunnel-capture-add' : 'tunnel-capture-remove', [pkg]);
+        applyTunnelReply(reply);
+      } else {
+        const reply = await request(adding ? 'relay-add' : 'relay-remove', [pkg]);
+        applyRelayReply(reply);
+      }
       $('app-list-error').hidden = true;
       toast((adding ? '已添加：' : '已移除：') + (appEntry(pkg).label || pkg));
     } catch (error) {
@@ -1709,9 +1790,22 @@
     });
   });
 
-  /* ---- 多路径隧道：开关 / 保存配置 ---- */
+  /* ---- 多路径隧道：开关 / 保存配置 / TUN 接管所选应用 ---- */
   $('tunnel-toggle').addEventListener('click', toggleTunnel);
   $('tunnel-save').addEventListener('click', saveTunnel);
+  $('capture-toggle').addEventListener('click', toggleCapture);
+  $('capture-add').addEventListener('click', () => openApps('capture'));
+  $('capture-apps').addEventListener('click', (event) => {
+    const btn = event.target && event.target.closest ? event.target.closest('[data-capture-remove]') : null;
+    if (!btn || btn.disabled || busy || !ready) return;
+    const pkg = btn.dataset.captureRemove;
+    if (!validPackage(pkg)) return;
+    operate('正在移除接管应用…', async () => {
+      const reply = await request('tunnel-capture-remove', [pkg]);
+      applyTunnelReply(reply);
+      toast('已移除接管：' + (appEntry(pkg).label || pkg));
+    });
+  });
   for (const id of ['tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port']) {
     $(id).addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); saveTunnel(); }

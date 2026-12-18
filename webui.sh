@@ -171,5 +171,6 @@ elif [ "$1" = portal ]; then
   exit 1
 else
   via_channel "$@" </dev/null && exit 0
-  exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli "$@"
+  # 守护不在时退化为起 JVM：这些动作不需要 stdin，显式关闭避免 adb/su 的 pty 让它等不到 EOF。
+  exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli "$@" </dev/null
 fi
