@@ -12,135 +12,182 @@
   <script defer src="app.js"></script>
 </head>
 <body>
-  <main class="shell">
+  <div class="app" id="app">
+    <!-- 顶栏：品牌标 + 标题（版本来自 module.prop）+ 服务状态胶囊。sticky 保持滚动时仍能看到服务状态。 -->
     <header class="topbar">
-      <div class="titles">
-        <h1>双频并联<span id="version" class="version" aria-label="版本号"></span></h1>
-        <p class="lead">主 WLAN 不动，再接入另一频段的扩展链路。</p>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+            <path d="M3.4 9.4a13 13 0 0 1 6.4-3.6"/>
+            <path d="M14.2 5.8a13 13 0 0 1 6.4 3.6"/>
+            <path d="M6.5 12.6a8.5 8.5 0 0 1 3.3-2.4"/>
+            <path d="M14.2 10.2a8.5 8.5 0 0 1 3.3 2.4"/>
+            <path d="M9.4 15.7a4.4 4.4 0 0 1 2.6-1.5"/>
+            <path d="M12 15.7a4.4 4.4 0 0 1 2.6 1.5"/>
+            <circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none"/>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1>双频并联<span id="version" class="version" aria-label="版本号"></span></h1>
+          <p class="lead">主 WLAN 不动，再接入另一频段的扩展链路。</p>
+        </div>
       </div>
       <span class="badge" id="device-state" data-tone="pending">读取中</span>
     </header>
-    <!-- 只有在守护确实没跑时才出现。它是人工兜底：守护被系统杀掉之后，
-         面板是用户唯一能碰到模块的地方，不能让他去开终端。 -->
-    <p class="hint service-down" id="service-hint" hidden>
-      服务未运行，扩展链路不会自动建立。<span id="service-age"></span>
-      <button type="button" id="start-service" class="link-btn">启动服务</button>
-    </p>
 
-    <!-- 主 WLAN：整个面板里唯一"现在是什么"的大字信息，所以用图标块 + 大字立住层级。 -->
-    <section class="card hero">
-      <span class="hero-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
-          <path d="M2.6 8.6a15 15 0 0 1 18.8 0"/>
-          <path d="M5.9 12.3a10 10 0 0 1 12.2 0"/>
-          <path d="M9.1 15.9a5 5 0 0 1 5.8 0"/>
-          <circle cx="12" cy="19.2" r="1.4" fill="currentColor" stroke="none"/>
-        </svg>
-      </span>
-      <div class="hero-body">
-        <span class="label">主 WLAN</span>
-        <span class="hero-ssid">
-          <bdi id="primary-ssid" data-state="off">未连接</bdi>
-          <span class="chip" id="primary-chip" hidden></span>
-        </span>
-      </div>
-      <span class="hero-side">
-        <!-- 主网的验证状态：绿=已验证，橙=需要认证，灰=没有主网，不画=不知道。
-             用状态点明示，让"连着但上不了网"能一眼看出。 -->
-        <span class="dot" id="primary-dot" aria-hidden="true"></span>
-        <button type="button" id="primary-portal" class="link-btn" hidden>去认证</button>
-        <!-- 设置入口。门户登录归属这类"定一次就不动"的选项不该占主界面，
-             收进设置里；主界面只留"现在是什么"。 -->
-        <button type="button" id="settings-open" class="icon-btn" aria-label="设置" title="设置"
-          aria-haspopup="dialog" aria-controls="settings-layer" aria-expanded="false">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3"/>
-            <path d="M19.1 14.6a1.6 1.6 0 0 0 .32 1.77l.06.06a1.9 1.9 0 1 1-2.69 2.69l-.06-.06a1.6 1.6 0 0 0-1.77-.32 1.6 1.6 0 0 0-.97 1.47v.17a1.9 1.9 0 1 1-3.8 0v-.09a1.6 1.6 0 0 0-1.05-1.47 1.6 1.6 0 0 0-1.77.32l-.06.06a1.9 1.9 0 1 1-2.69-2.69l.06-.06a1.6 1.6 0 0 0 .32-1.77 1.6 1.6 0 0 0-1.47-.97h-.17a1.9 1.9 0 1 1 0-3.8h.09a1.6 1.6 0 0 0 1.47-1.05 1.6 1.6 0 0 0-.32-1.77l-.06-.06a1.9 1.9 0 1 1 2.69-2.69l.06.06a1.6 1.6 0 0 0 1.77.32h.08a1.6 1.6 0 0 0 .97-1.47v-.17a1.9 1.9 0 1 1 3.8 0v.09a1.6 1.6 0 0 0 .97 1.47 1.6 1.6 0 0 0 1.77-.32l.06-.06a1.9 1.9 0 1 1 2.69 2.69l-.06.06a1.6 1.6 0 0 0-.32 1.77v.08a1.6 1.6 0 0 0 1.47.97h.17a1.9 1.9 0 1 1 0 3.8h-.09a1.6 1.6 0 0 0-1.47.97z"/>
-          </svg>
-        </button>
-      </span>
-    </section>
-
-    <section class="group">
-      <header class="group-head">
-        <h2 id="ext-title">扩展 WLAN</h2>
-        <span class="group-actions">
-          <!-- 「诊断」是把"卡在哪一段"说清的唯一入口：选网 / 系统受理 / 链路 / 门户。
-               连接失败时面板也会自动跑一次，这里留个手动入口，用户随时能问。 -->
-          <button type="button" id="diagnose" class="link-btn" disabled>诊断</button>
-          <button type="button" id="scan" class="link-btn" disabled>刷新</button>
-        </span>
-      </header>
-      <div class="card">
-        <!-- 加载动效：只在「扩展 WLAN」标题下的卡片顶部跑一条细流光带（首屏等待 / 扫描，
-             延迟 280ms 才点亮，见 app.js）。不再有骨架占位/转圈，打开就是完整界面。 -->
-        <div class="loading-bar" aria-hidden="true"></div>
-        <ul id="list" class="networks"></ul>
-        <!-- 空态：图标 + 一句说明 + 下一步。默认可见：第一帧就有完整界面，不等数据。
-             文案由脚本写进 #empty-text，图标不跟着被 textContent 抹掉。 -->
-        <div id="empty" class="empty">
-          <svg class="empty-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-            <path d="M2.6 8.6a15 15 0 0 1 18.8 0"/>
-            <path d="M5.9 12.3a10 10 0 0 1 12.2 0"/>
-            <path d="M9.1 15.9a5 5 0 0 1 5.8 0"/>
-            <circle cx="12" cy="19.2" r="1.4" fill="currentColor" stroke="none"/>
-          </svg>
-          <p id="empty-text">正在读取附近网络…</p>
-        </div>
-      </div>
-      <p class="hint" id="hint" hidden></p>
-      <!-- 「已保存但连不上」时的唯一出口：路由器改了密码，或换了同名新网络。
-           正常流程（未保存的网络）点行就弹密码框，不需要这里。 -->
-      <p class="repw-row" id="repw-row" hidden>
-        <button type="button" id="repw" class="link-btn">重输密码</button>
+    <main class="stage">
+      <!-- 只在守护确实没跑时出现。它是人工兜底：守护被系统杀掉之后，面板是唯一能碰到模块的地方。 -->
+      <p class="alert" id="service-hint" hidden>
+        <span class="alert-dot" aria-hidden="true"></span>
+        <span class="alert-text">服务未运行，扩展链路不会自动建立。<span id="service-age"></span></span>
+        <button type="button" id="start-service" class="btn danger sm">启动服务</button>
       </p>
-    </section>
 
-    <p class="feedback" id="feedback" role="status" aria-atomic="true">正在检测管理器桥接…</p>
-    <noscript><p class="feedback">此面板需要 JavaScript，请从管理器打开。</p></noscript>
+      <!-- ============================================================ 连接页 -->
+      <section class="panel" id="panel-link" role="tabpanel" aria-labelledby="tab-link">
+        <!-- 主 WLAN：唯一的"现在是什么"大字信息。图标块 + 大字 SSID + 顶部光斑 -->
+        <section class="card hero" id="hero-card" aria-label="主 WLAN">
+          <span class="hero-glow" aria-hidden="true"></span>
+          <div class="hero-row">
+            <span class="hero-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                <path d="M2.6 8.6a15 15 0 0 1 18.8 0"/>
+                <path d="M5.9 12.3a10 10 0 0 1 12.2 0"/>
+                <path d="M9.1 15.9a5 5 0 0 1 5.8 0"/>
+                <circle cx="12" cy="19.2" r="1.4" fill="currentColor" stroke="none"/>
+              </svg>
+            </span>
+            <div class="hero-main">
+              <div class="hero-label">
+                <span class="label">主 WLAN</span>
+                <span class="chip" id="primary-chip" hidden></span>
+              </div>
+              <div class="hero-ssid"><bdi id="primary-ssid" data-state="off">未连接</bdi></div>
+            </div>
+            <div class="hero-side">
+              <!-- 状态点：ok=已验证，warn=需要认证，off=没有主网，缺省=不知道（不画） -->
+              <span class="dot" id="primary-dot" aria-hidden="true"></span>
+              <button type="button" id="primary-portal" class="btn soft sm" hidden>去认证</button>
+            </div>
+          </div>
+          <p class="hero-meta" id="primary-meta" data-state="off">正在读取主网状态…</p>
+        </section>
 
-    <p id="portal-result" class="portal-result" role="status" hidden></p>
-    <p class="privacy">网页认证在独立门户浏览器中打开，需手动完成。本面板不访问门户网页，也不收集或重放登录凭据。</p>
+        <section class="group" aria-labelledby="ext-title">
+          <div class="group-head">
+            <h2 id="ext-title">扩展 WLAN</h2>
+            <div class="group-actions">
+              <button type="button" id="diagnose" class="btn ghost sm" disabled>诊断</button>
+              <button type="button" id="scan" class="btn soft sm" disabled>
+                <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                  <path d="M20 11a8 8 0 1 0-2.35 6.1"/>
+                  <path d="M20 5.5V11h-5.4"/>
+                </svg>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+          <!-- 列表区（扩展 WLAN 标题下方）：加载动效只放在顶部这条细流光带上；
+               首屏等待与真扫描共用，延迟 280ms 才点亮（见 app.js syncLoading）。
+               没有骨架占位：第一帧就是完整界面 + 空态文案。 -->
+          <div class="list-region">
+            <div class="loading-bar" aria-hidden="true"></div>
+            <ul id="list" class="networks"></ul>
+            <div id="empty" class="empty card">
+              <span class="empty-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                  <path d="M2.6 8.6a15 15 0 0 1 18.8 0"/>
+                  <path d="M5.9 12.3a10 10 0 0 1 12.2 0"/>
+                  <path d="M9.1 15.9a5 5 0 0 1 5.8 0"/>
+                  <circle cx="12" cy="19.2" r="1.4" fill="currentColor" stroke="none"/>
+                </svg>
+              </span>
+              <p id="empty-text">正在读取附近网络…</p>
+            </div>
+          </div>
+          <p class="hint" id="hint" hidden></p>
+          <!-- 「已保存但连不上」时的唯一出口：路由器改了密码，或换了同名新网络。 -->
+          <p class="repw-row" id="repw-row" hidden>
+            <button type="button" id="repw" class="btn ghost sm">重输密码</button>
+          </p>
+        </section>
 
-    <div id="password-home">
-      <section id="password-panel" hidden aria-labelledby="password-title" aria-describedby="password-network">
+        <p class="feedback" id="feedback" role="status" aria-atomic="true">正在检测管理器桥接…</p>
+        <p id="portal-result" class="portal-result" role="status" hidden></p>
+      </section>
+
+      <!-- ============================================================ 诊断页 -->
+      <section class="panel" id="panel-diag" role="tabpanel" aria-labelledby="tab-diag" hidden>
+        <section class="card diag-intro">
+          <div class="card-title">卡在哪一段</div>
+          <p class="card-desc">按「选网 → 系统受理 → 链路 → 门户」四段给出此刻结论，内容全部来自模块自己记下的阶段与扫描缓存；判不出来的会明说，不猜原因。</p>
+          <button type="button" id="diagnose-run" class="btn primary" disabled>开始诊断</button>
+        </section>
+        <div id="diag-result" class="diag-result" aria-live="polite">
+          <div class="empty card">
+            <span class="empty-ico" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="8.2"/>
+                <path d="M14.8 9.2l-1.6 4-4 1.6 1.6-4z"/>
+              </svg>
+            </span>
+            <p class="empty-text">点「开始诊断」，查看此刻卡在哪一段。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================ 设置页 -->
+      <section class="panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+        <section class="card">
+          <div class="card-title">门户登录窗口</div>
+          <p class="card-desc">需要网页认证时，由系统登录页还是模块浏览器来打开。</p>
+          <div class="seg" id="portal-owner-seg" data-owner="system" role="radiogroup" aria-label="门户登录窗口">
+            <span class="seg-ind" aria-hidden="true"></span>
+            <button type="button" class="seg-item" id="portal-owner-system" role="radio" data-owner="system" aria-checked="true" disabled>系统窗口</button>
+            <button type="button" class="seg-item" id="portal-owner-module" role="radio" data-owner="module" aria-checked="false" disabled>模块窗口</button>
+          </div>
+          <p class="hint" id="portal-owner-hint" hidden></p>
+          <p class="hint">系统窗口是 Android 自带的登录页；模块窗口是模块自带浏览器，会从密码保险箱里把账号预先填好，点一下即可登录。系统窗口保留，可随时切回。</p>
+        </section>
+        <section class="card about">
+          <div class="card-title">双频并联</div>
+          <p class="card-desc">主 WLAN 保持不动，在互补频段上并行建立一条扩展链路。面板只调用本机模块接口，不访问门户网页，也不收集或重放登录凭据。</p>
+          <p class="card-foot">GPL-3.0 · 状态与配置都落在设备本地</p>
+        </section>
+      </section>
+    </main>
+
+    <!-- 底部标签栏：滑块指示条由 data-tab 驱动，切换有滑动过渡 -->
+    <nav class="tabbar" aria-label="主导航">
+      <div class="tabbar-inner" id="tabs" role="tablist" aria-label="功能页" data-tab="link">
+        <span class="tab-ind" aria-hidden="true"></span>
+        <button type="button" class="tab-btn" id="tab-link" role="tab" aria-selected="true" aria-controls="panel-link">连接</button>
+        <button type="button" class="tab-btn" id="tab-diag" role="tab" aria-selected="false" aria-controls="panel-diag">诊断</button>
+        <button type="button" class="tab-btn" id="tab-settings" role="tab" aria-selected="false" aria-controls="panel-settings">设置</button>
+      </div>
+    </nav>
+  </div>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <!-- 密码输入：从底部升起的 sheet；背景整块 inert，焦点圈在 sheet 内 -->
+  <div id="password-home">
+    <div id="password-layer" class="sheet-layer" hidden>
+      <div class="sheet-scrim" id="password-scrim"></div>
+      <section id="password-panel" class="sheet" role="dialog" aria-modal="true" aria-labelledby="password-title" aria-describedby="password-network">
+        <span class="sheet-grab" aria-hidden="true"></span>
         <h2 id="password-title">输入 Wi-Fi 密码</h2>
         <p id="password-network" class="subtitle" dir="auto"></p>
         <label for="password">密码</label>
         <input id="password" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="64">
-        <p id="password-error" class="feedback" data-tone="error" role="status" hidden></p>
-        <div class="dialog-actions"><button type="button" id="cancel-password">取消</button><button type="button" id="connect-password" class="accent">连接</button></div>
-      </section>
-    </div>
-
-    <!-- 设置面板：从底部升起。只放"定一次就不动"的选项，主界面永远只回答"现在是什么"。
-         门户登录从主界面挪进来，是因为它是配置项，不是主网状态。 -->
-    <div class="sheet-layer" id="settings-layer" hidden>
-      <div class="sheet-scrim" id="settings-scrim"></div>
-      <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-        <header class="sheet-head">
-          <h2 id="settings-title">设置</h2>
-          <button type="button" id="settings-close" class="icon-btn" aria-label="关闭设置">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-              <path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>
-            </svg>
-          </button>
-        </header>
-
-        <div class="card">
-          <div class="row">
-            <span class="label">门户登录</span>
-            <span class="value">
-              <span class="chip" id="portal-owner-chip">系统窗口</span>
-              <button type="button" id="portal-owner-toggle" class="link-btn" disabled>改用模块</button>
-            </span>
-          </div>
+        <p id="password-error" class="inline-error" role="status" hidden></p>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-password" class="btn ghost">取消</button>
+          <button type="button" id="connect-password" class="btn primary">连接</button>
         </div>
-        <!-- 说明放在卡片外：卡片内只留「标签 + 状态 + 动作」一行。 -->
-        <p class="hint" id="portal-owner-hint" hidden></p>
-        <p class="hint">门户登录指校园网这类「连上后还要在网页里认证」的场景。系统窗口是 Android 自带的登录页；模块窗口是模块自带的浏览器，会从密码保险箱里把账号预先填好。</p>
       </section>
     </div>
-  </main>
+  </div>
+  <noscript><p class="feedback">此面板需要 JavaScript，请从管理器打开。</p></noscript>
 </body>
 </html>

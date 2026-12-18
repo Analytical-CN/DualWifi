@@ -1241,21 +1241,26 @@ test('诊断在链路已建成时不许再说「不在扫描缓存里」', () =>
   assert.match(cli, /seenAgeMs > 60000L/);
 });
 
-test('门户登录必须待在设置面板里，不许回到主界面', () => {
-  // 主界面只回答"现在是什么"，配置项收进设置。v1.17 刚把门户登录从主网卡里拆出来，
-  // 别再让它粘回去：主网状态卡上只有图标、SSID、状态点和设置入口。
-  const sheet = html.match(/<section class="sheet"[\s\S]*?<\/section>/);
-  assert.ok(sheet, 'index.html 必须有一个设置面板（section.sheet）');
-  for (const id of ['portal-owner-toggle', 'portal-owner-chip', 'portal-owner-hint']) {
-    assert.ok(sheet[0].includes('id="' + id + '"'), id + ' 应当位于设置面板内');
+test('门户登录归属收在设置页，不许回到主界面', () => {
+  // 设置已改为底部标签页：主界面只回答"现在是什么"，配置项都在 #panel-settings。
+  const linkPanel = html.slice(html.indexOf('id="panel-link"'), html.indexOf('id="panel-diag"'));
+  const settingsPanel = html.slice(html.indexOf('id="panel-settings"'), html.indexOf('</main>'));
+  assert.ok(linkPanel.length > 0 && settingsPanel.length > 0, '连接页与设置页都必须存在');
+  for (const id of ['portal-owner-seg', 'portal-owner-system', 'portal-owner-module', 'portal-owner-hint']) {
+    assert.ok(settingsPanel.includes('id="' + id + '"'), id + ' 应当位于设置面板内');
   }
-  const hero = html.match(/<section class="card hero"[\s\S]*?<\/section>/);
-  assert.ok(hero, '主 WLAN 卡必须存在');
-  assert.ok(hero[0].includes('id="settings-open"'), '主 WLAN 卡上必须有设置入口');
-  assert.ok(!hero[0].includes('portal-owner'), '门户登录不许再出现在主 WLAN 卡里');
-  // 开关只有一处：脚本里点开面板不发命令，真正的切换仍走 portal-owner 子命令。
-  assert.match(app, /settingsLayer\.hidden = false/);
-  assert.match(app, /delete document\.body\.dataset\.settings/);
+  assert.ok(!/portal-owner/.test(linkPanel), '门户登录归属不许出现在主界面');
+  assert.match(html, /id="tab-settings"[^>]*aria-controls="panel-settings"/, '设置标签要指向设置面板');
+  assert.match(html, /id="portal-owner-seg"[^>]*role="radiogroup"/, '设置页里是分段单选控件');
+  assert.match(html, /id="portal-owner-system"[^>]*role="radio"[^>]*aria-checked="true"/);
+  assert.match(html, /id="portal-owner-module"[^>]*role="radio"[^>]*aria-checked="false"/);
+  // 分段控件点选即请求 portal-owner 子命令；当前值来自 status，不由本地猜。
+  assert.match(app, /\$\('portal-owner-seg'\)\.addEventListener\('click'/);
+  assert.match(app, /request\('portal-owner', \[next\]\)/);
+  assert.match(app, /renderPortalOwner\(\(raw\.portalOwner \|\| status\.portalOwner\) === 'module'/);
+  assert.match(app, /seg\.dataset\.owner = portalOwner/);
+  assert.match(app, /btn\.setAttribute\('aria-checked', owner === portalOwner \? 'true' : 'false'\)/);
+  assert.ok(!/settings-layer|settings-open|settings-close/.test(html + app), '旧的设置浮层已移除');
 });
 
 test('已验证的链路不许再弹门户，探针不许关窗', () => {
@@ -1319,7 +1324,7 @@ test('已验证的链路不许再弹门户，探针不许关窗', () => {
     'readPrimary 里未验证的主网也要请求重测');
 });
 
-test('面板列表按行签名增量复用：没变化的行不重建、不丢密码面板与焦点', () => {
+test('面板列表按行签名增量复用：只重建变化行，密码 sheet 管焦点', () => {
   const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
   const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
@@ -1339,12 +1344,18 @@ test('面板列表按行签名增量复用：没变化的行不重建、不丢�
     'render 开头不许无条件 closePassword（刷新会把正在输入的字清掉）');
   assert.match(js, /if \(pending && !group\.some\(\(net\) => rowKey\(net\) === rowKey\(pending\.net\)\)\) closePassword\(\);/,
     '只有待输入网络已不在列表里才关密码面板');
-  // 设置浮层焦点管理：背景 inert + 焦点圈 + aria-expanded。
-  assert.match(js, /for \(const node of shellSiblings\) node\.inert = true;/, '设置打开时背景要 inert');
-  assert.match(js, /settingsLayer\.addEventListener\('keydown', \(event\) => \{[\s\S]{0,400}event\.shiftKey/,
-    '设置浮层要圈住 Tab 焦点');
-  assert.match(js, /setAttribute\('aria-expanded', 'true'\)/, '设置按钮要同步展开状态');
-  assert.match(page, /aria-controls="settings-layer"/, '设置按钮要指向浮层');
+  // 行是独立卡片：信号图标块 + 名称 + 状态胶囊 + 箭头（同一节点复用，不加循环动画）
+  assert.match(js, /const signal = text\('span', '', 'signal'\);/);
+  assert.match(js, /body\.append\(text\('bdi', net\.ssid \|\| '隐藏网络', 'net-name'\)\);/);
+  // 密码 sheet 是模态层：背景 inert + 焦点圈在层内 + 关闭后把焦点还给触发按钮。
+  assert.match(js, /if \(app\) app\.inert = true;/, '密码 sheet 打开时背景 inert');
+  assert.match(js, /\$\('password-layer'\)\.addEventListener\('keydown', \(event\) => \{[\s\S]{0,400}event\.shiftKey/, '密码 sheet 要圈住 Tab 焦点');
+  assert.match(js, /if \(restoreFocus && back\) back\.focus\(\);/, '关闭后焦点还给触发按钮');
+  assert.match(page, /id="password-layer"[\s\S]{0,360}aria-modal="true"/, '密码层是模态对话框');
+  assert.match(page, /id="tab-settings" role="tab" aria-selected="false" aria-controls="panel-settings"/,
+    '设置是底部标签页，需 aria-controls 指向设置面板');
+  assert.match(css, /\.tabbar-inner\[data-tab="settings"\] \.tab-ind \{ transform: translateX\(200%\); \}/,
+    '标签指示器随设置页滑到第三格');
   assert.match(page, /name="theme-color" content="#F4F5F7" media="\(prefers-color-scheme: light\)"/,
     '浅色主题色要交给系统，减少启动时的色闪');
   assert.match(page, /name="theme-color" content="#0B0B0D" media="\(prefers-color-scheme: dark\)"/,
@@ -1515,12 +1526,12 @@ test('扫描缓存为空时用候选池兜底发单，扫描坏了也能继续�
   assert.match(fn, /POOL_TTL_MS/);
 });
 
-test('面板美化与渲染基线：细滚动条、进入即界面（无骨架）、局部加载动效、空态图标、无整屏模糊', () => {
+test('面板美化与渲染基线：细滚动条、进入即界面（无骨架）、局部加载动效、无整屏模糊', () => {
   const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
   const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
 
-  // 细滚动条（设置浮层是唯一滚动容器）
+  // 细滚动条（滚动容器统一）
   assert.match(css, /::-webkit-scrollbar \{ width: 4px; height: 4px; \}/, '要有自定义细滚动条');
   assert.match(css, /::-webkit-scrollbar-thumb \{ background: var\(--soft-2\); border-radius: var\(--r-pill\); \}/);
 
@@ -1529,7 +1540,7 @@ test('面板美化与渲染基线：细滚动条、进入即界面（无骨架�
   assert.ok(!page.includes('list-skeleton'), 'HTML 不许再有骨架占位');
   assert.ok(!/\.skeleton|shimmer|data-skeleton/.test(css), 'CSS 不再有骨架/扫光样式');
   assert.ok(!/const skeleton =/.test(js), '脚本不再切骨架屏');
-  assert.match(page, /<div id="empty" class="empty">/, '空态容器默认可见（第一帧即完整界面）');
+  assert.match(page, /<div id="empty" class="empty card">/, '空态容器默认可见（第一帧即完整界面）');
   assert.match(js, /const LOADING_SHOW_MS = 280;/, '加载动效延迟出现，避免快路径闪烁');
   assert.match(js, /const loadingNow = \(\) => booting \|\| scanning;/, '首屏等待与真扫描共用加载态');
   assert.match(js, /function syncLoading\(\)/, '渲染末尾同步加载态');
@@ -1537,9 +1548,9 @@ test('面板美化与渲染基线：细滚动条、进入即界面（无骨架�
   assert.match(js, /document\.body\.dataset\.loading = '1';/);
   assert.match(js, /delete document\.body\.dataset\.loading;/, '等待结束必须撤掉动效');
   assert.match(js, /scanFailed = true;[\s\S]{0,80}throw error;/, '扫描失败仍要记账');
-  assert.match(css, /\@keyframes sweep \{/, '流光条走 transform 扫动');
+  assert.match(css, /@keyframes sweep \{/, '流光条走 transform 扫动');
   assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{/);
-  assert.match(css, /body\[data-loading="1"\] \.empty-icon \{ animation: breathe/, '等待时空态图标呼吸');
+  assert.match(css, /body\[data-loading="1"\] \.empty-ico \{ animation: breathe/, '等待时空态图标呼吸');
   assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{ animation: none; width: 100%; opacity: \.5; \}/, '减少动效时停');
 
   // 图标体系：内联 SVG、24 网格、统一 1.7 线宽（HTML 与脚本生成的列表图标都算）
@@ -1551,26 +1562,27 @@ test('面板美化与渲染基线：细滚动条、进入即界面（无骨架�
   assert.ok(!/viewBox="(?!0 0 24 24)/.test(page), '图标统一 24 网格');
 
   // 空态：图标 + 文案分开放（textContent 只改 #empty-text，不能把图标抹掉）
-  assert.match(page, /<div id="empty" class="empty"/, '空态要有容器装图标');
+  assert.match(page, /<div id="empty" class="empty card"/, '空态要有容器装图标');
   assert.match(page, /<p id="empty-text">/, '空态文案要有独立节点');
+  assert.match(page, /<span class="empty-ico"/, '空态图标块独立存在');
   assert.match(js, /\$\('empty-text'\)\.textContent = group\.length > 0 \? ''/, '脚本只写 #empty-text');
   assert.ok(!/\$\('empty'\)\.textContent/.test(js), '不许再对 #empty 整体 textContent（会抹掉图标）');
 
   // 性能：整屏遮罩不再做背景模糊；行近似虚拟化；焦点环不吃元素圆角
   assert.ok(!/backdrop-filter/.test(css), '整屏背景模糊已删');
   assert.match(css, /content-visibility: auto;/, '列表行屏外跳过渲染');
-  assert.match(css, /contain-intrinsic-size: auto 56px;/, '记住真实行高，避免滚动条跳动');
-  assert.ok(!/:focus-visible \{ outline: 2px solid var\(--accent\); outline-offset: 2px; border-radius/.test(css),
-    '焦点环不能覆盖元素自身圆角');
+  assert.match(css, /contain-intrinsic-size: auto 60px;/, '记住真实行高，避免滚动条跳动');
+  assert.match(css, /:focus-visible \{ outline: 2px solid var\(--accent\); outline-offset: 2px; \}/, '焦点环不覆盖元素圆角');
 
   // 状态反馈：已联网行选中态、禁用按钮去强调色
   assert.match(js, /pick\.dataset\.current = connected && !portal && link\?\.validated === true \? '1' : '0';/,
     '已联网行要有选中态，且只认已验证');
   assert.match(css, /\.network\[data-current="1"\] \{ background: var\(--ok-soft\)/, '选中态用底色表达');
-  assert.match(css, /\.link-btn:disabled \{ color: var\(--secondary\)/, '禁用按钮要灰掉，不保留强调色');
+  assert.match(css, /\.btn:disabled \{ opacity: \.5; cursor: not-allowed; background: var\(--soft\); color: var\(--secondary\); box-shadow: none; \}/,
+    '禁用按钮要灰掉，不保留强调色');
 
   // 触屏热区：视觉尺寸不变，用不可见扩边补到 ≥44px
-  assert.match(css, /\.icon-btn::after, \.link-btn::after, \.dialog-actions button::after \{[\s\S]{0,60}inset: -4px;/,
+  assert.match(css, /\.btn::after \{ content: ""; position: absolute; inset: -4px; \}/,
     '触屏下缺的几像素要用伪元素扩边补齐');
 });
 
@@ -1947,7 +1959,7 @@ test('开屏先画不快扫：快照/骨架首帧可见，数据请求推到双 
   assert.match(remember, /localStorage\.setItem\(SNAPSHOT_KEY/);
   assert.match(boot, /rememberSnapshot\(\);/, 'boot 成功后刷新快照');
   assert.ok(!html.includes('list-skeleton'), '不再骨架占位，先显示界面');
-  assert.match(html, /<div id="empty" class="empty">/, '空态默认可见（第一帧即完整界面）');
+  assert.match(html, /<div id="empty" class="empty card">/, '空态默认可见（第一帧即完整界面）');
 });
 
 test('开屏一条 boot 命令同时取回状态与扫描缓存（合并 status + scan 两次 exec）', () => {
@@ -1980,35 +1992,47 @@ test('桥接调用约定成功后记忆，开屏不再每次并发探测两条 e
   assert.match(req, /if \(!readable \|\| !bridgeStyle\) throw error;/, '写操作绝不自动重发');
 });
 
-test('webui 首屏视觉升级：品牌竖条、版本胶囊、渐变主卡、状态胶囊', () => {
+test('webui 重写视觉基线：品牌标、版本胶囊、渐变主卡、主网一句话状态、标签/分段滑块', () => {
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
-  assert.match(css, /--fs-hero: 20px;/, '主网 SSID 字号要有独立令牌');
-  assert.match(css, /\.titles \{ min-width: 0; position: relative; padding-left: 14px; \}/);
-  assert.match(css, /\.titles::before \{[\s\S]{0,220}background: linear-gradient\(180deg, var\(--accent\), var\(--ok\)\)/,
-    '标题区左侧品牌渐变条');
-  assert.match(css, /\.version \{[\s\S]{0,280}border-radius: var\(--r-pill\);/, '版本号做成小胶囊');
+  assert.match(css, /--fs-hero: 21px;/, '主网 SSID 字号要有独立令牌');
+  assert.match(css, /\.brand-mark \{[\s\S]{0,260}background: linear-gradient\(150deg, var\(--accent-soft\), var\(--soft\)\)/,
+    '品牌标要用渐变块');
+  assert.match(css, /\.topbar \{[\s\S]{0,200}position: sticky; top: 0;/, '顶栏滚动时保持服务状态可见');
+  assert.match(css, /\.version \{[\s\S]{0,300}border-radius: var\(--r-pill\)/, '版本号做成小胶囊');
   assert.match(css, /\.version:empty \{ display: none; \}/, '没有版本号时不占位');
-  assert.match(css, /\.hero \{[\s\S]{0,240}background: linear-gradient\(135deg, var\(--card\) 58%, var\(--accent-soft\)\)/,
+  assert.match(css, /\.hero \{[\s\S]{0,260}background: linear-gradient\(135deg, var\(--card\) 55%, var\(--accent-soft\)\)/,
     '主网卡要有渐变层次');
-  assert.match(css, /\.hero-icon \{[\s\S]{0,220}background: linear-gradient\(150deg, var\(--accent-soft\), var\(--soft\)\)/);
+  assert.match(css, /\.hero-glow \{/, '主卡右上角柔光');
+  assert.match(css, /\.hero-icon \{[\s\S]{0,260}linear-gradient\(150deg, var\(--accent-soft\), var\(--soft\)\)/);
   assert.match(css, /\.hero-ssid bdi \{[\s\S]{0,120}font-size: var\(--fs-hero\)/);
-  assert.match(css, /\.badge\[data-tone="ready"\] \{[^}]*background: var\(--ok-soft\)/);
-  assert.match(css, /\.badge\[data-tone="error"\] \{[^}]*background: var\(--danger-soft\)/);
-  assert.match(css, /\.net-state \{[\s\S]{0,260}border-radius: var\(--r-pill\); background: var\(--soft\)/,
-    '状态标签改成胶囊');
+  assert.match(css, /\.hero-meta\[data-state="ok"\] \{ color: var\(--ok\); \}/, '主网一句话状态有 ok 档');
+  assert.match(css, /\.hero-meta\[data-state="warn"\] \{ color: var\(--warn\); \}/, '主网一句话状态有 warn 档');
+  assert.match(app, /meta\.textContent = metaText;/);
+  assert.match(app, /'已验证，可以正常上网'/, '主网状态说人话');
+  assert.match(app, /'已连接 · 验证状态未知'/, '不知道就写不知道，不冒充已验证');
+  assert.match(css, /\.badge\[data-tone="ready"\] \{ color: var\(--ok\); background: var\(--ok-soft\)/);
+  assert.match(css, /\.badge\[data-tone="error"\] \{ color: var\(--danger\); background: var\(--danger-soft\)/);
+  assert.match(css, /\.net-state \{[\s\S]{0,260}border-radius: var\(--r-pill\); background: var\(--soft\)/, '状态标签是胶囊');
   assert.match(css, /\.net-state\.ok \{ color: var\(--ok\); background: var\(--ok-soft\); \}/);
   assert.match(css, /\.net-state\.portal \{ color: var\(--warn\); background: var\(--warn-soft\); \}/);
   assert.match(css, /\.net-icon\[data-level="1"\] \{ color: var\(--secondary\); \}/, '弱信号降为次要色');
-  assert.match(css, /#ext-title::before \{[\s\S]{0,160}background: var\(--accent\)/, '组标题左侧短竖条');
-  assert.match(css, /#scan \{ background: var\(--accent-soft\); border-color: transparent; box-shadow: none; \}/);
+  assert.match(css, /\.signal \{[\s\S]{0,240}border-radius: var\(--r-md\)/, '每行信号图标有独立底块');
+  assert.match(css, /#ext-title::before \{[\s\S]{0,150}linear-gradient\(180deg, var\(--accent\), var\(--accent-2\)\)/, '组标题左侧双色竖条');
+  assert.match(css, /\.btn\.primary \{[\s\S]{0,120}background: var\(--accent\); color: var\(--on-accent\)/);
+  assert.match(css, /\.btn\.soft \{ background: var\(--accent-soft\); color: var\(--accent\); box-shadow: none; \}/);
+  assert.match(css, /\.btn\.busy \.ico \{ animation: spin \.8s linear infinite; \}/, '刷新时图标旋转');
   assert.match(css, /\.feedback:empty \{ display: none; \}/, '空反馈不占灰条');
-  assert.match(css, /\.privacy \{[\s\S]{0,180}border-top: 1px solid var\(--divider\)/);
-  // 首屏块不再排队延迟出现（旧 nth-child 延迟让内容晚 0.16 秒才完全显现）
+  assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{/, '加载流光条在扩展 WLAN 标题下');
+  assert.match(css, /\.tabbar-inner\[data-tab="diag"\] \.tab-ind \{ transform: translateX\(100%\); \}/, '标签滑块第二格');
+  assert.match(css, /\.tabbar-inner\[data-tab="settings"\] \.tab-ind \{ transform: translateX\(200%\); \}/, '标签滑块第三格');
+  assert.match(css, /\.seg\[data-owner="module"\] \.seg-ind \{ transform: translateX\(100%\); \}/, '分段滑块');
+  assert.match(css, /\.sheet \{[\s\S]{0,320}animation: sheet-up var\(--dur-sheet\) var\(--ease-emphasized\) both;/, '密码底部 sheet');
+  assert.match(css, /#toast\.show \{ opacity: 1; transform: translate\(-50%, 0\); \}/);
+  // 首屏不做整块入场；只有标签切换做轻过渡
   assert.ok(!/\.shell > \* \{ animation/.test(css), '首屏块不做入场动画：打开即见界面');
   assert.ok(!/animation: rise/.test(css), '不再有整块 rise 入场');
-  assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{/, '加载动效挂在扩展 WLAN 标题下的流光条');
+  assert.match(css, /\.panel \{ animation: panel-in var\(--dur-norm\)/, '仅标签切换做轻过渡');
 });
-
 
 test('进入即 webui：无骨架/转圈，加载动效只在扩展 WLAN 下且延迟出现', () => {
   const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
@@ -2017,12 +2041,13 @@ test('进入即 webui：无骨架/转圈，加载动效只在扩展 WLAN 下且�
   // 整页不再有骨架/扫光/整块入场：第一帧就是完整界面
   assert.ok(!/list-skeleton|data-skeleton|class="skeleton"|shimmer/.test(page + css + js), '骨架/扫光已全部移除');
   assert.ok(!/animation: rise/.test(css), '整块入场动画已移除');
-  assert.match(page, /<div id="empty" class="empty">/, '空态容器默认可见（无 hidden）');
+  assert.match(page, /<div id="empty" class="empty card">/, '空态容器默认可见（无 hidden）');
   assert.match(page, /<p id="empty-text">正在读取附近网络…<\/p>/, '首帧空态就有文案，不等脚本');
-  // 加载动效位置：扩展 WLAN 标题下的卡片顶部（.group > .card 内 .loading-bar）
+  // 加载动效位置：扩展 WLAN 标题下、列表上方（.list-region > .loading-bar）
   const group = page.slice(page.indexOf('id="ext-title"'), page.indexOf('</section>', page.indexOf('id="ext-title"')));
   assert.ok(group.indexOf('<div class="loading-bar"') > 0, '动效条必须在扩展 WLAN 组内');
-  assert.match(css, /\.loading-bar \{ height: 3px; margin: 2px 8px 3px;/, '细流光条紧贴标题下');
+  assert.ok(group.indexOf('class="loading-bar"') < group.indexOf('id="list"'), '动效条在列表上方');
+  assert.match(css, /\.loading-bar \{ height: 3px; margin: 0 4px 8px;/, '细流光条紧贴标题下');
   // 状态机：booting/scanning → 280ms 延迟 → data-loading；结束/隐藏/离开即清
   assert.match(js, /let booting = true;/);
   assert.match(js, /const loadingNow = \(\) => booting \|\| scanning;/);
@@ -2031,9 +2056,66 @@ test('进入即 webui：无骨架/转圈，加载动效只在扩展 WLAN 下且�
   assert.ok(boot.indexOf('booting = false;') > boot.indexOf("request('boot'"), 'boot 回话后才结束首屏等待');
   assert.match(js, /clearTimeout\(loadingTimer\); loadingTimer = 0;[\s\S]{0,120}syncLoading\(\); syncWatch\(\);/,
     '页面隐藏清加载定时器，回来补判');
-  assert.match(js, /clearTimeout\(loadingTimer\); loadingTimer = 0;[\s\S]{0,60}closePassword\(\);/,
+  assert.match(js, /clearTimeout\(loadingTimer\); loadingTimer = 0;[\s\S]{0,140}closePassword\(\);/,
     '离开页面清加载定时器');
   // 空态等待文案与失败文案分开；失败不挂动效
   assert.match(js, /loadingNow\(\) \? \(scanning \? '正在扫描附近 Wi-Fi…' : '正在读取附近网络…'\)/);
-  assert.match(js, /function showUnavailable\(\) \{\s*\n\s*\$\('empty'\)\.hidden = false;\s*\n\s*\$\('empty-text'\)\.textContent = '尚未扫描';/);
+  assert.match(js, /function showUnavailable\(\) \{[\s\S]{0,140}\$\('empty-text'\)\.textContent = '尚未扫描';/);
+});
+
+test('重写后的交互组件：底部标签、诊断四段、设置分段、密码 sheet、toast', () => {
+  const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
+
+  // 底部标签：三个 tab 各指一个面板；首屏连接页可见，其余 hidden
+  for (const [id, panel] of [['tab-link', 'panel-link'], ['tab-diag', 'panel-diag'], ['tab-settings', 'panel-settings']]) {
+    assert.match(page, new RegExp('id="' + id + '"[^>]*role="tab"[^>]*aria-controls="' + panel + '"'));
+  }
+  assert.match(page, /role="tablist"/);
+  assert.match(page, /id="panel-diag"[^>]*hidden/);
+  assert.match(page, /id="panel-settings"[^>]*hidden/);
+  assert.ok(!/id="panel-link"[^>]*hidden/.test(page), '首屏是连接页，不隐藏');
+  assert.match(js, /function switchTab\(name\)/);
+  assert.match(js, /\$\('tabs'\)\.dataset\.tab = name;/);
+  assert.match(js, /event\.key !== 'ArrowLeft' && event\.key !== 'ArrowRight'/, '方向键切换标签');
+  assert.match(js, /\$\('diagnose'\)\.addEventListener\('click', \(\) => \{ switchTab\('diag'\); diagnoseNow\(\); \}\);/,
+    '主界面「诊断」跳到诊断页并立即诊断');
+
+  // 诊断：summary + 四段卡片 + advice；等待态不闪骨架
+  assert.match(js, /function renderDiagnose\(diag\)/);
+  assert.match(js, /summary\.dataset\.tone = 'ok'/);
+  assert.match(js, /item\.dataset\.state = st;/);
+  assert.match(js, /DIAG_MARK = \{ ok: '✓', fail: '✗', warn: '!', wait: '…', unknown: '\?', skip: '–' \}/);
+  assert.match(js, /box\.append\(summary, list\)/);
+  assert.match(js, /if \(diag\.advice\) box\.append\(text\('p', diag\.advice, 'diag-advice'\)\)/);
+  assert.match(js, /request\('diagnose', \[\], 30000\)/);
+  assert.match(css, /\.diag-item\[data-state="fail"\] \.diag-mark/);
+  assert.match(css, /\.diag-item\[data-state="wait"\] \.diag-mark \{[\s\S]{0,180}animation: breathe/);
+
+  // 设置：分段控件点选 → portal-owner；成功 toast
+  assert.match(js, /ownerBusy = true;/);
+  assert.match(js, /toast\(next === 'module' \? '已切换到模块窗口' : '已切换到系统窗口'\)/);
+  // 密码 sheet 生命周期：显示/关闭、body 标记、背景 inert
+  assert.match(js, /document\.body\.dataset\.sheet = '1'/);
+  assert.match(js, /delete document\.body\.dataset\.sheet;/);
+  assert.match(js, /layer\.hidden = false;/);
+  assert.match(js, /layer\.hidden = true;/);
+  assert.match(js, /\$\('password-scrim'\)\.addEventListener\('click', \(\) => closePassword\(true\)\);/);
+  assert.match(js, /if \(event\.key === 'Escape' && !\$\('password-layer'\)\.hidden && !busy\) closePassword\(true\);/);
+  // toast 2.4 秒自动撤
+  assert.match(js, /toastTimer = setTimeout\(\(\) => \{ el\.classList\.remove\('show'\); toastTimer = 0; \}, 2400\);/);
+
+  // 样式：标签指示器/分段滑块走 transform，sheet / toast / 面板切换动效齐备
+  assert.match(css, /\.tabbar \{[\s\S]{0,260}position: fixed;/);
+  assert.match(css, /\.tab-ind \{[\s\S]{0,200}transition: transform var\(--dur-sheet\) var\(--ease-emphasized\);/);
+  assert.match(css, /\.seg-ind \{[\s\S]{0,280}transition: transform var\(--dur-sheet\) var\(--ease-emphasized\);/);
+  assert.match(css, /@keyframes panel-in/);
+  assert.match(css, /@keyframes sheet-up/);
+  assert.match(css, /@keyframes fade-up/);
+  assert.match(css, /@keyframes breathe/);
+  assert.match(css, /@keyframes sweep/);
+  assert.match(css, /\.tab-btn, \.seg-item \{ min-height: 44px; \}/, '触屏目标不小于 44px');
+  // 本次重写不再残留旧结构
+  assert.ok(!/class="link-btn|class="icon-btn|id="settings-layer"/.test(page + js), '旧样式类/浮层已清掉');
 });

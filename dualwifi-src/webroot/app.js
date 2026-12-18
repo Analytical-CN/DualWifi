@@ -1,5 +1,16 @@
 (() => {
   'use strict';
+  /* =========================================================================
+   * 双频并联 · 面板脚本（2026-12-19 重写）
+   *
+   * 结构：
+   *   1) 协议层：buildCommand 白名单 + 安全校验 + request/probeBridge（管理器桥接）——
+   *      与旧版等价：命令名、参数顺序、错误翻译、调用约定记忆、只读重探全部保留。
+   *   2) 数据层：readLink / renderStatus / readScan（唯一翻译点）、boot 单条命令 +
+   *      localStorage 快照 + 双 rAF 首帧、加载动效延迟状态机、等待态自刷新。
+   *   3) 视图层：底部标签（连接 / 诊断 / 设置）、主网卡、网络卡片列表（按签名复用）、
+   *      诊断四段渲染、设置分段控件、密码底部 sheet、toast。
+   * ========================================================================= */
   const $ = (id) => document.getElementById(id);
   const sides = ['primary', 'secondary'];
   const bandNames = { '1': '2.4 GHz', '2': '5 GHz' };
@@ -16,6 +27,7 @@
   const command = '/system/bin/sh /data/adb/modules/dualwifi/webui.sh';
   const host = window.ksu;
   const hasBridge = !!host && typeof host.exec === 'function';
+
   // 兜底诊断：没被 catch 住的脚本错误也显示到页面上，并带上文件和行号。
   // 平板 WebView 没有控制台，报错只剩一句空话，没有位置就只能靠猜。
   const reportScriptError = (message, where) => {
@@ -33,12 +45,14 @@
     const r = event && event.reason;
     reportScriptError(r && r.message ? r.message : String(r), 'Promise');
   });
-  /* 开屏缓存与桥接约定记忆：都放 localStorage，读写失败一律吞掉（隐私模式/存储
-   * 被禁时退化为现查，功能不受影响）。
-   *  - 调用约定（2/3 参）成功过一次就记住：开屏第一条命令直接用，不再每次并发探测两条
-   *    （省一次 shell 执行）；约定失效时 request 会清掉重探。
-   *  - 快照 = 上次成功的 status + scan 原始响应：开屏同步画出来，不等任何 exec，
-   *    随后再用 boot 命令刷新（技能：状态缓存先画缓存再刷新）。 */
+
+  /* ---------------------------------------------------------------------
+   * 本地缓存（localStorage；读写失败一律吞掉，隐私模式/存储被禁时退化为现查）
+   *   STYLE_KEY    : 管理器桥接调用约定（2/3 参）成功过一次就记住，开屏第一条命令
+   *                  直接用，不再每次并发探测两条；约定失效时 request 清掉重探。
+   *   SNAPSHOT_KEY : 上次成功的 status + scan 原始响应；开屏同步画出来，不等任何 exec，
+   *                  随后再用 boot 命令刷新（技能：状态缓存先画缓存再刷新）。
+   * --------------------------------------------------------------------- */
   const STYLE_KEY = 'dualwifi.bridgeStyle';
   const SNAPSHOT_KEY = 'dualwifi.snapshot.v1';
   const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -75,9 +89,20 @@
   let lastStatusData = null;
   let lastScanData = null;
   let bridgeStyle = loadBridgeStyle();
+
+  /* ---------------------------------------------------------------------
+   * 运行状态
+   * --------------------------------------------------------------------- */
   let sequence = 0;
   let busy = false;
   let ready = false;
+  let ownerBusy = false;
+  const tabs = ['link', 'diag', 'settings'];
+  const panelOf = { link: 'panel-link', diag: 'panel-diag', settings: 'panel-settings' };
+  // 显式持有标签/分段按钮引用：元素 id 都在页面里，脚本每个可交互控件都有引用。
+  const tabEls = { link: $('tab-link'), diag: $('tab-diag'), settings: $('tab-settings') };
+  const ownerButtons = { system: $('portal-owner-system'), module: $('portal-owner-module') };
+  let currentTab = 'link';
   const bands = ['1', '2'];
   const mac = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i;
   const validPassword = (p, mode) => {
@@ -130,6 +155,9 @@
    *  没有变化的行不重建 DOM，滚动位置、焦点、读屏焦点都保住。 */
   const rowCache = new Map();
 
+  /* ---------------------------------------------------------------------
+   * 错误翻译表（后端每个已知错误码都要说人话；未知码原样带出来，不统一糊成一句）
+   * --------------------------------------------------------------------- */
   const errorMessages = new Map([
     ['CLI unavailable', '模块执行组件不可用，请重新安装或更新模块。'],
     ['portal_owner_change_failed', '系统拒绝了这个操作。请重启模块后再试；仍不行就先用「系统窗口」。'],
@@ -156,6 +184,9 @@
     ['secondary portal login is not currently required', '副 Wi-Fi 当前不在线，请刷新后重试。']
   ]);
 
+  /* ---------------------------------------------------------------------
+   * 协议层：命令白名单 + 安全校验（参数不放行就绝不进 shell）
+   * --------------------------------------------------------------------- */
   const quote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
   function buildCommand(action, args) {
     switch (action) {
@@ -183,7 +214,6 @@
         }
         break;
       // 诊断：只读，把「选网 / 系统受理 / 链路 / 门户」四段分开说。
-      // 面板在连接超时后调它，把"卡在哪一段"直接讲出来，不再靠猜。
       case 'diagnose':
         if (!args.length) return command + ' diagnose';
         break;
@@ -313,7 +343,7 @@
     return data;
   }
 
-  /** 把数据请求推到首帧之后：双 rAF 让浏览器先把当前画面（快照或骨架）真正画出去，
+  /** 把数据请求推到首帧之后：双 rAF 让浏览器先把当前画面（快照/静态空态）真正画出去，
    *  再发起需要起 shell 的 exec。最多等 150ms 兜底（页面隐藏时 rAF 会停）。 */
   function nextPaint() {
     return new Promise((resolve) => {
@@ -333,6 +363,10 @@
     if (min < 90) return min + ' 分钟';
     return Math.round(min / 60) + ' 小时';
   }
+
+  /* ---------------------------------------------------------------------
+   * 通用视图辅助：feedback / toast / badge / 标签页 / 控件禁用
+   * --------------------------------------------------------------------- */
   function feedback(text, error = false) {
     $('feedback').textContent = text;
     $('feedback').dataset.tone = error ? 'error' : '';
@@ -341,20 +375,44 @@
     $('device-state').textContent = text;
     $('device-state').dataset.tone = tone;
   }
+  /** 轻量局部确认（成功切换 / 刷新完成）；错误仍走 feedback 条，避免两处重复。 */
+  let toastTimer = 0;
+  function toast(message) {
+    const el = $('toast');
+    if (!el) return;
+    el.textContent = message;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.classList.remove('show'); toastTimer = 0; }, 2400);
+  }
+  function switchTab(name) {
+    if (!tabs.includes(name) || name === currentTab) return;
+    currentTab = name;
+    $('tabs').dataset.tab = name;
+    for (const item of tabs) {
+      const on = item === name;
+      tabEls[item].setAttribute('aria-selected', on ? 'true' : 'false');
+      tabEls[item].tabIndex = on ? 0 : -1;
+      $(panelOf[item]).hidden = !on;
+    }
+  }
   function controls() {
-    // 扫描进度条由 body 上的一枚标记驱动：扫描状态存在脚本里，样式表读不到，
-    // 所以每次进 controls() 同步一次。它只是个视觉提示，不承担任何判定。
+    // 扫描状态只做视觉/禁用；加载流光条看 body[data-loading]（延迟 280ms 才亮）。
     document.body.dataset.scanning = scanning ? '1' : '0';
     // 扫描期间也禁用「刷新」：开屏首扫是静默跑的，不禁用的话用户点一下就会
     // 和正在跑的那一轮并发，设备上同时起两个扫描，谁的结果先回来都不一定。
     $('scan').disabled = busy || !ready || scanning;
+    $('scan').classList.toggle('busy', scanning);
     // 诊断只读，扫描时也能问：它看的是阶段与扫描缓存，不会打断任何流程。
     $('diagnose').disabled = busy || !ready;
+    $('diagnose-run').disabled = busy || !ready;
     for (const el of document.querySelectorAll('[data-network-action]')) {
       el.disabled = busy || !ready || el.dataset.networkAction === 'unavailable';
     }
     $('primary-portal').disabled = busy || !ready;
-    $('portal-owner-toggle').disabled = busy || !ready;
+    for (const el of [ownerButtons.system, ownerButtons.module]) {
+      if (el) el.disabled = busy || !ready || ownerBusy;
+    }
     $('connect-password').disabled = busy || !ready;
     $('password').disabled = busy || !ready;
     $('cancel-password').disabled = busy;
@@ -383,30 +441,31 @@
     '未能打开门户浏览器，请确认已安装独立 APK，或改用系统登录',
     '未能打开门户浏览器，请重启模块后再试，或改用系统登录',
     '未能处理门户登录请求，请重试', '所选 Wi-Fi 已切换或断开，请刷新后重试']);
+
   /** 门户登录交给谁。只改本地显示，真正的开关在守护+CLI 那侧（系统门户 intent 的默认处理者）。 */
   function renderPortalOwner(value) {
     const mine = value === 'module';
     portalOwner = mine ? 'module' : 'system';
-    $('portal-owner-chip').textContent = mine ? '模块窗口' : '系统窗口';
-    // 归属同时写进 dataset：文字只是标签，颜色/描边由样式表按状态决定。
-    $('portal-owner-chip').dataset.owner = portalOwner;
-    $('portal-owner-toggle').dataset.owner = portalOwner;
-    $('portal-owner-toggle').textContent = mine ? '改回系统' : '改用模块';
-    $('portal-owner-toggle').disabled = busy || !ready;
-    $('portal-owner-hint').hidden = !mine;
-    $('portal-owner-hint').textContent = mine
-      ? '需要登录时自动打开模块自带浏览器：它从密码保险箱里把账号填好，点一下登录即可。系统登录窗保留，可随时切回。'
-      : '';
+    const seg = $('portal-owner-seg');
+    if (seg) seg.dataset.owner = portalOwner;
+    for (const [btn, owner] of [[ownerButtons.system, 'system'], [ownerButtons.module, 'module']]) {
+      if (btn) btn.setAttribute('aria-checked', owner === portalOwner ? 'true' : 'false');
+    }
+    const hint = $('portal-owner-hint');
+    if (hint) {
+      hint.hidden = !mine;
+      hint.textContent = mine
+        ? '需要登录时自动打开模块自带浏览器：它从密码保险箱里把账号填好，点一下即可登录。系统登录窗保留，可随时切回。'
+        : '';
+    }
+    controls();
   }
 
-  /** 把 status.json 翻译成面板统一的链路视图。**整个面板只有这一处翻译。**
-   *
-   *  schema>=3 自带 primaryLink / secondaryLink，原样用；更旧的平铺文件没有这些字段，
-   *  只能按阶段推——这是唯一允许推断的地方。
-   *
-   *  validated / portal 是 true / false / null 三态。null 表示"不知道"：
-   *  守护没跑时只问得到 SSID，问不到验证状态。把 null 当 false
-   *  会把好端端的网络说成"未联网，点此登录"。 */
+  /* ---------------------------------------------------------------------
+   * 数据翻译：status.json → 面板链路视图（整个面板只有这一处翻译）
+   *   schema>=3 自带 primaryLink / secondaryLink 原样用；旧平铺文件没有这些字段才按阶段推。
+   *   validated / portal 是 true / false / null 三态，null 表示"不知道"，绝不能当 false。
+   * --------------------------------------------------------------------- */
   function readLink(raw, role) {
     const nested = raw && raw[role === 'primary' ? 'primaryLink' : 'secondaryLink'];
     const tri = (value) => (typeof value === 'boolean' ? value : null);
@@ -478,8 +537,7 @@
     if (!data.running) { status.state = ''; status.ssid = ''; status.band = ''; }
     const state = status;
     // "卡死"和"没启动"必须分开说：进程活着但心跳停了，重启一下就好；
-    // 进程根本不在，才要去查模块有没有装上。两者都显示"服务未运行"会把人引向错的方向。
-    // 两种情况下都给出「启动服务」按钮——这是用户唯一不用开终端就能恢复的路径。
+    // 进程根本不在，才要去查模块有没有装上。
     const down = !data.running;
     // 关闭态下 status 被裁成只剩主网几项，开关状态要从原始快照读，
     // 否则"服务停了"会把用户刚选的模块窗口显示回系统窗口。
@@ -498,8 +556,7 @@
       badge('服务运行中', 'ready');
     }
     // 链路列表直接由契约字段构造，不从阶段名反推"验没验证"。
-    // REQUESTING 时链路还不存在，但目标接入点已定：把这一条当"协商中"放进来，
-    // 面板才分得清"我点的那条正在建"和"根本没发出去"。
+    // REQUESTING 时链路还不存在，但目标接入点已定：把这一条当"协商中"放进来。
     const primaryShown = primary.present && bands.includes(primary.band);
     const secondaryShown = (secondary.present || phase === 'REQUESTING') && bands.includes(secondary.band);
     links = [
@@ -545,7 +602,6 @@
   }
   // 已保存却连不上，才需要"重输密码"：路由器改了密码，或者换成了同名的新网络。
   // NEED_PASSWORD 是守护直接判定"系统已把这个网络的凭据标为失效"，比超时更确定。
-  // 其余情况不显示这个入口——没保存过的网络点一下就弹框，正在协商和已连上的不该被打扰。
   function retypeTarget() {
     if (!['TIMEOUT', 'FAILED', 'BACKOFF', 'NEED_PASSWORD'].includes(status.state)) return null;
     return rows.find((row) => row.saved && secure(row.security) && row.ssid === status.ssid
@@ -608,6 +664,10 @@
   }
   /** 一行的稳定标识：同 SSID 不同接入点是两条，不能共用节点。 */
   const rowKey = (net) => [(net.ssid || ''), (net.band || ''), (net.bssid || '')].join('\u001f');
+
+  /* ---------------------------------------------------------------------
+   * 主渲染：主网卡（含一句话状态）+ 扩展列表（独立卡片行，按签名复用）
+   * --------------------------------------------------------------------- */
   function render() {
     const hasPrimary = typeof status.primary === 'string' && status.primary !== ''
       && bands.includes(String(status.primaryBand || ''));
@@ -619,8 +679,8 @@
     primaryChip.hidden = !hasPrimary;
     if (hasPrimary) primaryChip.textContent = bandShort[String(status.primaryBand)];
     // 主网需要登录时也必须留一个入口：这个 ROM 常常不给 CAPTIVE_PORTAL 位（只有
-    // VALIDATED），只认那个位的话，主网掉认证时用户看不到入口、也没有任何地方能点
-    // ——就是「门户网页都不弹出」。放宽到「连上但没验证」，与副链的判据一致。
+    // VALIDATED），只认那个位的话，主网掉认证时用户看不到入口、也没有任何地方能点。
+    // 放宽到「连上但没验证」，与副链的判据一致。
     const primaryLink = links.find((item) => item.role === 'primary');
     const primaryNeedsLogin = !!primaryLink
       && (primaryLink.portal === true || primaryLink.validated === false);
@@ -632,6 +692,15 @@
         : primaryLink && primaryLink.validated === true ? 'ok' : '';
     if (dotState) $('primary-dot').dataset.state = dotState;
     else delete $('primary-dot').dataset.state;
+    // 主网一句话状态（只复用契约字段；同样不把"不知道"写成"已验证"）。
+    const meta = $('primary-meta');
+    const metaText = !hasPrimary ? '未连接主网络 · 先在系统 Wi-Fi 设置里连上'
+      : primaryNeedsLogin ? '已连接，需要网页认证才能上网'
+        : primaryLink && primaryLink.validated === true ? '已验证，可以正常上网'
+          : '已连接 · 验证状态未知';
+    meta.textContent = metaText;
+    if (dotState) meta.dataset.state = dotState;
+    else delete meta.dataset.state;
     $('ext-title').textContent = '扩展 WLAN（' + bandNames[extBand] + '）';
 
     const list = $('list');
@@ -650,7 +719,7 @@
     if (pending && !group.some((net) => rowKey(net) === rowKey(pending.net))) closePassword();
 
     // 不再有骨架占位/转圈：空态容器第一帧就可见（HTML 默认显示），有列表就藏起来。
-    // 等待数据时只在「扩展 WLAN」卡片顶部的细流光条上做动效（见 syncLoading）。
+    // 等待数据时只在「扩展 WLAN」标题下的细流光条上做动效（见 syncLoading）。
     $('empty').hidden = group.length > 0;
     $('empty-text').textContent = group.length > 0 ? ''
       : loadingNow() ? (scanning ? '正在扫描附近 Wi-Fi…' : '正在读取附近网络…')
@@ -664,11 +733,9 @@
       hint.textContent = '未检测到主 WLAN。请先在系统 Wi-Fi 设置里连上主网络，再回到这里选择扩展网络。';
     } else if (note && ['SCANNING', 'REQUESTING', 'CHECKING', 'BACKOFF', 'NO_CANDIDATE',
       'TIMEOUT', 'FAILED', 'PORTAL', 'SCREEN_OFF', 'NEED_PASSWORD',
-      // 保护主网、等主网、模式被拒、断链收尾也是"守护在做事但没连上"，
-      // 不把 note 透出来，用户只看到列表不动。
+      // 保护主网、等主网、模式被拒、断链收尾也是"守护在做事但没连上"，不把 note 透出来。
       'PROTECTED', 'WAIT_PRIMARY', 'MODE_BLOCKED', 'RECONNECTING'].includes(status.state)) {
-      // 守护自己知道"第几次失败、正在重试"，把这些话透出来，
-      // 否则用户只看到列表不动，体感是卡死。
+      // 守护自己知道"第几次失败、正在重试"，把这些话透出来，否则用户只看到列表不动。
       hint.hidden = false;
       hint.textContent = note;
     } else {
@@ -700,12 +767,14 @@
         const pick = button('', available ? 'select' : 'unavailable');
         pick.className = 'network';
         pick.dataset.key = key;
-        // 选中态（底色 + 内高光）只给"已联网"的那一行：已连接但待登录的行配的是橙色提示，
+        // 选中态（绿底 + 左竖条）只给"已联网"的那一行：已连接但待登录的行配的是橙色提示，
         // 给它铺绿底会把两种语义搅在一起。verified 依赖的三个量都在 sig 里，变了就重建。
         pick.dataset.current = connected && !portal && link?.validated === true ? '1' : '0';
+        const signal = text('span', '', 'signal');
+        signal.append(wifiIcon(level));
         const body = text('div', '');
         body.className = 'net-body';
-        body.append(text('bdi', net.ssid || '隐藏网络'));
+        body.append(text('bdi', net.ssid || '隐藏网络', 'net-name'));
         if (bands.includes(net.band)) body.append(chip(bandShort[net.band]));
         if (portal) body.append(text('span', '门户认证中', 'net-state portal'));
         else if (connected) {
@@ -718,7 +787,7 @@
         // pending 是"这一条 BSSID 已发单、系统还没回话"，比拿 status 的 ssid 猜更准。
         else if (pendingLink) body.append(text('span', '连接中', 'net-state'));
         else if (net.saved) body.append(text('span', '已保存', 'net-state'));
-        pick.append(wifiIcon(level), body);
+        pick.append(signal, body);
         if (!net.ghost) pick.append(text('span', '', 'chevron'));
         const item = text('li', '');
         item.append(pick);
@@ -742,8 +811,7 @@
     const sameOrder = existing.length === wanted.length && wanted.every((node, i) => node === existing[i]);
     if (!sameOrder) for (const node of wanted) list.append(node);
     if (refocusKey && rowCache.has(refocusKey)) rowCache.get(refocusKey).pick.focus({ preventScroll: true });
-    // 「重输密码」只在"已保存但这次没连上"时出现，并且指名道姓是哪一条，
-    // 免得用户对着一个不知道针对谁的按钮猜。
+    // 「重输密码」只在"已保存但这次没连上"时出现，并且指名道姓是哪一条。
     const retype = retypeTarget();
     $('repw-row').hidden = !retype;
     if (retype) {
@@ -759,10 +827,11 @@
     syncWatch();
   }
 
-  /** 等待态自刷新：链路协商中 / 需要网页登录时，系统给结果的那一刻面板就能看到——
-   *  原来面板不轮询，通知都更新了面板还停在"门户认证中"。
-   *  只在"等结果"这段时间自调度 2 秒定时器，走常驻命令通道（约 50ms）；状态一落定、
-   *  页面隐藏或离开就立刻停表，不留常驻定时器，也不在正常状态产生任何请求。 */
+  /* ---------------------------------------------------------------------
+   * 等待态自刷新：链路协商中 / 需要网页登录时，系统给结果的那一刻面板就能看到。
+   * 只在等待态自调度 2 秒定时器，状态一落定、页面隐藏或离开就立刻停表——
+   * 不留常驻轮询，正常状态零额外请求。
+   * --------------------------------------------------------------------- */
   function waitingForSystem() {
     if (document.visibilityState === 'hidden') return false;
     if (links.some((link) => link.pending || link.portal)) return true;
@@ -787,6 +856,9 @@
     } else { syncLoading(); syncWatch(); }
   });
 
+  /* ---------------------------------------------------------------------
+   * 业务动作：门户登录、密码 / 连接确认、扫描、诊断、启动服务、门户归属切换
+   * --------------------------------------------------------------------- */
   const portalArgs = (role, target) => [role, 'browser', target.ssid, target.bssid, target.band];
   function openPortal(role, target) {
     if (!sides.includes(role) || !target.bssid || !target.ssid || !validSsid(target.ssid)) { feedback('尚未确认此网络的连接状态，请刷新后重试。', true); return; }
@@ -797,21 +869,33 @@
       feedback('已提交门户浏览器请求，请在打开的独立界面手动认证。');
     });
   }
+
+  /* ---- 密码 sheet（从底部升起，背景整块 inert，焦点圈在 sheet 内） ---- */
+  const inertTarget = () => $('app');
   function closePassword(restoreFocus = false) {
-    const panel = $('password-panel');
-    if (restoreFocus) pending?.button.focus();
+    const layer = $('password-layer');
+    if (!layer || layer.hidden) { pending = null; return; }
+    const back = pending && pending.button;
     pending = null;
-    panel.hidden = true;
+    layer.hidden = true;
+    delete document.body.dataset.sheet;
+    const app = inertTarget();
+    if (app) app.inert = false;
     $('password').value = '';
     $('password-error').hidden = true;
+    if (restoreFocus && back) back.focus();
   }
   function passwordPrompt(net, pick, prompt = '') {
     closePassword();
     pending = { net, button: pick };
-    const panel = $('password-panel');
+    const layer = $('password-layer');
+    layer.hidden = false;
+    document.body.dataset.sheet = '1';
+    const app = inertTarget();
+    if (app) app.inert = true;
     $('password-network').textContent = net.ssid + ' · ' + bandNames[net.band];
-    $('password-home').append(panel);
-    panel.hidden = false;
+    $('password-error').hidden = true;
+    $('password-error').textContent = '';
     if (prompt) passwordError(prompt);
   }
   function passwordError(message) {
@@ -934,8 +1018,7 @@
   }
 
   /** 读一轮扫描结果。fresh=false 走模块侧缓存，true 才真扫。
-   *  状态不在这里读：调用方刚读过就别再读一遍——一次 exec 就是一次 root shell，
-   *  开屏本来就紧，没有余量重复取同一份数据。 */
+   *  状态不在这里读：调用方刚读过就别再读一遍——一次 exec 就是一次 root shell。 */
   async function refreshScan(fresh) {
     scanning = true;
     render();
@@ -945,7 +1028,7 @@
       scanFailed = false;
       rememberSnapshot();
     } catch (error) {
-      // 记下"读失败过"：否则首屏骨架会一直挂着，用户看不到空态和原因。
+      // 记下"读失败过"：否则空态会一直说"正在读取附近网络"。
       scanFailed = true;
       throw error;
     } finally {
@@ -968,6 +1051,7 @@
     try { renderStatus(await request('status', [], 5000)); } catch (_) {}
     await refreshScan(true);
     feedback(scanResult());
+    toast('扫描结果已刷新');
   });
 
   /** 开屏扫描缓存已由 boot 那一条命令带回（和状态同一次 exec）；这里只判新鲜度：
@@ -1003,6 +1087,8 @@
    *  ③ 一条 `boot` 命令同时取回状态与扫描缓存（原来 status + scan 两次 exec 串行），
    *     再按需在后台补一次真扫描。 */
   async function boot() {
+    // 等待计时从进入 boot 就开始：无快照且 boot 超过 280ms 时，扩展 WLAN 下的流光条才会亮。
+    syncLoading();
     let snap = loadSnapshot();
     if (snap) {
       try {
@@ -1044,30 +1130,83 @@
     }
     loadScan();
   }
-  /** 「诊断」：把四段结论一次说清——选网 / 系统受理 / 链路 / 门户。
-   *  这不是给开发者看的日志，是回答用户唯一那个问题：「现在卡在哪」。
-   *  内容全部来自模块自己记下的阶段（stage/stageWhy）和此刻的扫描缓存，
-   *  不做推断；判不出来的段位会明说「不知道」，不会编一个原因。 */
-  async function diagnoseNow() {
-    const btn = $('diagnose');
-    if (btn.disabled) return;
-    btn.disabled = true;
-    feedback('正在诊断…');
-    try {
-      const diag = await request('diagnose', [], 30000);
-      const rows = Array.isArray(diag.segments) ? diag.segments : [];
-      if (!rows.length) { feedback('诊断没有返回内容，请更新模块后再试。', true); return; }
-      const mark = (state) => state === 'ok' ? '✓' : state === 'fail' ? '✗'
-        : state === 'warn' ? '!' : '…';
-      const text = rows.map((s) => mark(s.state) + ' ' + s.label + '：' + s.detail).join('　');
-      feedback(text + (diag.advice ? '　→ ' + diag.advice : ''), diag.verdict !== 'online');
-    } catch (error) {
-      feedback(error.message, true);
-    } finally {
-      btn.disabled = false;
-    }
-  }
 
+  /* ---------------------------------------------------------------------
+   * 诊断页：把四段结论按「选网 / 系统受理 / 链路 / 门户」渲染成分段卡片。
+   * 内容全部来自模块自己记下的阶段（stage/stageWhy）与此刻扫描缓存，
+   * 不做推断；判不出来的段位会明说「不知道」，不会编一个原因。
+   * --------------------------------------------------------------------- */
+  const DIAG_MARK = { ok: '✓', fail: '✗', warn: '!', wait: '…', unknown: '?', skip: '–' };
+  const VERDICT_TEXT = {
+    online: '主网与扩展链路都已就绪',
+    needs_portal: '已连上，需要网页认证',
+    not_validated: '已连上，但系统没有通过验证',
+    no_candidate: '这一轮没有可用的候选接入点',
+    system_no_candidate: '系统还没扫到目标接入点',
+    system_rejected: '系统拒绝了这次请求',
+    bad_credentials: '凭据可能失效了',
+    no_second_link: '还没有第二条链路'
+  };
+  function showDiagMessage(message) {
+    const box = $('diag-result');
+    box.textContent = '';
+    const wrap = text('div', '', 'empty card');
+    wrap.append(text('p', message, 'empty-text'));
+    box.append(wrap);
+  }
+  function renderDiagnose(diag) {
+    const segs = Array.isArray(diag.segments) ? diag.segments : [];
+    if (!segs.length) { showDiagMessage('诊断没有返回内容，请更新模块后再试。'); return; }
+    const box = $('diag-result');
+    box.textContent = '';
+    const online = diag.verdict === 'online';
+    const unknown = diag.verdict === 'unknown';
+    const summary = text('div', '', 'diag-summary');
+    if (online) summary.dataset.tone = 'ok';
+    else if (!unknown) summary.dataset.tone = 'warn';
+    summary.append(
+      text('span', online ? '✓' : (unknown ? '?' : '!'), 'diag-mark'),
+      text('span', VERDICT_TEXT[diag.verdict] || '暂时无法判定卡在哪一段', 'diag-summary-text')
+    );
+    const list = text('div', '', 'diag-list');
+    for (const seg of segs) {
+      const item = text('div', '', 'diag-item');
+      const st = ['ok', 'fail', 'warn', 'wait'].includes(seg.state) ? seg.state : 'unknown';
+      item.dataset.state = st;
+      item.append(text('span', DIAG_MARK[seg.state] || '?', 'diag-mark'));
+      const body = text('div', '', 'diag-body');
+      body.append(text('div', seg.label || '', 'diag-label'), text('div', seg.detail || '', 'diag-detail'));
+      item.append(body);
+      list.append(item);
+    }
+    box.append(summary, list);
+    if (diag.advice) box.append(text('p', diag.advice, 'diag-advice'));
+  }
+  function diagnoseNow() {
+    if (busy || !ready) return;
+    return operate('正在诊断…', async () => {
+      const run = $('diagnose-run');
+      const label = run.textContent;
+      run.classList.add('busy');
+      run.textContent = '诊断中…';
+      $('diag-result').textContent = '';
+      const wait = text('div', '', 'card diag-wait');
+      wait.append(text('span', '', 'dot'), text('span', '正在读取四段状态…'));
+      $('diag-result').append(wait);
+      try {
+        const diag = await request('diagnose', [], 30000);
+        renderDiagnose(diag);
+        feedback(diag.verdict === 'online' ? '诊断完成：链路就绪。'
+          : '诊断完成：' + (diag.advice || (VERDICT_TEXT[diag.verdict] || '结论见「诊断」页。')), diag.verdict !== 'online');
+      } catch (error) {
+        showDiagMessage(error && error.message ? error.message : '诊断失败，请稍后重试。');
+        throw error;
+      } finally {
+        run.classList.remove('busy');
+        run.textContent = label;
+      }
+    });
+  }
 
   /** 「启动服务」。只在守护确实没跑时才出现，是一次人工修复动作，不是看门狗。
    *  接口回 ok 只代表"重启动作已提交"，app_process 起来还要一两秒，所以必须自己轮询；
@@ -1091,6 +1230,7 @@
         renderStatus(data);
         render();
         feedback('服务已启动。');
+        toast('服务已启动');
       } else {
         feedback('服务没有起来。请重启设备后再打开面板。', true);
       }
@@ -1102,6 +1242,9 @@
     }
   }
 
+  /* ---------------------------------------------------------------------
+   * 事件绑定
+   * --------------------------------------------------------------------- */
   // 列表事件委托：行节点复用后不重复绑监听器，点击时读 entry 上最新一轮的状态。
   $('list').addEventListener('click', (event) => {
     const pick = event.target && event.target.closest ? event.target.closest('button[data-network-action]') : null;
@@ -1110,35 +1253,60 @@
     if (entry) select(entry.net, pick, entry.portal, entry.connected, entry.pendingLink);
   });
   $('scan').addEventListener('click', scan);
-  $('diagnose').addEventListener('click', diagnoseNow);
+  $('diagnose').addEventListener('click', () => { switchTab('diag'); diagnoseNow(); });
+  $('diagnose-run').addEventListener('click', diagnoseNow);
   $('start-service').addEventListener('click', startService);
-  /* 设置面板：门户登录这类「定一次就不动」的选项都收在这里，主界面只留状态。
-     打开/关闭只改本地 DOM，不发任何命令——真正的开关仍在下面那个按钮上。 */
-  const settingsLayer = $('settings-layer');
-  /* 设置浮层打开时，背后的主界面整块 inert：读屏和实体键盘都进不去，
-     不会出现"焦点跑出对话框、点到了被遮住的列表"。 */
-  const shellSiblings = Array.from(document.querySelector('.shell').children)
-    .filter((node) => node !== settingsLayer);
-  function openSettings() {
-    settingsLayer.hidden = false;
-    document.body.dataset.settings = '1';
-    $('settings-open').setAttribute('aria-expanded', 'true');
-    for (const node of shellSiblings) node.inert = true;
-    // 焦点移进浮层，读屏和实体键盘都不会还停在被挡住的列表上。
-    $('settings-close').focus();
+
+  // 底部标签：点击切换 + 左右方向键在 tablist 内移动并选中。
+  for (const name of tabs) {
+    const btn = tabEls[name];
+    btn.tabIndex = name === currentTab ? 0 : -1;
+    btn.addEventListener('click', () => switchTab(name));
   }
-  function closeSettings() {
-    if (settingsLayer.hidden) return;
-    settingsLayer.hidden = true;
-    delete document.body.dataset.settings;
-    $('settings-open').setAttribute('aria-expanded', 'false');
-    for (const node of shellSiblings) node.inert = false;
-    $('settings-open').focus();
-  }
-  // 焦点圈在对话框内：Tab 到最后一个回到第一个，Shift+Tab 反向。
-  settingsLayer.addEventListener('keydown', (event) => {
+  $('tabs').addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const idx = tabs.indexOf(currentTab);
+    const next = tabs[(idx + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+    switchTab(next);
+    tabEls[next].focus();
+  });
+
+  /** 切换门户登录窗口：改的是系统门户 intent 的“默认打开方式”（模块入口 vs 系统登录窗）。
+   *  分段控件点选即生效；当前值来自 status.portalOwner，不由本地猜。 */
+  $('portal-owner-seg').addEventListener('click', (event) => {
+    const btn = event.target && event.target.closest ? event.target.closest('.seg-item[data-owner]') : null;
+    if (!btn || btn.disabled) return;
+    const next = btn.dataset.owner === 'module' ? 'module' : 'system';
+    if (next === portalOwner) return;
+    operate('正在切换门户登录窗口…', async () => {
+      ownerBusy = true;
+      controls();
+      try {
+        const data = await request('portal-owner', [next]);
+        renderPortalOwner(data.owner === 'module' ? 'module' : 'system');
+        feedback(next === 'module'
+          ? '已改用模块登录窗：需要登录时会交给模块浏览器，账号会预先填好；系统登录窗保留，可随时切回。'
+          : '已改回系统登录窗。');
+        toast(next === 'module' ? '已切换到模块窗口' : '已切换到系统窗口');
+      } finally {
+        ownerBusy = false;
+        controls();
+      }
+    });
+  });
+
+  $('primary-portal').addEventListener('click', () => {
+    const link = links.find((item) => item.role === 'primary');
+    if (link) openPortal('primary', link);
+  });
+  $('connect-password').addEventListener('click', submitPassword);
+  $('cancel-password').addEventListener('click', () => closePassword(true));
+  $('password-scrim').addEventListener('click', () => closePassword(true));
+  // 焦点圈在密码 sheet 内：Tab 到最后一个回到第一个，Shift+Tab 反向。
+  $('password-layer').addEventListener('keydown', (event) => {
     if (event.key !== 'Tab') return;
-    const stops = Array.from(settingsLayer.querySelectorAll('button:not([disabled])'))
+    const stops = Array.from($('password-layer').querySelectorAll('button:not([disabled]), input:not([disabled])'))
       .filter((node) => !node.hidden);
     if (!stops.length) return;
     const first = stops[0];
@@ -1146,41 +1314,23 @@
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
   });
-  $('settings-open').addEventListener('click', openSettings);
-  $('settings-close').addEventListener('click', closeSettings);
-  $('settings-scrim').addEventListener('click', closeSettings);
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !settingsLayer.hidden) closeSettings();
-  });
-  /** 切换门户登录窗口：改的是系统门户 intent 的“默认打开方式”（模块入口 vs 系统登录窗）。 */
-  $('portal-owner-toggle').addEventListener('click', () => {
-    operate('正在切换门户登录窗口…', async () => {
-      const next = portalOwner === 'module' ? 'system' : 'module';
-      const data = await request('portal-owner', [next]);
-      renderPortalOwner(data.owner === 'module' ? 'module' : 'system');
-      feedback(next === 'module'
-        ? '已改用模块登录窗：需要登录时会交给模块浏览器，账号会预先填好；系统登录窗保留，可随时切回。'
-        : '已改回系统登录窗。');
-    });
-  });
-  $('primary-portal').addEventListener('click', () => {
-    const link = links.find((item) => item.role === 'primary');
-    if (link) openPortal('primary', link);
-  });
-  $('connect-password').addEventListener('click', submitPassword);
-  $('cancel-password').addEventListener('click', () => closePassword(true));
   $('password').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitPassword(); }
-    if (event.key === 'Escape' && !busy) closePassword(true);
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('password-layer').hidden && !busy) closePassword(true);
   });
   window.addEventListener('pagehide', () => {
     clearTimeout(watchTimer); watchTimer = 0;
     clearTimeout(loadingTimer); loadingTimer = 0;
+    clearTimeout(toastTimer); toastTimer = 0;
     closePassword();
   });
+
   if (hasBridge) boot();
   else {
     booting = false;
+    render();
     showUnavailable();
     badge('未连接设备', 'error');
     feedback('未检测到 KernelSU 桥接。请从管理器的模块页面打开本面板。');
