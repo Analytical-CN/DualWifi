@@ -1994,7 +1994,19 @@ test('桥接调用约定成功后记忆，开屏不再每次并发探测两条 e
 
 test('webui 重写视觉基线：品牌标、版本胶囊、渐变主卡、主网一句话状态、标签/分段滑块', () => {
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  const html = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
   assert.match(css, /--fs-hero: 21px;/, '主网 SSID 字号要有独立令牌');
+  // 品牌标：完整三层 Wi-Fi 弧 + 单点（旧的左右半截弧像 Wi-Fi 断网，已废弃）
+  const brandSvg = html.slice(html.indexOf('class="brand-mark"'), html.indexOf('</header>'));
+  assert.match(brandSvg, /<path d="M2\.8 9\.4a13\.6 13\.6 0 0 1 18\.4 0"\/>/, '外弧必须连续完整');
+  assert.equal((brandSvg.match(/<path /g) || []).length, 3, '三层完整弧 + 单点，不拆成左右两截');
+  assert.ok(!/M14\.2 5\.8a13/.test(brandSvg), '不再用左右半截弧');
+  // 背景纯色：去掉固定光晕与顶栏渐变，避免顶部叠出长方形暗块
+  assert.ok(!/body::before/.test(css), '背景不再叠固定光晕');
+  assert.ok(!/--glow:/.test(css), '背景光晕令牌已清掉');
+  assert.match(css, /\.topbar \{[\s\S]{0,280}background: var\(--bg\);/, '顶栏与页面同底色');
+  assert.match(css, /\.topbar \{[\s\S]{0,320}box-shadow: 0 1px 0 var\(--divider\);/, '顶栏只用一条细线分隔');
+  assert.ok(!/linear-gradient\(180deg, var\(--glow\)/.test(css), '顶栏不再叠纵向渐变');
   assert.match(css, /\.brand-mark \{[\s\S]{0,260}background: linear-gradient\(150deg, var\(--accent-soft\), var\(--soft\)\)/,
     '品牌标要用渐变块');
   assert.match(css, /\.topbar \{[\s\S]{0,200}position: sticky; top: 0;/, '顶栏滚动时保持服务状态可见');
