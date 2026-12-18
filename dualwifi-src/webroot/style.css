@@ -44,6 +44,7 @@
   --fs-2xl: 17px;
   --fs-display-sm: 22.5px;
   --fs-display: 27px;
+  --fs-hero: 20px;
   /* 圆角体系：微件 6 / 控件与卡片内块 12 / 卡片 18 / 浮层 22；胶囊和圆形各一档。 */
   --r-xs: 6px;
   --r-md: 12px;
@@ -137,8 +138,10 @@ body::before {
   content: "";
   position: fixed;
   inset: 0 0 auto 0;
-  height: 280px;
-  background: radial-gradient(120% 100% at 50% 0, var(--glow), transparent 72%);
+  height: 300px;
+  background:
+    radial-gradient(58% 55% at 16% 0, var(--glow), transparent 72%),
+    radial-gradient(48% 46% at 94% 6%, var(--accent-soft), transparent 74%);
   pointer-events: none;
   z-index: 0;
 }
@@ -153,24 +156,33 @@ h1, h2, p { margin: 0; }
 
 /* ---------------------------------------------------------------- 顶栏 */
 .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-.titles { min-width: 0; }
+.titles { min-width: 0; position: relative; padding-left: 14px; }
+/* 标题区左侧一条竖向渐变条：给页面一个明确的品牌起点，标题与副标题同基线缩进。 */
+.titles::before {
+  content: ""; position: absolute; left: 0; top: 3px; bottom: 2px; width: 4px;
+  border-radius: var(--r-pill);
+  background: linear-gradient(180deg, var(--accent), var(--ok));
+  opacity: .9;
+}
 h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
-/* 版本号跟在标题后：小号沉色（信息辅助而不是第二标题），等宽数字不跳动。 */
+/* 版本号跟在标题后：做成小胶囊（信息辅助而不是第二标题），等宽数字不跳动。 */
 .version {
-  display: inline-block; margin-left: 8px; vertical-align: baseline;
-  font-size: var(--fs-sm); font-weight: 500; letter-spacing: 0;
-  color: var(--secondary); font-variant-numeric: tabular-nums;
+  display: inline-block; margin-left: 8px; vertical-align: middle;
+  padding: 2px 8px; border-radius: var(--r-pill);
+  font-size: var(--fs-2xs); font-weight: 600; letter-spacing: .01em;
+  color: var(--secondary); background: var(--soft); border: 1px solid var(--stroke);
+  font-variant-numeric: tabular-nums; transform: translateY(-1px);
 }
 .version:empty { display: none; }
-.lead { font-size: var(--fs-xs); color: var(--secondary); margin-top: 6px; }
+.lead { font-size: var(--fs-xs); color: var(--secondary); margin-top: 8px; line-height: 1.55; }
 .badge {
   flex: none; display: inline-flex; align-items: center; gap: 6px;
-  margin-top: 6px; padding: 5px 10px 5px 9px;
-  font-size: var(--fs-2xs); font-weight: 500; color: var(--secondary);
+  margin-top: 4px; padding: 6px 11px 6px 10px;
+  font-size: var(--fs-2xs); font-weight: 600; letter-spacing: .01em; color: var(--secondary);
   font-variant-numeric: tabular-nums;
   background: var(--card); border: 1px solid var(--stroke);
   border-radius: var(--r-pill); box-shadow: var(--shadow-sm); white-space: nowrap;
-  transition: color var(--dur-norm) var(--ease-standard);
+  transition: color var(--dur-norm) var(--ease-standard), background var(--dur-norm) var(--ease-standard);
 }
 .badge::before {
   content: ""; width: 6px; height: 6px; border-radius: 50%;
@@ -181,9 +193,9 @@ h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; lin
 .chip, .portal-result, .feedback, .empty, .service-down, .subtitle {
   font-variant-numeric: tabular-nums;
 }
-.badge[data-tone="ready"] { color: var(--ok); }
+.badge[data-tone="ready"] { color: var(--ok); background: var(--ok-soft); border-color: transparent; box-shadow: none; }
 .badge[data-tone="ready"]::before { opacity: 1; }
-.badge[data-tone="error"] { color: var(--danger); }
+.badge[data-tone="error"] { color: var(--danger); background: var(--danger-soft); border-color: transparent; box-shadow: none; }
 .badge[data-tone="error"]::before { opacity: 1; }
 
 /* ---------------------------------------------------------------- 卡片 */
@@ -202,29 +214,32 @@ h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; lin
 /* 主 WLAN：整页第一块，用图标块 + 大字 SSID 立住层级。 */
 .hero {
   position: relative;
-  display: flex; align-items: center; gap: 14px;
-  padding: 16px; margin-top: 18px;
+  display: flex; align-items: center; gap: 15px;
+  padding: 18px 16px; margin-top: 18px;
   overflow: hidden;
+  background: linear-gradient(135deg, var(--card) 58%, var(--accent-soft));
 }
 /* 主卡片右上一抹极淡的主题色，纯装饰、不接收事件；用伪元素叠光而不是
    再盖一层 DOM，减少节点也避免它参与列表重绘。 */
 .hero::after {
-  content: ""; position: absolute; right: -36px; top: -46px;
-  width: 170px; height: 170px; border-radius: 50%;
-  background: radial-gradient(circle, var(--accent-soft), transparent 68%);
+  content: ""; position: absolute; right: -42px; top: -54px;
+  width: 190px; height: 190px; border-radius: 50%;
+  background: radial-gradient(circle, var(--accent-soft), transparent 66%);
   pointer-events: none;
 }
 .hero > * { position: relative; z-index: 1; }
 .hero-icon {
-  flex: none; width: 44px; height: 44px; border-radius: var(--r-md);
+  flex: none; width: 48px; height: 48px; border-radius: var(--r-md);
   display: grid; place-items: center;
-  background: var(--accent-soft); color: var(--accent);
+  background: linear-gradient(150deg, var(--accent-soft), var(--soft));
+  border: 1px solid var(--stroke);
+  color: var(--accent);
 }
-.hero-icon svg { width: 24px; height: 24px; }
+.hero-icon svg { width: 26px; height: 26px; }
 .hero-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .hero-ssid { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .hero-ssid bdi {
-  font-size: var(--fs-2xl); font-weight: 600; letter-spacing: -.01em;
+  font-size: var(--fs-hero); font-weight: 600; letter-spacing: -.01em; line-height: 1.25;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 #primary-ssid[data-state="off"] { color: var(--secondary); font-weight: 500; }
@@ -240,7 +255,8 @@ h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; lin
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 58px; padding: 12px 16px; }
 .row .label { font-size: var(--fs-md); font-weight: 500; color: var(--text); }
 .value { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
-.hero .label { font-size: var(--fs-xs); color: var(--secondary); }
+.hero .label { font-size: var(--fs-2xs); font-weight: 600; letter-spacing: .04em; color: var(--secondary); }
+.hero .chip { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 
 .chip {
   flex: none; font-size: var(--fs-2xs); line-height: 1; font-weight: 500;
@@ -254,9 +270,10 @@ h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; lin
 .icon-btn {
   flex: none; display: inline-grid; place-items: center;
   width: 36px; height: 36px; padding: 0;
-  border: 0; border-radius: 50%; background: var(--soft); color: var(--secondary);
+  border: 1px solid var(--stroke); border-radius: 50%;
+  background: var(--card); color: var(--secondary); box-shadow: var(--shadow-sm);
   cursor: pointer;
-  transition: transform var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+  transition: transform var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 .icon-btn svg { width: 19px; height: 19px; }
 .icon-btn:active { transform: scale(.9); background: var(--soft-2); }
@@ -264,20 +281,27 @@ h1 { font-size: var(--fs-display); font-weight: 600; letter-spacing: -.02em; lin
 @media (hover: hover) { .icon-btn:hover { color: var(--text); } }
 
 /* ---------------------------------------------------------------- 扩展列表 */
-.group { margin-top: 22px; }
-.group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 4px 10px; }
-h2 { font-size: var(--fs-sm); font-weight: 600; color: var(--secondary); letter-spacing: .01em; }
-.group-actions { display: flex; align-items: center; gap: 6px; }
+.group { margin-top: 24px; }
+.group-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 6px 10px; }
+h2 { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: 600; color: var(--secondary); letter-spacing: .02em; }
+#ext-title::before {
+  content: ""; flex: none; width: 4px; height: 12px; border-radius: var(--r-pill);
+  background: var(--accent); opacity: .85;
+}
+.group-actions { display: flex; align-items: center; gap: 8px; }
 .link-btn {
-  border: 1px solid transparent; background: var(--soft); color: var(--accent);
-  font-size: var(--fs-sm); font-weight: 500;
-  border-radius: var(--r-pill); padding: 6px 12px; min-height: 30px; cursor: pointer;
-  transition: transform var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard);
+  border: 1px solid var(--stroke); background: var(--card); color: var(--accent);
+  font-size: var(--fs-sm); font-weight: 600;
+  border-radius: var(--r-pill); padding: 6px 13px; min-height: 32px; cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: transform var(--dur-fast) var(--ease-standard), background var(--dur-fast) var(--ease-standard), opacity var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
   white-space: nowrap;
 }
+#scan { background: var(--accent-soft); border-color: transparent; box-shadow: none; }
 .link-btn:active:not(:disabled) { transform: scale(.95); }
 /* 禁用态要灰掉并去掉强调色：描边/色彩是"可点"的信号，留着会让用户反复点。 */
-.link-btn:disabled { color: var(--secondary); opacity: .55; cursor: not-allowed; }
+.link-btn:disabled { color: var(--secondary); background: var(--soft); border-color: transparent; box-shadow: none; opacity: .65; cursor: not-allowed; }
+#scan:disabled { background: var(--soft); color: var(--secondary); }
 
 /* 扫描进度条：只在 scanning 时出现。列表本身不重绘时也不闪。 */
 .loading-bar { height: 2px; margin: 0 4px 4px; border-radius: var(--r-pill); overflow: hidden; }
@@ -331,6 +355,7 @@ body[data-scanning="1"] .loading-bar::after {
 /* 信号图标按强度点亮：3=满格，2=中，1=弱，0=脱敏/扫描缓存里没有这台。 */
 .net-icon { flex: none; width: 22px; height: 22px; color: var(--accent); }
 .net-icon[data-level="0"] { color: var(--secondary); opacity: .5; }
+.net-icon[data-level="1"] { color: var(--secondary); }
 .net-icon[data-level="1"] path:nth-of-type(1),
 .net-icon[data-level="1"] path:nth-of-type(2),
 .net-icon[data-level="2"] path:nth-of-type(1) { opacity: .2; }
@@ -343,11 +368,12 @@ body[data-scanning="1"] .loading-bar::after {
 }
 .net-state {
   flex: none; display: inline-flex; align-items: center; gap: 5px;
-  font-size: var(--fs-2xs); color: var(--secondary); white-space: nowrap;
+  font-size: var(--fs-2xs); font-weight: 500; color: var(--secondary); white-space: nowrap;
+  padding: 3px 8px; border-radius: var(--r-pill); background: var(--soft);
 }
-.net-state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .55; }
-.net-state.ok { color: var(--ok); }
-.net-state.portal { color: var(--warn); }
+.net-state::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .6; }
+.net-state.ok { color: var(--ok); background: var(--ok-soft); }
+.net-state.portal { color: var(--warn); background: var(--warn-soft); }
 .net-state.portal::before { opacity: 1; }
 
 .chevron {
@@ -358,18 +384,18 @@ body[data-scanning="1"] .loading-bar::after {
 .network:disabled .chevron { display: none; }
 /* 空态：图标 + 一句说明（文案由脚本写入 #empty-text），不再是一行灰字。 */
 .empty {
-  display: flex; flex-direction: column; align-items: center; gap: 8px;
-  font-size: var(--fs-sm); color: var(--secondary); padding: 26px 18px; text-align: center;
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  font-size: var(--fs-sm); color: var(--secondary); padding: 30px 18px; text-align: center;
 }
 .empty p { margin: 0; }
-.empty-icon { width: 30px; height: 30px; opacity: .5; }
+.empty-icon { width: 34px; height: 34px; color: var(--accent); opacity: .5; }
 
 /* ---------------------------------------------------------------- 骨架屏
  * 首屏还没读到任何扫描结果时画三行占位，避免"空白 + 尚未扫描"。
  * 只出现一次（读到扫描结果或失败就撤掉），扫光走 transform，尊重 reduced-motion。 */
 .skeleton { padding: 4px; }
 .skeleton-row { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 12px; }
-.bone { position: relative; overflow: hidden; background: var(--soft); border-radius: var(--r-xs); }
+.bone { position: relative; overflow: hidden; background: var(--soft); border-radius: var(--r-pill); }
 .bone::after {
   content: ""; position: absolute; inset: 0;
   background: linear-gradient(90deg, transparent, var(--shimmer), transparent);
@@ -377,7 +403,7 @@ body[data-scanning="1"] .loading-bar::after {
   animation: shimmer 1.3s var(--ease-standard) infinite;
 }
 .bone-icon { flex: none; width: 22px; height: 22px; border-radius: 50%; }
-.bone-line { height: 12px; width: 46%; }
+.bone-line { height: 12px; width: 48%; }
 .skeleton-row:nth-child(2) .bone-line { width: 38%; }
 .skeleton-row:nth-child(3) .bone-line { width: 52%; }
 @keyframes shimmer { to { transform: translateX(100%); } }
@@ -401,15 +427,21 @@ body[data-skeleton="1"] .loading-bar { display: none; }
 .repw-row { padding: 10px 2px 0; }
 
 .feedback {
-  margin-top: 14px; padding: 10px 12px;
+  margin-top: 16px; padding: 11px 13px;
   font-size: var(--fs-xs); color: var(--secondary);
   background: var(--soft); border-radius: var(--r-md);
   transition: color var(--dur-norm) var(--ease-standard), background var(--dur-norm) var(--ease-standard);
 }
+/* 没话可说时不留一条空灰条：反馈区只在有内容时占位。 */
+.feedback:empty { display: none; }
 .feedback[data-tone="error"] { color: var(--danger); background: var(--danger-soft); }
 .portal-result { font-size: var(--fs-2xs); color: var(--secondary); padding: 10px 6px 0; }
 /* 不再叠 opacity：次要文字本身刚卡到 4.5:1，再乘 .85 就掉回去了。 */
-.privacy { font-size: var(--fs-2xs); color: var(--secondary); padding: 14px 6px 0; line-height: 1.6; }
+.privacy {
+  font-size: var(--fs-2xs); color: var(--secondary);
+  margin-top: 16px; padding: 12px 6px 0; line-height: 1.6;
+  border-top: 1px solid var(--divider);
+}
 
 /* ---------------------------------------------------------------- 设置面板
  * 从底部升起的一层。它不是"另一个页面"，所以底色沿用 --bg 而不是卡片白，
@@ -485,11 +517,7 @@ input:focus { outline: none; border-color: var(--accent); background: var(--card
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }
 }
-.shell > * { animation: rise var(--dur-slow) var(--ease-emphasized) both; }
-.shell > *:nth-child(2) { animation-delay: .04s; }
-.shell > *:nth-child(3) { animation-delay: .08s; }
-.shell > *:nth-child(4) { animation-delay: .12s; }
-.shell > *:nth-child(5) { animation-delay: .16s; }
+.shell > * { animation: rise var(--dur-fast) var(--ease-emphasized) both; }
 @media (prefers-reduced-motion: reduce) {
   .shell > * { animation: none !important; }
   .link-btn, .network, .dialog-actions button, .badge, .icon-btn,

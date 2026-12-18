@@ -8,7 +8,10 @@ DEX="$MODDIR/files/dualwifi.dex"
 # 这里只做"搬运"：把守护写好的 status.json 原样转发，再补两个能算出的量
 # （进程在不在、心跳新不新），不碰任何 Android API；要向系统查东西才走 status-deep。
 # ⚠ STATE 必须与 WebUiCli.STATE 指向同一目录，改一处就要改另一处（测试会盯）。
-if [ "$1" = status ] && [ "$#" -eq 1 ]; then
+# status/boot 共用一条直读快路径：boot 额外带回扫描缓存，开屏只需一条 shell 命令
+# （从"状态一次 exec + 缓存扫描一次 exec"降为一次），新鲜度判定仍只在面板一处。
+if [ "$1" = status ] || [ "$1" = boot ]; then
+  [ "$#" -eq 1 ] || exit 1
   STATE=/data/adb/dualwifi
   # 三个文件都是一行，用 shell 内建 read 读，不要 cat：每次 cat 都要起子进程，
   # fork 开销比读这几个小文件本身大得多。
@@ -57,7 +60,18 @@ if [ "$1" = status ] && [ "$#" -eq 1 ]; then
     v[0-9A-Za-z._-]*) ;;
     *) ver='' ;;
   esac
-  printf '{"ok":true,"version":"%s","status":%s,"running":%s,"stale":%s}\n' "$ver" "$st" "$running" "$stale"
+  if [ "$1" = status ]; then
+    printf '{"ok":true,"version":"%s","status":%s,"running":%s,"stale":%s}\n' "$ver" "$st" "$running" "$stale"
+    exit 0
+  fi
+  # boot：把面板首屏要的扫描缓存一次带回（内建 read，不 fork；没有/坏文件给空占位）。
+  sc=''
+  [ -f "$STATE/scan.json" ] && read -r sc < "$STATE/scan.json" 2>/dev/null
+  case $sc in
+    '{'*) ;;
+    *) sc='{"ok":true,"networks":[],"ts":0,"note":"no cache; panel will refresh"}' ;;
+  esac
+  printf '{"ok":true,"version":"%s","status":%s,"running":%s,"stale":%s,"scan":%s}\n' "$ver" "$st" "$running" "$stale" "$sc"
   exit 0
 fi
 

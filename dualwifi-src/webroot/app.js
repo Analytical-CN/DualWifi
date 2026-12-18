@@ -33,7 +33,48 @@
     const r = event && event.reason;
     reportScriptError(r && r.message ? r.message : String(r), 'Promise');
   });
-  let bridgeStyle;
+  /* 开屏缓存与桥接约定记忆：都放 localStorage，读写失败一律吞掉（隐私模式/存储
+   * 被禁时退化为现查，功能不受影响）。
+   *  - 调用约定（2/3 参）成功过一次就记住：开屏第一条命令直接用，不再每次并发探测两条
+   *    （省一次 shell 执行）；约定失效时 request 会清掉重探。
+   *  - 快照 = 上次成功的 status + scan 原始响应：开屏同步画出来，不等任何 exec，
+   *    随后再用 boot 命令刷新（技能：状态缓存先画缓存再刷新）。 */
+  const STYLE_KEY = 'dualwifi.bridgeStyle';
+  const SNAPSHOT_KEY = 'dualwifi.snapshot.v1';
+  const SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  function loadBridgeStyle() {
+    try {
+      const v = Number(localStorage.getItem(STYLE_KEY));
+      return v === 2 || v === 3 ? v : 0;
+    } catch (_) { return 0; }
+  }
+  function rememberBridgeStyle(style) {
+    try { localStorage.setItem(STYLE_KEY, String(style)); } catch (_) {}
+  }
+  function forgetBridgeStyle() {
+    try { localStorage.removeItem(STYLE_KEY); } catch (_) {}
+  }
+  function loadSnapshot() {
+    try {
+      const raw = localStorage.getItem(SNAPSHOT_KEY);
+      if (!raw) return null;
+      const snap = JSON.parse(raw);
+      if (!snap || typeof snap !== 'object' || !snap.status || !snap.scan) return null;
+      if (Number(snap.ts) && Date.now() - Number(snap.ts) > SNAPSHOT_MAX_AGE_MS) return null;
+      return snap;
+    } catch (_) { return null; }
+  }
+  function rememberSnapshot() {
+    if (!lastStatusData || !lastScanData) return;
+    try {
+      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({
+        ts: Date.now(), status: lastStatusData, scan: lastScanData
+      }));
+    } catch (_) {}
+  }
+  let lastStatusData = null;
+  let lastScanData = null;
+  let bridgeStyle = loadBridgeStyle();
   let sequence = 0;
   let busy = false;
   let ready = false;
@@ -94,6 +135,10 @@
     switch (action) {
       case 'status': case 'status-deep':
         if (!args.length) return command + ' ' + action;
+        break;
+      // 开屏唯一一条命令：同时带回状态与扫描缓存（webui.sh 的 boot 快路径）。
+      case 'boot':
+        if (!args.length) return command + ' boot';
         break;
       // 只给"服务没跑"这一个场景用。模块侧会先核对 pid 身份再决定杀不杀，最后一定尝试拉起。
       case 'start':
@@ -197,6 +242,7 @@
           let parsed;
           try { parsed = parseReply(reply); } catch (error) { failed(error); return; }
           bridgeStyle = style;
+          rememberBridgeStyle(style);
           finish([reply, parsed]);
         }, failed);
       }
@@ -206,11 +252,21 @@
   async function request(action, args = [], timeout) {
     const cmd = buildCommand(action, args);
     let reply, data;
-    if (!bridgeStyle && action === 'status') {
+    const readable = action === 'status' || action === 'boot';
+    if (!bridgeStyle && readable) {
       [reply, data] = await probeBridge(cmd);
     } else {
-      reply = await invoke(cmd, bridgeStyle, timeout ?? (action === 'connect' ? 45000 : 22000));
-      data = parseReply(reply);
+      try {
+        reply = await invoke(cmd, bridgeStyle, timeout ?? (action === 'connect' ? 45000 : 22000));
+        data = parseReply(reply);
+      } catch (error) {
+        // 记住的调用约定失效（典型：管理器升级换了约定）：清掉记忆、重新竞速一次。
+        // 只对只读命令重试；连接/门户这类写操作绝不自动重发，避免重复提交。
+        if (!readable || !bridgeStyle) throw error;
+        bridgeStyle = 0;
+        forgetBridgeStyle();
+        [reply, data] = await probeBridge(cmd);
+      }
     }
     const passwordRequired = (args[4] === '' && data.error === 'invalid Wi-Fi password length')
       || data.error === 'password_required' || data.code === 'password_required'
@@ -229,6 +285,17 @@
     }
     if (Number(reply.code) !== 0) throw new Error('模块命令异常结束，请刷新状态确认。');
     return data;
+  }
+
+  /** 把数据请求推到首帧之后：双 rAF 让浏览器先把当前画面（快照或骨架）真正画出去，
+   *  再发起需要起 shell 的 exec。最多等 150ms 兜底（页面隐藏时 rAF 会停）。 */
+  function nextPaint() {
+    return new Promise((resolve) => {
+      let done = false;
+      const go = () => { if (!done) { done = true; resolve(); } };
+      try { requestAnimationFrame(() => requestAnimationFrame(go)); } catch (_) { go(); }
+      setTimeout(go, 150);
+    });
   }
 
   const bssidOf = (value) => typeof value === 'string' && mac.test(value) ? value.toLowerCase() : '';
@@ -362,6 +429,7 @@
       throw new Error('面板与模块版本不一致（状态结构 v' + (data.schema || '?') + '），请重新安装模块后再打开面板。');
     }
     ready = true;
+    lastStatusData = data;
     // 版本号来自 status 的 version（守护/CLI 从 module.prop 读），页面不写死版本。
     if (typeof data.version === 'string' && /^v[0-9A-Za-z._-]{1,31}$/.test(data.version)) {
       $('version').textContent = data.version;
@@ -441,6 +509,7 @@
       }));
     scanTs = Number(data.ts) || 0;
     scanned = true;
+    lastScanData = data;
   }
 
   function linkFor(net) {
@@ -847,6 +916,7 @@
       readScan(await request('scan', fresh ? ['fresh'] : []));
       ready = true;
       scanFailed = false;
+      rememberSnapshot();
     } catch (error) {
       // 记下"读失败过"：否则首屏骨架会一直挂着，用户看不到空态和原因。
       scanFailed = true;
@@ -873,11 +943,9 @@
     feedback(scanResult());
   });
 
-  /** 开屏读扫描：先读模块里的缓存，列表立刻有东西；
-   *  缓存太旧、或目标频段里没货，才在后台补一次真扫描。 */
-  async function loadScan() {
-    try { await refreshScan(false); }
-    catch (_) { return; /* 读缓存失败不弹错；用户点「刷新」时会把真正的原因摊开 */ }
+  /** 开屏扫描缓存已由 boot 那一条命令带回（和状态同一次 exec）；这里只判新鲜度：
+   *  太旧或目标频段里没货，才在后台补一次真扫描。不再额外发一条读缓存命令。 */
+  function loadScan() {
     // 新鲜度只在这里判一次：模块侧只负责"有就给"。两处各判一次，
     // 阈值不一致就会把能用的缓存判过期、白扫一遍。
     // 10 分钟是折中：再久，邻居的网、刚开的热点都不会在里面了。
@@ -889,8 +957,8 @@
       if (!busy) feedback(scanResult());
       return;
     }
-    // 缓存已经上屏（旧表/空表）。真扫描（系统回填实测 ~2.7 秒）放后台补，不再 await——
-    // 首屏不再为等一次系统扫描卡住；到了就靠签名复用只更新变化的行，progress 条照常转。
+    // 缓存已经上屏（旧表/空表）。真扫描（系统回填实测 ~2.7 秒）放后台补，不阻塞首屏；
+    // 到了就靠签名复用只更新变化的行，progress 条照常转。
     refreshScan(true).then(() => { if (!busy) feedback(scanResult()); }).catch(() => {});
   }
 
@@ -903,18 +971,38 @@
     $('empty-text').textContent = '尚未扫描';
   }
 
-  /** 开屏分两段：先把"已经在连的"画出来，再去扫附近的网络。
-   *  两者代价完全不同——状态读本地文件极快，扫描要等系统数秒；
-   *  串在一条线上会让开屏先空白几秒、所有东西一起蹦出来。 */
+  /** 开屏分三段（先把画面给出来，再谈数据）：
+   *  ① 同步画上次快照（localStorage）：0 等待，打开第一帧就是上次的完整面板；
+   *     没有快照时 HTML 自带的骨架先画出来。
+   *  ② 双 rAF 之后才发命令：首帧先上屏，不让 exec 阻塞进入。
+   *  ③ 一条 `boot` 命令同时取回状态与扫描缓存（原来 status + scan 两次 exec 串行），
+   *     再按需在后台补一次真扫描。 */
   async function boot() {
+    let snap = loadSnapshot();
+    if (snap) {
+      try {
+        renderStatus(snap.status);
+        readScan(snap.scan);
+        render();
+        if (!busy) feedback(scanResult());
+      } catch (_) { snap = null; }
+    }
+    await nextPaint();
     let data;
     try {
-      data = await request('status', [], 5000);
-      renderStatus(data);
+      data = await request('boot', [], 5000);
+      renderStatus({
+        ok: true, version: data.version, status: data.status,
+        running: data.running, stale: data.stale
+      });
+      if (data.scan && Array.isArray(data.scan.networks)) readScan(data.scan);
+      rememberSnapshot();
       render();
     } catch (error) {
-      showNoSkeleton();
-      badge('未连接设备', 'error');
+      if (!snap) {
+        showNoSkeleton();
+        badge('未连接设备', 'error');
+      }
       feedback(error.message, true);
       return;
     }

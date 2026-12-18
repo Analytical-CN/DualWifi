@@ -546,18 +546,16 @@ test('开屏先把已连接的画出来，再去扫附近的网络', () => {
   assert.ok(!/if \(hasBridge\) scan\(\)/.test(app), '开屏入口不许直接调 scan');
   // 终点用末尾的事件绑定行：函数之间的先后顺序会变，用「下一个函数名」当边界很脆。
   const boot = app.slice(app.indexOf('async function boot()'), app.indexOf("$('scan').addEventListener"));
-  assert.ok(boot.includes("request('status'"), 'boot 第一件事是读状态');
+  assert.ok(boot.includes("request('boot'"), 'boot 用合并命令取回状态与扫描缓存');
   assert.ok(boot.indexOf('renderStatus(') < boot.indexOf('loadScan()'),
     '先把状态渲染出来，扫描必须排在它后面');
   // 首扫必须静默：走 operate 就会 busy=true 把按钮全锁住、把 feedback 改成扫描进度。
-  const loadScan = app.slice(app.indexOf('async function loadScan()'), app.indexOf('async function boot()'));
+  const loadScan = app.slice(app.indexOf('function loadScan()'), app.indexOf('async function boot()'));
   assert.ok(!loadScan.includes('operate('), '首扫不许占用 operate（会锁住按钮、抢走反馈区）');
   // 首扫要复用它，不另写一套；并且必须"先读缓存、空了才真扫"——
   // 每次都真扫等于每次开屏都让用户为系统扫描付 4 秒，而这 4 秒完全可以避免。
-  assert.ok(loadScan.includes('refreshScan(false)'), '首扫先读模块侧缓存（约 40 毫秒）');
-  assert.ok(loadScan.includes('refreshScan(true)'), '缓存为空时才补一次真扫描');
-  assert.ok(loadScan.indexOf('refreshScan(false)') < loadScan.indexOf('refreshScan(true)'),
-    '顺序必须是先缓存后真扫');
+  assert.ok(!loadScan.includes('refreshScan(false)'), '缓存由 boot 带回，不再发读缓存 exec');
+  assert.ok(loadScan.includes('refreshScan(true)'), '缓存过期/为空时才补一次真扫描');
   // 扫描期间「刷新」要禁用，否则用户一点就和正在跑的那轮并发。
   assert.match(app, /\$\('scan'\)\.disabled = busy \|\| !ready \|\| scanning/);
 });
@@ -574,7 +572,7 @@ test('扫描结果必须留到下一次开屏用，不许扫完就扔', () => {
   assert.match(scanBranch, /\[ "\$1" = fresh \]/, '必须留一个"真的去扫"的入口给刷新按钮');
   assert.match(scanBranch, /exit 0/, '吐完缓存就退出，不许往下走到 Java');
   // 新鲜度只许页面判一次，判据守着"只有一处"。
-  const loadScan = app.slice(app.indexOf('async function loadScan()'), app.indexOf('async function boot()'));
+  const loadScan = app.slice(app.indexOf('function loadScan()'), app.indexOf('async function boot()'));
   assert.match(loadScan, /scanTs/, '页面必须按缓存时间戳判新鲜度');
   assert.match(loadScan, /extensionBand\(\)/, '还要按目标频段判断有没有货');
 });
@@ -1812,7 +1810,7 @@ test('常驻通知由模块浏览器发 ongoing 通知，守护广播更新，�
   assert.ok(!/now - lastNotifyCheckAt/.test(daemon), '没有 30 秒核对通知列表的轮询');
   const notify = daemon.slice(daemon.indexOf('private static void notifyOnce'),
     daemon.indexOf('private static void retireLegacyNotifications'));
-  assert.match(notify, /\/system\/bin\/am", "start-foreground-service"/, '用前台服务启动/更新常驻通知（vivo 拦后台广播拉进程）');
+  assert.match(notify, /\/system\/bin\/am", "start-foreground-service"/, '用前台服务启动/更新常驻通知（ZUI 拦后台广播拉进程）');
   assert.match(notify, /"-n", "dualwifi\.portal\/\.StatusService"/);
   assert.match(notify, /"--es", "title", job\[1\], "--es", "text", job\[2\]/);
   assert.match(notify, /cmd notification post/, '浏览器没装或被拦时退回命令行通知');
@@ -1841,7 +1839,7 @@ test('常驻通知由模块浏览器发 ongoing 通知，守护广播更新，�
   assert.match(manifest, /FOREGROUND_SERVICE_SPECIAL_USE/);
   assert.match(manifest, /<service[^>]*android:permission="android\.permission\.DUMP"/, '服务不许第三方启动/伪造');
   assert.match(daemon, /pm grant dualwifi\.portal android\.permission\.POST_NOTIFICATIONS/, '启动要补运行时通知权限');
-  assert.match(daemon, /cmd appops set dualwifi\.portal " \+ op \+ " allow/, '后台/前台服务 appop 豁免（vivo 自启管理）');
+  assert.match(daemon, /cmd appops set dualwifi\.portal " \+ op \+ " allow/, '后台/前台服务 appop 豁免（ZUI 自启管理）');
   assert.match(daemon, /deviceidle whitelist \+dualwifi\.portal/);
   assert.match(daemon, /notifyOnce\("init", "双频并联"/, '守护启动即拉正常驻通知');
   // 旧实现走的 shell 通知（含 tag=dualwifi）也要收起，否则会残留两条
@@ -1907,10 +1905,98 @@ test('开屏不等系统扫描：缓存先上屏，过期/无缓存后台补扫'
     '无缓存占位必须在走扫描通道之前返回');
   assert.match(scanBranch, /if \[ "\$fresh" = 0 \]; then[\s\S]{0,400}no cache; panel will refresh[\s\S]{0,40}exit 0/);
   // 面板 loadScan 的 fresh 改后台，不阻塞首屏
-  const load = app.slice(app.indexOf('async function loadScan()'), app.indexOf('function showNoSkeleton'));
+  const load = app.slice(app.indexOf('function loadScan()'), app.indexOf('function showNoSkeleton'));
   assert.match(load, /refreshScan\(true\)\.then\(/, 'loadScan 的 fresh 要在后台补');
   assert.ok(!load.includes('await refreshScan(true)'), 'loadScan 不得再 await 真扫描');
   // 用户主动点「刷新」仍要等新结果
-  const scanFn = app.slice(app.indexOf('const scan = () => operate('), app.indexOf('async function loadScan'));
+  const scanFn = app.slice(app.indexOf('const scan = () => operate('), app.indexOf('function loadScan'));
   assert.match(scanFn, /await refreshScan\(true\)/, '手动刷新必须等新扫描');
+});
+
+
+// ---------------------------------------------------------------------------
+// 开屏（2026-12-19 重做）：用户体感仍然慢，查明是 WebView 桥每次 exec 起一次 shell：
+// 旧流程首屏要 status(探测并发两条) + scan 两条以上，且渲染等数据回来才发生。
+// 正确做法（工程优化 5.4）：首帧先画骨架/上次快照，数据请求推后；
+// 并把状态与扫描缓存合并成一条 boot 命令，开屏只付一次 exec。
+// ---------------------------------------------------------------------------
+test('开屏先画不快扫：快照/骨架首帧可见，数据请求推到双 rAF 之后', () => {
+  const boot = app.slice(app.indexOf('async function boot()'), app.indexOf("$('scan').addEventListener"));
+  assert.match(boot, /let snap = loadSnapshot\(\);/, 'boot 开头同步读快照');
+  assert.ok(boot.indexOf('loadSnapshot()') < boot.indexOf('await nextPaint()'), '快照渲染必须在等首帧之前');
+  assert.ok(boot.indexOf('loadSnapshot()') < boot.indexOf("request('boot'"), '快照必须早于数据请求');
+  assert.match(boot, /renderStatus\(snap\.status\)/, '快照里的 status 原样复用渲染');
+  assert.match(boot, /readScan\(snap\.scan\)/, '快照里的 scan 原样复用渲染');
+  const next = app.slice(app.indexOf('function nextPaint()'), app.indexOf('const bssidOf'));
+  assert.match(next, /requestAnimationFrame\(\(\) => requestAnimationFrame\(go\)\)/, '必须双 rAF 让首帧先出去');
+  assert.match(next, /setTimeout\(go, 150\)/, '页面隐藏时 rAF 会停，要有上限兜底');
+  assert.ok(boot.indexOf('await nextPaint()') < boot.indexOf("request('boot'"), '先让出首帧再起 shell');
+  const load = app.slice(app.indexOf('function loadSnapshot()'), app.indexOf('let lastStatusData'));
+  assert.match(load, /localStorage\.getItem\(SNAPSHOT_KEY\)/);
+  assert.match(load, /snap\.status \|\| !snap\.scan/, '快照必须两份齐全才可用');
+  assert.match(app, /SNAPSHOT_MAX_AGE_MS = 24 \* 60 \* 60 \* 1000/);
+  const remember = app.slice(app.indexOf('function rememberSnapshot()'), app.indexOf('let lastStatusData'));
+  assert.match(remember, /lastStatusData \|\| !lastScanData/, '缺少任一响应不写快照');
+  assert.match(remember, /localStorage\.setItem\(SNAPSHOT_KEY/);
+  assert.match(boot, /rememberSnapshot\(\);/, 'boot 成功后刷新快照');
+  assert.match(html, /id="list-skeleton"/);
+});
+
+test('开屏一条 boot 命令同时取回状态与扫描缓存（合并 status + scan 两次 exec）', () => {
+  const bootFast = webui.slice(webui.indexOf('if [ "$1" = status ]'), webui.indexOf('# 常驻命令通道'));
+  assert.match(bootFast, /if \[ "\$1" = status \] \|\| \[ "\$1" = boot \]; then/, 'status 与 boot 共用直读快路径');
+  assert.match(bootFast, /if \[ "\$1" = status \]; then[\s\S]{0,240}exit 0/, 'status 输出保持原样，不影响旧面板');
+  assert.match(bootFast, /"scan":%s/, 'boot 输出把 scan 一起带回');
+  assert.match(bootFast, /scan\.json/, 'boot 读同一份扫描缓存文件');
+  assert.ok(!bootFast.includes('app_process'), 'boot 快路径也不许起 JVM');
+  assert.ok(!/\$\(cat /.test(bootFast), 'boot 同样只用内建 read，不许命令替换 fork');
+  assert.ok(bootFast.indexOf('"scan":%s') > bootFast.indexOf('scan.json'), '先读缓存再拼 JSON');
+  assert.match(app, /case 'boot':\s*\n\s*if \(!args\.length\) return command \+ ' boot';/);
+  assert.match(app, /const readable = action === 'status' \|\| action === 'boot';/);
+  assert.match(app, /if \(!bridgeStyle && readable\)/);
+  const boot = app.slice(app.indexOf('async function boot()'), app.indexOf("$('scan').addEventListener"));
+  assert.ok(!boot.includes("request('scan'"), '开屏不许再单独请求 scan');
+  const load = app.slice(app.indexOf('function loadScan()'), app.indexOf('function showNoSkeleton'));
+  assert.ok(!load.includes('refreshScan(false)'), '缓存已随 boot 回来，不再发读缓存 exec');
+});
+
+test('桥接调用约定成功后记忆，开屏不再每次并发探测两条 exec', () => {
+  assert.match(app, /let bridgeStyle = loadBridgeStyle\(\);/);
+  assert.match(app, /rememberBridgeStyle\(style\);/, 'probe 成功后写入 localStorage');
+  const probe = app.slice(app.indexOf('function probeBridge('), app.indexOf('async function request('));
+  assert.match(probe, /rememberBridgeStyle\(style\)/);
+  assert.ok(!/connect|portal/.test(probe), '探测仍只用于只读命令');
+  const req = app.slice(app.indexOf('async function request('), app.indexOf('function nextPaint()'));
+  assert.match(req, /forgetBridgeStyle\(\);/, '失效要清掉记忆');
+  assert.match(req, /\[reply, data\] = await probeBridge\(cmd\);/, '重新竞速一次');
+  assert.match(req, /if \(!readable \|\| !bridgeStyle\) throw error;/, '写操作绝不自动重发');
+});
+
+test('webui 首屏视觉升级：品牌竖条、版本胶囊、渐变主卡、状态胶囊', () => {
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  assert.match(css, /--fs-hero: 20px;/, '主网 SSID 字号要有独立令牌');
+  assert.match(css, /\.titles \{ min-width: 0; position: relative; padding-left: 14px; \}/);
+  assert.match(css, /\.titles::before \{[\s\S]{0,220}background: linear-gradient\(180deg, var\(--accent\), var\(--ok\)\)/,
+    '标题区左侧品牌渐变条');
+  assert.match(css, /\.version \{[\s\S]{0,280}border-radius: var\(--r-pill\);/, '版本号做成小胶囊');
+  assert.match(css, /\.version:empty \{ display: none; \}/, '没有版本号时不占位');
+  assert.match(css, /\.hero \{[\s\S]{0,240}background: linear-gradient\(135deg, var\(--card\) 58%, var\(--accent-soft\)\)/,
+    '主网卡要有渐变层次');
+  assert.match(css, /\.hero-icon \{[\s\S]{0,220}background: linear-gradient\(150deg, var\(--accent-soft\), var\(--soft\)\)/);
+  assert.match(css, /\.hero-ssid bdi \{[\s\S]{0,120}font-size: var\(--fs-hero\)/);
+  assert.match(css, /\.badge\[data-tone="ready"\] \{[^}]*background: var\(--ok-soft\)/);
+  assert.match(css, /\.badge\[data-tone="error"\] \{[^}]*background: var\(--danger-soft\)/);
+  assert.match(css, /\.net-state \{[\s\S]{0,260}border-radius: var\(--r-pill\); background: var\(--soft\)/,
+    '状态标签改成胶囊');
+  assert.match(css, /\.net-state\.ok \{ color: var\(--ok\); background: var\(--ok-soft\); \}/);
+  assert.match(css, /\.net-state\.portal \{ color: var\(--warn\); background: var\(--warn-soft\); \}/);
+  assert.match(css, /\.net-icon\[data-level="1"\] \{ color: var\(--secondary\); \}/, '弱信号降为次要色');
+  assert.match(css, /#ext-title::before \{[\s\S]{0,160}background: var\(--accent\)/, '组标题左侧短竖条');
+  assert.match(css, /#scan \{ background: var\(--accent-soft\); border-color: transparent; box-shadow: none; \}/);
+  assert.match(css, /\.feedback:empty \{ display: none; \}/, '空反馈不占灰条');
+  assert.match(css, /\.privacy \{[\s\S]{0,180}border-top: 1px solid var\(--divider\)/);
+  // 首屏块不再排队延迟出现（旧 nth-child 延迟让内容晚 0.16 秒才完全显现）
+  assert.ok(!/\.shell > \*:nth-child/.test(css), '入场不得再排队 delay');
+  assert.match(css, /\.shell > \* \{ animation: rise var\(--dur-fast\) var\(--ease-emphasized\) both; \}/,
+    '入场缩到最快一档');
 });

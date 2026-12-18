@@ -346,7 +346,7 @@ public final class DualWifiDaemon {
   private static void ensureNotifyPermission() {
     try {
       runCmd("pm grant dualwifi.portal android.permission.POST_NOTIFICATIONS");
-      // 后台启动/前台服务豁免：vivo 自启管理只认系统豁免位，不认 pm grant 之外的口头约定。
+      // 后台启动/前台服务豁免：ZUI（联想拯救者，设备 Y700）自启管理只认系统豁免位，不认 pm grant 之外的口头约定。
       for (String op : new String[] {"START_FOREGROUND", "RUN_IN_BACKGROUND", "RUN_ANY_IN_BACKGROUND"}) {
         runCmd("cmd appops set dualwifi.portal " + op + " allow");
       }
@@ -2698,7 +2698,7 @@ public final class DualWifiDaemon {
             try {
               // 常驻通知由模块自己的 portal APK 前台服务持有（ongoing + FGS：滑不掉、清除全部也留，
               // 像常驻应用那样；进程被回收 START_STICKY 自动拉起）。这里只负责启动/就地更新，
-              // 不轮询补回。vivo 自启管理会拦"后台广播拉进程"，所以用 start-foreground-service。
+              // 不轮询补回。ZUI（联想拯救者）自启管理会拦"后台广播拉进程"，所以用 start-foreground-service。
               CommandResult viaApp = runArgsResult("/system/bin/am", "start-foreground-service",
                   "--user", "0", "-n", "dualwifi.portal/.StatusService",
                   "--es", "title", job[1], "--es", "text", job[2]);
