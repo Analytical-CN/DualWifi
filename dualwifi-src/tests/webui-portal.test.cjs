@@ -1,4 +1,4 @@
-// Run with Node.js: node --test tests/webui-portal.test.cjs
+// Run with Node.js: node --test dualwifi-src/tests/webui-portal.test.cjs
 // 判据只断言"当前实现必须成立的行为"。
 // 2026-11-28 两次重写：面板已从双列改成单列，探路机制、45 秒超时已删除；
 // 同日晚间补上守护侧的建链判据（preferSecondarySta / 模式真源 / 息屏不发单）——
@@ -9,11 +9,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const root = path.join(__dirname, '..');
-const app = fs.readFileSync(path.join(root, 'webroot/app.js'), 'utf8');
-const html = fs.readFileSync(path.join(root, 'webroot/index.html'), 'utf8');
-const cli = fs.readFileSync(path.join(root, 'src/dualwifi/WebUiCli.java'), 'utf8');
-const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+const root = path.join(__dirname, '..', '..');
+const app = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
+const html = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
+const cli = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/WebUiCli.java'), 'utf8');
+const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
 const service = fs.readFileSync(path.join(root, 'service.sh'), 'utf8');
 const config = fs.readFileSync(path.join(root, 'config.sh'), 'utf8');
 const pkgsh = fs.readFileSync(path.join(root, 'package.sh'), 'utf8');
@@ -227,7 +227,7 @@ test('模式重写必须节流：反复 0→2 会把在跑的链路和申请单�
 });
 
 test('门户登录不许被"能力位/接入点号"这类瞬时值挡在门外', () => {
-  const cli2 = fs.readFileSync(path.join(root, 'src/dualwifi/WebUiCli.java'), 'utf8');
+  const cli2 = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/WebUiCli.java'), 'utf8');
   // 2026-12-03：用户点"网页登录"到守护处理之间隔 1~2 秒，CAPTIVE_PORTAL 能力位经常已经变过；
   // 拿它当开门条件，用户看到的就是"提示已不需要登录"，而网关还在拦。
   const open = daemon.slice(daemon.indexOf('private static String openPortalBrowser'));
@@ -250,7 +250,7 @@ test('门户登录不许被"能力位/接入点号"这类瞬时值挡在门外',
 
 test('门户浏览器：探不到时系统配置起点直接打开；防呆探针（百度）给说明页，不展示百度', () => {
   const activity = fs.readFileSync(
-    path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+    path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
   // ROM 把探针配成 https 时，旧实现直接判"请求无效"，用户只看到一句话。
   assert.match(activity, /"https"\.equals\(scheme\)/, '探针地址必须接受 https');
   // 204 探针回 200 + HTML 是网关替换响应的硬证据，比 favicon 证伪可靠（很多网关 favicon 404）。
@@ -298,17 +298,17 @@ test('门户回填脚本随 APK 打包，引擎不打包，密码只在浏览器
   // 2026-11-29：这条原来钉的是 WebExtension（assets/portalvault/manifest.json）。
   // 引擎从 GeckoView 换成系统 WebView（设备自带的 Chromium）之后，扩展那套用不上了：
   // 脚本改成 onPageFinished 注入的 vault.js，与宿主用 addJavascriptInterface 通信。
-  assert.ok(fs.existsSync(path.join(root, 'portal-browser/assets/vault.js')), '回填脚本缺失');
-  assert.ok(!fs.existsSync(path.join(root, 'portal-browser/assets/portalvault')),
+  assert.ok(fs.existsSync(path.join(root, 'dualwifi-src/portal-browser/assets/vault.js')), '回填脚本缺失');
+  assert.ok(!fs.existsSync(path.join(root, 'dualwifi-src/portal-browser/assets/portalvault')),
     '旧的 WebExtension 目录必须已删除');
 
   // 引擎不打包：借系统 WebView 就不该再依赖 GeckoView。一个 libxul.so 148 MB，
   // 整个模块包曾被它撑到 195 MB——这条判据就是防止它被加回去。
-  const gradle = fs.readFileSync(path.join(root, 'portal-browser/build.gradle'), 'utf8');
+  const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
   assert.ok(!/implementation\s+['"]org\.mozilla\.geckoview/.test(gradle),
     'build.gradle 不许再依赖 GeckoView');
 
-  const activity = fs.readFileSync(path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  const activity = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
   assert.match(activity, /addJavascriptInterface\(new VaultBridge\(\), "CFPortalVault"\)/);
   // 域名只能取自 Java 侧记录的页面地址，页面说自己是哪个域名不算数。
   // 2026-12-01：原来这里取 webView.getUrl()，实测在 JS 接口线程调 WebView 会抛
@@ -317,7 +317,7 @@ test('门户回填脚本随 APK 打包，引擎不打包，密码只在浏览器
   assert.match(activity, /private String currentHost\(\) \{\s*return pageHost;/, 'currentHost 只能读缓存');
   assert.ok(!/webView\.getUrl\(\)/.test(activity), 'JS 接口线程不许调 WebView 方法');
 
-  const store = fs.readFileSync(path.join(root, 'portal-browser/src/dualwifi/portal/VaultStore.java'), 'utf8');
+  const store = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/VaultStore.java'), 'utf8');
   assert.ok(store.includes('AES/GCM/NoPadding'));
   assert.ok(store.includes('portal_vault.bin'));
   assert.ok(!fs.existsSync(path.join(root, 'portal-vault')), '废弃的 LSPosed 保险箱必须已删除');
@@ -734,7 +734,7 @@ test('判活必须核对 cmdline：PID 号会被复用，只认号码会把系�
   // 面板一直显示"服务未运行"。三处判活必须都核对身份，缺一处就会复发。
   const svc = fs.readFileSync(path.join(root, 'service.sh'), 'utf8');
   const wui = fs.readFileSync(path.join(root, 'webui.sh'), 'utf8');
-  const cli = fs.readFileSync(path.join(root, 'src/dualwifi/WebUiCli.java'), 'utf8');
+  const cli = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/WebUiCli.java'), 'utf8');
   for (const [name, src] of [['service.sh', svc], ['webui.sh', wui]]) {
     assert.match(src, /grep -q dualwifi\.DualWifiDaemon "\/proc\/\$pid\/cmdline"/,
       name + ' 判活必须核对 cmdline，不能只看 /proc/<pid> 目录在不在');
@@ -753,8 +753,8 @@ test('停止守护前必须验明正身，否则 PID 复用会杀掉无关的系
 
 test('服务没跑时面板能一键启动：走 restart、先验身份、按钮只在异常态出现', () => {
   const wui = fs.readFileSync(path.join(root, 'webui.sh'), 'utf8');
-  const html = fs.readFileSync(path.join(root, 'webroot/index.html'), 'utf8');
-  const js = fs.readFileSync(path.join(root, 'webroot/app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
   assert.match(wui, /if \[ "\$1" = start \]/, 'webui.sh 必须支持 start');
   assert.match(wui, /service\.sh" restart/, 'start 走 restart，才能处理残留的旧 pid');
   assert.match(html, /id="service-hint"/, '面板要有服务异常提示位');
@@ -775,8 +775,8 @@ test('副链"已连接但没过门户"必须点得开登录页', () => {
 });
 
 test('门户探测要认多跳、纯 HTTP 与直接 200 的登录页，证书错误必须给出口', () => {
-  const activity = fs.readFileSync(path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
-  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const activity = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
   // 2026-12-01 实测：真实链路是 baidu → 302 → 302 → 200 登录页，三跳、全程纯 HTTP。
   // 原来「只认一跳 302 + 只认证书有效的 HTTPS」把校园网挡死在门外。
   assert.match(activity, /for \(int hop = 0; hop < 4; hop\+\+\)/, '必须跟随多跳跳转');
@@ -884,7 +884,7 @@ test('门户登录交给模块：靠系统隐式 intent 的默认打开方式切
   // 由包管理器按“默认打开方式”解析；AOSP 默认只有 com.android.captiveportallogin 声明它。
   // Android 16 实测 activity intent-filter 的 priority 会被系统清零（0），两个处理者
   // 并存只会弹选择器，所以不能靠 priority 自动胜出，也不能粗暴整包禁用系统门户。
-  const manifest = fs.readFileSync(path.join(root, 'portal-browser/AndroidManifest.xml'), 'utf8');
+  const manifest = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/AndroidManifest.xml'), 'utf8');
   assert.match(manifest, /<activity-alias[\s\S]*?android:name="dualwifi\.portal\.PortalEntry"/,
     '要有可开关的门户入口别名');
   assert.match(manifest, /android:targetActivity="dualwifi\.portal\.PortalActivity"/);
@@ -893,7 +893,7 @@ test('门户登录交给模块：靠系统隐式 intent 的默认打开方式切
   assert.match(manifest, /android:permission="android\.permission\.DUMP"/, '只让系统/shell 调用');
   assert.ok(!/android:priority="/.test(manifest), 'priority 在 Android 16 上被清零，不要再写来误导');
 
-  const routing = fs.readFileSync(path.join(root, 'src/dualwifi/PortalRouting.java'), 'utf8');
+  const routing = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/PortalRouting.java'), 'utf8');
   assert.match(routing, /addPreferredActivity/, '必须写入首选 Activity');
   assert.match(routing, /clearPackagePreferredActivities/, '交还系统时要清掉我们的首选');
   assert.match(routing, /queryIntentActivities/, 'set 必须带上全部候选（实测只给 ours 不生效）');
@@ -926,7 +926,7 @@ test('门户登录交给模块：靠系统隐式 intent 的默认打开方式切
 
   // 门户 Activity 兼容系统 intent 带来的参数（不是我们自己的 networkHandle/probeUrl）。
   const activity = fs.readFileSync(
-    path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+    path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
   assert.match(activity, /ACTION_SYSTEM_CAPTIVE_PORTAL = "android\.net\.conn\.CAPTIVE_PORTAL"/);
   assert.match(activity, /android\.net\.extra\.NETWORK/, '要从系统 intent 取 Network');
   assert.match(activity, /android\.net\.extra\.CAPTIVE_PORTAL_URL/, '要从系统 intent 取门户地址');
@@ -951,7 +951,7 @@ test('门户登录交给模块：靠系统隐式 intent 的默认打开方式切
 });
 
 test('回填链路：不许设填表时限、不许按打字节奏存半截密码', () => {
-  const vault = fs.readFileSync(path.join(root, 'portal-browser/assets/vault.js'), 'utf8');
+  const vault = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/assets/vault.js'), 'utf8');
 
   // 2026-12-06：早先只在前 30 秒观察。门户页晚于 30 秒才展开登录框（或用户
   // 加载完隔一会儿才去看手机）就永远不填——用户只会说"自动填写根本没用"。
@@ -973,7 +973,7 @@ test('回填链路：不许设填表时限、不许按打字节奏存半截密�
   // 状态标记是唯一能落进 logcat 的排障依据：用户报"没填上"时看这一行。
   assert.match(vault, /__cfPortalVaultState/, '必须记录最后一次判断的状态');
   const activity = fs.readFileSync(
-    path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+    path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
   assert.match(activity, /vault state /, '宿主必须把状态打进日志');
   // 保险箱空时用户看到的是一个空表单，不说明就会以为功能没生效。
   assert.match(activity, /首次使用这个门户/, '保险箱空时必须说明首次要手输');
@@ -981,7 +981,7 @@ test('回填链路：不许设填表时限、不许按打字节奏存半截密�
 
 test('保险箱读取必须缓存，不许每次回填都重跑 PBKDF2', () => {
   const store = fs.readFileSync(
-    path.join(root, 'portal-browser/src/dualwifi/portal/VaultStore.java'), 'utf8');
+    path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/VaultStore.java'), 'utf8');
 
   // pull() 是从页面 JS 主线程同步调过来的。两万轮 PBKDF2 一次几十毫秒，
   // MutationObserver 下每秒最多试两次，旧实现等于每秒卡页面两个几十毫秒。
@@ -1025,8 +1025,8 @@ test('点连接时接入点不在扫描缓存里，模块必须自己重扫，�
   // 2026-12-06 实测：面板列表来自几十秒前的快照，connect 读的是系统当前扫描缓存。
   // 缓存被清掉时用户点一条明明在列表里的网络，得到 "access point not found; rescan"，
   // 而这句话把"该重扫了"的责任推回给用户。现在模块自己重扫，实在没有才报。
-  const body = cli.slice(cli.indexOf('private static JSONObject connect()'),
-    cli.indexOf('private static JSONObject apply()'));
+  const body = cli.slice(cli.indexOf('private static JSONObject connect(byte[] stdin)'),
+    cli.indexOf('private static JSONObject apply(byte[] stdin)'));
   assert.match(body, /findAp\(wifi, target, false\)/, '先按快照里的接入点精确找');
   assert.match(body, /rescanAp\(wifi, target\)/, '找不到必须主动重扫再找');
   assert.match(cli, /findAp\(wifi, t, i >= RESCAN_SIBLING_FROM\)/, '重扫时先认原接入点，之后接受同 SSID 兄弟');
@@ -1155,7 +1155,7 @@ test('门户判定不能只认 CAPTIVE_PORTAL：连上很久没验证也要弹',
 });
 
 test('诊断把四段分开说，且判不出来时明说不知道', () => {
-  assert.match(cli, /case "diagnose": out = diagnose\(\); break;/);
+  assert.match(cli, /case "diagnose": return diagnose\(\);/);
   const diag = cli.slice(cli.indexOf('private static JSONObject diagnose()'),
     cli.indexOf('private static JSONObject seg('));
   for (const id of ['select', 'system', 'link', 'portal']) {
@@ -1261,8 +1261,8 @@ test('门户登录必须待在设置面板里，不许回到主界面', () => {
 });
 
 test('已验证的链路不许再弹门户，探针不许关窗', () => {
-  const activity = fs.readFileSync(path.join(root, 'portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
-  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const activity = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
 
   // 2026-12-07 现场：副链其实早就 VALIDATED（firstValidated 比 firstCaptivePortalDetected
   // 晚 605 秒），面板还按旧状态说"需要登录"；用户点一次，窗口起来、探针 204、800ms 后自己关，
@@ -1322,9 +1322,9 @@ test('已验证的链路不许再弹门户，探针不许关窗', () => {
 });
 
 test('面板列表按行签名增量复用：没变化的行不重建、不丢密码面板与焦点', () => {
-  const js = fs.readFileSync(path.join(root, 'webroot/app.js'), 'utf8');
-  const css = fs.readFileSync(path.join(root, 'webroot/style.css'), 'utf8');
-  const page = fs.readFileSync(path.join(root, 'webroot/index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
 
   // 行缓存 + 行签名：每 2 秒巡检刷新时只更新变化行（同一 SSID/频段/接入点同一节点）。
   assert.match(js, /const rowCache = new Map\(\);/, '要有按行缓存的节点表');
@@ -1363,7 +1363,7 @@ test('面板列表按行签名增量复用：没变化的行不重建、不丢�
 });
 
 test('publish 稳定态不重写文件：签名未变时 ts 不前进，最多 60 秒补一次主网确认', () => {
-  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
   assert.match(daemon, /PUBLISH_REFRESH_MS = 60_000L/);
   const start = daemon.indexOf('private static void publish()');
   const end = daemon.indexOf('private static final String NOTIFY_TAG');
@@ -1439,7 +1439,7 @@ test('KSU 热安装协议：customize.sh 请求热安装，hot-install.sh 停旧
 // ---------------------------------------------------------------------------
 
 test('快速重试协议：6.5 秒一轮、立刻撤单重发、真实失败才记账', () => {
-  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
   const timeout = Number((daemon.match(/REQUEST_TIMEOUT_MS = (\d+)L/) || [])[1]);
   assert.ok(timeout > 0 && timeout <= 6500,
     `一轮试探等待必须压到 6.5 秒内（当前 ${timeout}ms）`);
@@ -1476,7 +1476,7 @@ test('快速重试协议：6.5 秒一轮、立刻撤单重发、真实失败才�
 });
 
 test('主网一就位就立刻建副链，不等 20 秒定时器', () => {
-  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
   const check = daemon.slice(daemon.indexOf('private static final Runnable checkPortal'),
     daemon.indexOf('private static boolean portalSelectionMatches'));
   assert.match(check, /previousSsid/, 'checkPortal 要记住上一轮主网 SSID');
@@ -1485,7 +1485,7 @@ test('主网一就位就立刻建副链，不等 20 秒定时器', () => {
 });
 
 test('快试不能依赖扫描缓存里有候选：重试用回上一张单，NO_CANDIDATE 6 秒后复查', () => {
-  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
   // 实况 2026-12-17 11:23：发单时缓存里有 47:a3(-58/age 6s)，系统强制扫描后
   // list-scan-results 里 2.4G 结果被覆盖成空，pick null 把快重试打断成等 20 秒 tick。
   assert.match(daemon, /lastTried = c;/);
@@ -1503,7 +1503,7 @@ test('快试不能依赖扫描缓存里有候选：重试用回上一张单，NO
 });
 
 test('扫描缓存为空时用候选池兜底发单，扫描坏了也能继续触发系统强制扫描', () => {
-  const daemon = fs.readFileSync(path.join(root, 'src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
   assert.match(daemon, /private static Candidate pickFromPool\(/);
   assert.match(daemon, /pick from pool \(scan cache has no band /);
   assert.match(daemon, /Candidate fromPool = pickFromPool\(saved, wantBand, pinnedBssid, false\);/);
@@ -1518,9 +1518,9 @@ test('扫描缓存为空时用候选池兜底发单，扫描坏了也能继续�
 });
 
 test('面板美化与渲染基线：细滚动条、骨架首屏、空态图标、合成友好动效、无整屏模糊', () => {
-  const js = fs.readFileSync(path.join(root, 'webroot/app.js'), 'utf8');
-  const css = fs.readFileSync(path.join(root, 'webroot/style.css'), 'utf8');
-  const page = fs.readFileSync(path.join(root, 'webroot/index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
 
   // 细滚动条（设置浮层是唯一滚动容器）
   assert.match(css, /::-webkit-scrollbar \{ width: 4px; height: 4px; \}/, '要有自定义细滚动条');
@@ -1570,7 +1570,7 @@ test('面板美化与渲染基线：细滚动条、骨架首屏、空态图标�
 });
 
 test('设计令牌闭环：字号/圆角/时长只引用变量；默认档色板 AA 4.5:1；整卡不再裁剪', () => {
-  const css = fs.readFileSync(path.join(root, 'webroot/style.css'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
   const noComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
   // 字号：组件里不许再有裸 px（必须全部走 --fs-*）
@@ -1728,4 +1728,50 @@ test('已保存网络列表走短 TTL 缓存，偏好变化必须立刻失效', 
   assert.ok(changed.includes('invalidateSavedCache();'), '偏好变化必须清缓存');
   assert.ok(changed.indexOf('invalidateSavedCache();') < changed.indexOf('releaseCurrent();'),
     '清缓存要在释放旧链路之前，同一轮选网就能看到新配置');
+});
+
+// ---------------------------------------------------------------------------
+// 常驻命令通道：面板操作交给守护执行，不再每次起 JVM（约 1 秒）
+// ---------------------------------------------------------------------------
+
+test('面板操作走常驻命令通道，守护不在才退回起 JVM', () => {
+  assert.match(daemon, /WebUiCli\.useContext\(ctx\);/, '守护必须把自己已有的系统 Context 交给 CLI，避免重复调用 systemMain');
+  assert.match(daemon, /startCommandChannel\(\);/, '守护启动后必须拉起命令通道');
+  const start = daemon.slice(daemon.indexOf('private static void startCommandChannel()'),
+    daemon.indexOf('private static void handleChannelRequest'));
+  assert.match(start, /"mkfifo"/, 'FIFO 用 mkfifo 建');
+  assert.match(start, /isOther\(\)/, 'FIFO 必须是特殊文件，普通文件不算就绪');
+  assert.match(start, /new RandomAccessFile\(fifo, "rw"\)/, '以 O_RDWR 打开：阻塞读，不会反复 EOF');
+  assert.match(start, /setDaemon\(true\)/, '通道线程不许挡住守护退出');
+  const handle = daemon.slice(daemon.indexOf('private static void handleChannelRequest'),
+    daemon.indexOf('private static void clearChannelDir'));
+  assert.match(handle, /if \(!resp\.exists\(\)\) return;/, '响应 FIFO 不在时不许创建普通文件');
+  assert.match(handle, /WebUiCli\.run\(argv\.toArray/, '执行复用 CLI 唯一入口，不写第二套');
+  assert.match(handle, /CHANNEL_TOKEN/, 'token 必须白名单校验');
+  // WebUiCli：main 与通道共用同一执行入口
+  assert.match(cli, /System\.out\.println\(run\(args, readStdin\(\)\)\)/);
+  assert.match(cli, /static String run\(String\[\] args, byte\[\] stdin\)/);
+  const dispatch = cli.slice(cli.indexOf('private static JSONObject dispatch'),
+    cli.indexOf('private static byte[] readStdin'));
+  assert.ok(dispatch.length > 100, 'dispatch 必须是真实存在的方法体');
+  assert.ok(!dispatch.includes('System.out'), 'dispatch 不写标准输出，输出去哪由调用方决定');
+  assert.ok(!/readNulFields\((5|8)\)/.test(cli), '字段解析必须吃传入的字节，不能直接读 System.in');
+  assert.match(cli, /private static JSONObject connect\(byte\[\] stdin\)/);
+  assert.match(cli, /private static JSONObject apply\(byte\[\] stdin\)/);
+  // webui.sh：先校验参数再走通道；失败必须回退老路径
+  const ch = webui.slice(webui.indexOf('via_channel() {'), webui.indexOf('# scan 分两档'));
+  assert.match(ch, /\[ -p "\$STATE\/request\.fifo" \] \|\| return 1/, '通道不在必须返回失败');
+  assert.match(ch, /grep -q dualwifi\.DualWifiDaemon "\/proc\/\$pid\/cmdline"/, '判活必须核对 cmdline');
+  assert.match(ch, /date \+%s/, '心跳新鲜度要判，守护卡死时不走通道');
+  assert.match(ch, /exec 3<> "\$resp"/, '发请求前必须先自己持有读端，否则响应随写端关闭丢失');
+  assert.match(ch, /read -r -t 20 out <&3/, '等响应必须有超时，守护卡住不能把面板一起挂住');
+  assert.match(ch, /rm -f "\$req" "\$resp"/, '请求/临时 FIFO 用完必须清理');
+  assert.ok(webui.indexOf('[ "$#" -eq 1 ] || { printf') < webui.indexOf('via_channel connect'),
+    '参数校验必须在走通道之前');
+  const tail = webui.slice(webui.indexOf('if [ "$1" = scan ]'));
+  assert.equal((tail.match(/via_channel /g) || []).length, 5, 'scan/connect/apply/portal/else 五条路径都要先试通道');
+  assert.equal((tail.match(/app_process/g) || []).length, 5, '五条路径都要保留回退起 JVM');
+  assert.match(tail, /via_channel scan <\/dev\/null && exit 0/);
+  assert.match(tail, /via_channel connect && exit 0/);
+  assert.match(tail, /via_channel apply && exit 0/);
 });

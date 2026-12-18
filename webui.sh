@@ -51,6 +51,40 @@ if [ "$1" = status ] && [ "$#" -eq 1 ]; then
   exit 0
 fi
 
+# 常驻命令通道：守护在跑时把命令交给它执行，免去每次起 JVM（约 1 秒）。
+# 协议：请求写 req/<tok>（NUL 分隔 argv + 空字段终止 + 原样 stdin），tok 写进
+# request.fifo 唤醒守护，再从 resp/<tok> 读回 JSON；守护按需清空两目录。
+# 不可用或超时返回 1 且不输出，调用方退回起 JVM 的老路径。
+STATE=/data/adb/dualwifi
+via_channel() {
+  [ -p "$STATE/request.fifo" ] || return 1
+  pid=''
+  read -r pid < "$STATE/pid" 2>/dev/null
+  case $pid in ''|*[!0-9]*) return 1 ;; esac
+  [ -d "/proc/$pid" ] && grep -q dualwifi.DualWifiDaemon "/proc/$pid/cmdline" 2>/dev/null || return 1
+  hb=''
+  read -r hb < "$STATE/hb" 2>/dev/null
+  case $hb in ''|*[!0-9]*) return 1 ;; esac
+  [ $(( $(date +%s) - hb )) -lt 90 ] || return 1
+  tok="$$.$RANDOM"
+  req="$STATE/req/$tok"
+  resp="$STATE/resp/$tok"
+  rm -f "$resp"
+  mkfifo "$resp" 2>/dev/null || return 1
+  # 读端必须在发请求前打开（O_RDWR 不自阻）：否则守护写回时还没有读者，
+  # 数据随最后一个 fd 关闭被丢弃，客户端只能等到超时。
+  exec 3<> "$resp" || { rm -f "$resp"; return 1; }
+  { printf '%s\0' "$@"; printf '\0'; cat; } > "$req" 2>/dev/null || { exec 3<&-; rm -f "$req" "$resp"; return 1; }
+  printf '%s\n' "$tok" > "$STATE/request.fifo" 2>/dev/null || { exec 3<&-; rm -f "$req" "$resp"; return 1; }
+  IFS= read -r -t 20 out <&3
+  rc=$?
+  exec 3<&-
+  rm -f "$req" "$resp"
+  [ "$rc" = 0 ] && [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+  return 0
+}
+
 # scan 分两档：scan 吐上一次的产物（面板开屏用），scan fresh 才真扫（点「刷新」或缓存为空时）。
 # 缓存的意义：WebUiCli 扫描要等系统回填，且每次扫完就扔掉结果；已连接和刚扫到的网络
 # 短时间内不会变，没必要让用户为同一份数据反复等一次完整扫描。
@@ -69,6 +103,7 @@ if [ "$1" = scan ]; then
       '{'*) printf '%s\n' "$sc"; exit 0 ;;
     esac
   fi
+  via_channel scan </dev/null && exit 0
   exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli scan
 fi
 
@@ -86,10 +121,12 @@ fi
 
 if [ "$1" = connect ]; then
   [ "$#" -eq 1 ] || { printf '%s\n' '{"ok":false,"error":"connect accepts NUL-delimited stdin only"}'; exit 1; }
+  via_channel connect && exit 0
   exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli connect
 elif [ "$1" = apply ]; then
   [ "$#" -eq 9 ] || { printf '%s\n' '{"ok":false,"error":"apply expects eight fields"}'; exit 1; }
   shift
+  via_channel apply && exit 0
   printf '%s\0' "$@" | /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli apply
 elif [ "$1" = portal ]; then
   if [ "$#" -eq 3 ] || [ "$#" -eq 6 ]; then
@@ -97,11 +134,13 @@ elif [ "$1" = portal ]; then
       primary-browser|primary-system|secondary-browser|secondary-system)
         action="portal-$2-$3"
         shift 3
+        via_channel "$action" "$@" </dev/null && exit 0
         exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli "$action" "$@" ;;
     esac
   fi
   printf '%s\n' '{"ok":false,"error":"invalid portal target"}'
   exit 1
 else
+  via_channel "$@" </dev/null && exit 0
   exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli "$@"
 fi

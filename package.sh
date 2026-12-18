@@ -14,7 +14,7 @@ else
   sh build.sh
 
   # 门户浏览器是独立 APK，必须在包里：对方设备没有它，"网页登录"点了不会有反应。
-  APK=portal-browser/build/outputs/apk/debug/dualwifi-portal-debug.apk
+  APK=dualwifi-src/portal-browser/build/outputs/apk/debug/dualwifi-portal-debug.apk
   [ -s "$APK" ] || { echo "portal apk missing: $APK" >&2; exit 1; }
   mkdir -p files
   cp -f "$APK" files/portal.apk
@@ -32,7 +32,7 @@ mkdir -p "$REL/files" "$REL/webroot"
 cp module.prop config.sh service.sh uninstall.sh webui.sh "$REL/"
 cp customize.sh hot-install.sh "$REL/"
 cp files/dualwifi.dex files/portal.apk "$REL/files/"
-cp -R webroot/. "$REL/webroot/"
+cp -R dualwifi-src/webroot/. "$REL/webroot/"
 if [ "${KEEP_COMMENTS:-0}" = 1 ]; then
   echo "保留注释（排障包）"
 else

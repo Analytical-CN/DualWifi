@@ -37,33 +37,50 @@ public final class WebUiCli {
   private static WifiManager manager;
 
   public static void main(String[] args) {
+    System.out.println(run(args, readStdin()));
+  }
+
+  /** 命令行与守护通道共用的唯一执行入口：返回 JSON 字符串，不写标准输出。 */
+  static String run(String[] args, byte[] stdin) {
     try {
-      JSONObject out;
-      if ((args.length == 1 || args.length == 4)
-          && args[0].matches("portal-(primary|secondary)-(browser|system)")) {
-        String[] portalArgs = args[0].split("-");
-        Target target = args.length == 4 ? new Target(args[1], args[2], args[3]) : null;
-        out = portal(portalArgs[1], portalArgs[2], target);
-      } else if (args.length <= 2 && "portal-owner".equals(args[0])) {
-        out = portalOwner(args.length == 2 ? args[1] : null);
-      } else {
-        if (args.length != 1) throw new IllegalArgumentException("expected one action");
-        switch (args[0]) {
-          // status 的常规路径由 webui.sh 直接读文件返回，不启 JVM；这里只处理
-          // 快路径报 running=false 后的 status-deep，此时才需向系统查主网。
-          // 两个名字共用同一实现，不留第二套逻辑。
-          case "status": case "status-deep": out = status(); break;
-          case "diagnose": out = diagnose(); break;
-          case "scan": out = scan(); break;
-          case "connect": out = connect(); break;
-          case "apply": out = apply(); break;
-          default: throw new IllegalArgumentException("unknown action");
-        }
-      }
-      System.out.println(out.toString());
+      return dispatch(args, stdin).toString();
     } catch (Throwable t) {
-      System.out.println(error(message(t)));
+      return error(message(t)).toString();
     }
+  }
+
+  private static JSONObject dispatch(String[] args, byte[] stdin) throws Exception {
+    if ((args.length == 1 || args.length == 4)
+        && args[0].matches("portal-(primary|secondary)-(browser|system)")) {
+      String[] portalArgs = args[0].split("-");
+      Target target = args.length == 4 ? new Target(args[1], args[2], args[3]) : null;
+      return portal(portalArgs[1], portalArgs[2], target);
+    }
+    if (args.length <= 2 && "portal-owner".equals(args[0])) {
+      return portalOwner(args.length == 2 ? args[1] : null);
+    }
+    if (args.length != 1) throw new IllegalArgumentException("expected one action");
+    switch (args[0]) {
+      // status 的常规路径由 webui.sh 直接读文件返回，不启 JVM；这里只处理
+      // 快路径报 running=false 后的 status-deep，此时才需向系统查主网。
+      // 两个名字共用同一实现，不留第二套逻辑。
+      case "status": case "status-deep": return status();
+      case "diagnose": return diagnose();
+      case "scan": return scan();
+      case "connect": return connect(stdin);
+      case "apply": return apply(stdin);
+      default: throw new IllegalArgumentException("unknown action");
+    }
+  }
+
+  private static byte[] readStdin() {
+    try {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] buf = new byte[1024];
+      int n, total = 0;
+      while (total < 1025 && (n = System.in.read(buf)) != -1) { out.write(buf, 0, n); total += n; }
+      return out.toByteArray();
+    } catch (IOException e) { return new byte[0]; }
   }
 
   /** 深查询版状态，仅在快路径报 running=false 时使用。
@@ -343,7 +360,10 @@ public final class WebUiCli {
     return System.currentTimeMillis() / 1000 - ts < 90;
   }
 
-  private static Context systemCtx;
+  private static volatile Context systemCtx;
+
+  /** 守护进程内调用时注入它已有的系统 Context；独立 CLI 进程不走这里。 */
+  static void useContext(Context ctx) { systemCtx = ctx; }
 
   /** app_process 下取系统 Context 的同一处入口：wifi() 与 portal-owner 共用，
    *  ActivityThread.systemMain 一个进程只该走一次。 */
@@ -487,8 +507,8 @@ public final class WebUiCli {
     return null;
   }
 
-  private static JSONObject connect() throws Exception {
-    String[] fields = readNulFields(5);
+  private static JSONObject connect(byte[] stdin) throws Exception {
+    String[] fields = readNulFields(stdin, 5);
     Target target = new Target(fields[0], fields[1], fields[2]);
     String security = fields[3], password = fields[4];
     if (!supportsSecurity(security)) throw new IllegalArgumentException("unsupported security");
@@ -666,8 +686,8 @@ public final class WebUiCli {
     }
   }
 
-  private static JSONObject apply() throws Exception {
-    String[] v = readNulFields(8);
+  private static JSONObject apply(byte[] stdin) throws Exception {
+    String[] v = readNulFields(stdin, 8);
     String pSsid=v[0], pBandS=v[1], pSec=v[2], pPass=v[3], sSsid=v[4], sBandS=v[5], sSec=v[6], sPass=v[7];
     int pb=band(pBandS), sb=band(sBandS);
     if (pSsid.isEmpty() && pb != 0) throw new IllegalArgumentException("automatic primary requires band 0");
@@ -954,26 +974,19 @@ public final class WebUiCli {
   }
 
   private static int band(String s) { try {int b=Integer.parseInt(s);if(b<0||b>2)throw new Exception();return b;}catch(Throwable t){throw new IllegalArgumentException("band must be 0, 1, or 2");} }
-  private static String[] readNulFields(int expected) throws IOException {
-    byte[] buf = new byte[1024];
-    try {
-      int size = 0, n;
-      while (size < buf.length && (n = System.in.read(buf, size, buf.length - size)) != -1) size += n;
-      if (size == buf.length && System.in.read() != -1) throw new IllegalArgumentException("input too large");
-      String[] fields = new String[expected];
-      int start = 0, field = 0;
-      for (int pos = 0; pos < size; pos++) {
-        if (buf[pos] != 0) continue;
-        if (field >= expected) throw new IllegalArgumentException("invalid NUL field count");
-        fields[field++] = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-            .decode(ByteBuffer.wrap(buf, start, pos - start)).toString();
-        start = pos + 1;
-      }
-      if (field != expected || start != size) throw new IllegalArgumentException("invalid NUL field count");
-      return fields;
-    } finally {
-      Arrays.fill(buf, (byte) 0);
+  private static String[] readNulFields(byte[] data, int expected) throws IOException {
+    if (data.length > 1024) throw new IllegalArgumentException("input too large");
+    String[] fields = new String[expected];
+    int start = 0, field = 0;
+    for (int pos = 0; pos < data.length; pos++) {
+      if (data[pos] != 0) continue;
+      if (field >= expected) throw new IllegalArgumentException("invalid NUL field count");
+      fields[field++] = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(data, start, pos - start)).toString();
+      start = pos + 1;
     }
+    if (field != expected || start != data.length) throw new IllegalArgumentException("invalid NUL field count");
+    return fields;
   }
   private static JSONObject readJson(File f) { try { if(!f.isFile())return null; byte[] b=Files.readAllBytes(f.toPath()); return new JSONObject(new String(b,StandardCharsets.UTF_8)); } catch(Throwable t){return null;} }
   private static JSONObject error(String s) { try { return new JSONObject().put("ok",false).put("error",s); } catch (JSONException e) { return new JSONObject(); } }

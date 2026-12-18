@@ -10,9 +10,9 @@ files/*
 !files/portal.apk
 
 # Gradle / 本地路径
-portal-browser/build/
-portal-browser/.gradle/
-portal-browser/local.properties
+dualwifi-src/portal-browser/build/
+dualwifi-src/portal-browser/.gradle/
+dualwifi-src/portal-browser/local.properties
 .gradle/
 
 # 编辑器

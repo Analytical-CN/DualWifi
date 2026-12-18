@@ -21,7 +21,11 @@ import java.nio.file.StandardCopyOption;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
+import java.io.RandomAccessFile;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Arrays;
 import java.lang.reflect.Array;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -310,6 +314,8 @@ public final class DualWifiDaemon {
       refreshPortalOwner();
       enforcePortalOwner();
       retireLegacyNotifications();
+      WebUiCli.useContext(ctx);
+      startCommandChannel();
       handler.post(checkPortal);
       log("daemon start uid=" + android.os.Process.myUid()
           + " minRssi=" + MIN_RSSI + " scanMs=" + SCAN_MS + " notify=" + NOTIFY
@@ -2682,6 +2688,92 @@ public final class DualWifiDaemon {
   // ---- 通用工具 ----
 
   private static String runCmd(String cmd) { return runArgs("/system/bin/sh", "-c", cmd); }
+
+  // ---- 面板命令通道 ----
+  /** 面板操作经 FIFO 交给本进程执行：每次起 JVM 约 1 秒，常驻通道把它缩成一次往返。
+   *  空闲时只有一个线程阻塞在读上，不轮询、不唤醒；协议见 webui.sh 的 via_channel。 */
+  private static final String CHANNEL_FIFO = "request.fifo";
+  private static final String CHANNEL_TOKEN = "[A-Za-z0-9._-]{1,64}";
+
+  private static void startCommandChannel() {
+    final File dir = new File(STATE_DIR);
+    final File reqDir = new File(dir, "req");
+    final File respDir = new File(dir, "resp");
+    try {
+      reqDir.mkdirs();
+      respDir.mkdirs();
+      File fifo = new File(dir, CHANNEL_FIFO);
+      boolean ready = fifo.exists()
+          && Files.readAttributes(fifo.toPath(), BasicFileAttributes.class).isOther();
+      if (!ready) {
+        fifo.delete();
+        CommandResult made = runArgsResult("mkfifo", fifo.getAbsolutePath());
+        if (made.exitCode != 0) {
+          log("channel mkfifo failed exit=" + made.exitCode);
+          return;
+        }
+      }
+      clearChannelDir(reqDir);
+      clearChannelDir(respDir);
+      final RandomAccessFile reader = new RandomAccessFile(fifo, "rw");
+      Thread worker = new Thread(new Runnable() {
+        @Override public void run() {
+          // O_RDWR 打开：读端永不 EOF，也不用写端关闭后重开。
+          try (RandomAccessFile in = reader) {
+            ByteArrayOutputStream line = new ByteArrayOutputStream(64);
+            int b;
+            while ((b = in.read()) != -1) {
+              if (b != '\n') { if (line.size() < 256) line.write(b); continue; }
+              String tok = new String(line.toByteArray(), StandardCharsets.UTF_8).trim();
+              line.reset();
+              if (tok.isEmpty()) continue;
+              try { handleChannelRequest(reqDir, respDir, tok); }
+              catch (Throwable t) { log("channel handle failed: " + t.getClass().getSimpleName()); }
+            }
+          } catch (Throwable t) { log("channel loop ended: " + t.getClass().getSimpleName()); }
+        }
+      }, "dualwifi-channel");
+      worker.setDaemon(true);
+      worker.start();
+    } catch (Throwable t) { log("channel unavailable: " + t.getClass().getSimpleName()); }
+  }
+
+  /** 请求文件 = NUL 分隔的 argv + 空字段终止 + 原样 stdin；响应写同名响应 FIFO。 */
+  private static void handleChannelRequest(File reqDir, File respDir, String tok) throws Exception {
+    if (!tok.matches(CHANNEL_TOKEN)) return;
+    File req = new File(reqDir, tok);
+    File resp = new File(respDir, tok);
+    String reply;
+    try {
+      byte[] data = req.isFile() ? Files.readAllBytes(req.toPath()) : new byte[0];
+      req.delete();
+      java.util.List<String> argv = new java.util.ArrayList<>();
+      int start = 0, stdinFrom = data.length;
+      for (int i = 0; i < data.length; i++) {
+        if (data[i] != 0) continue;
+        String field = new String(data, start, i - start, StandardCharsets.UTF_8);
+        start = i + 1;
+        if (field.isEmpty()) { stdinFrom = start; break; }
+        argv.add(field);
+      }
+      if (argv.isEmpty()) throw new IllegalArgumentException("empty request");
+      byte[] stdin = Arrays.copyOfRange(data, stdinFrom, data.length);
+      reply = WebUiCli.run(argv.toArray(new String[0]), stdin);
+    } catch (Throwable t) {
+      reply = "{\"ok\":false,\"error\":\"internal:" + t.getClass().getSimpleName() + "\"}";
+    }
+    // 客户端可能已超时退出并删了 FIFO：不存在就别创建普通文件，响应丢了无妨。
+    if (!resp.exists()) return;
+    try (RandomAccessFile out = new RandomAccessFile(resp, "rw")) {
+      out.write((reply + "\n").getBytes(StandardCharsets.UTF_8));
+    } catch (Throwable t) { log("channel reply failed: " + t.getClass().getSimpleName()); }
+  }
+
+  private static void clearChannelDir(File dir) {
+    File[] files = dir.listFiles();
+    if (files == null) return;
+    for (File f : files) f.delete();
+  }
 
   private static final class CommandResult {
     final String output;

@@ -44,7 +44,7 @@ done
 # 要同步的文件清单。webui.sh 必须在内：它是面板所有命令的入口，改了不推等于没改。
 # 刻意逐个列出文件而不整目录递归：根目录的 config.sh / module.prop 等改动要重新打包
 # 安装才生效，不该被一次日常部署冲掉。
-set -- webroot/index.html webroot/style.css webroot/app.js webui.sh service.sh
+set -- dualwifi-src/webroot/index.html dualwifi-src/webroot/style.css dualwifi-src/webroot/app.js webui.sh service.sh
 [ "$WITH_DEX" = 1 ] && set -- "$@" files/dualwifi.dex
 
 # 每个文件落到模块里的哪个目录。
