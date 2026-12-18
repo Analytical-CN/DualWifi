@@ -2806,9 +2806,31 @@ public final class DualWifiDaemon {
     return t != null && t.matches("[A-Za-z0-9._~+/=-]{1,128}");
   }
 
-  /** 主路径走系统默认网络；第二条路径出站 socket 绑定扩展 WLAN，解析也走它的 DNS。 */
+  /**
+   * 主路径优先绑主网 Network（避免系统默认网络被热点/副链抢走），主网连不上目标时退回系统默认网络；
+   * 第二条路径绑定扩展 WLAN，解析也走它的 DNS。
+   */
   private static final TunnelClient.PathOpener TUNNEL_OPENER = new TunnelClient.PathOpener() {
     @Override public Socket open(int pathIndex, String host, int port) throws IOException {
+      if (pathIndex == 0) {
+        Network p = primaryWifiForTunnel();
+        if (p != null) {
+          Socket s = new Socket();
+          try {
+            s.setTcpNoDelay(true);
+            connectBound(s, p, host, port);
+            s.setKeepAlive(true);
+            log("tunnel path0 via " + p + " iface=" + netIface(p));
+            return s;
+          } catch (IOException e) {
+            try { s.close(); } catch (Throwable ignore) { }
+            // 主网连不上目标（例如不同网段被门户拦住）时退回旧行为：系统默认网络。
+            log("tunnel primary path failed, fall back to default: " + e.getClass().getSimpleName()
+                + " net=" + p + " iface=" + netIface(p));
+          }
+        }
+        return openDefault(host, port);
+      }
       Socket s = new Socket();
       try {
         s.setTcpNoDelay(true);
@@ -2817,19 +2839,7 @@ public final class DualWifiDaemon {
           if (link == null || !validated || portalNeeded.get()) {
             throw new IOException("secondary link not ready");
           }
-          link.bindSocket(s);
-          InetAddress[] addrs = link.getAllByName(host);
-          IOException last = null;
-          for (InetAddress addr : addrs) {
-            try {
-              s.connect(new InetSocketAddress(addr, port), 6000);
-              last = null;
-              break;
-            } catch (IOException e) {
-              last = e;
-            }
-          }
-          if (last != null) throw last;
+          connectBound(s, link, host, port);
         } else {
           s.connect(new InetSocketAddress(host, port), 6000);
         }
@@ -2841,6 +2851,61 @@ public final class DualWifiDaemon {
       }
     }
   };
+
+  private static String netIface(Network n) {
+    try {
+      android.net.LinkProperties lp = cm.getLinkProperties(n);
+      return lp == null ? "?" : String.valueOf(lp.getInterfaceName());
+    } catch (Throwable t) {
+      return "?";
+    }
+  }
+
+  /** 实时取主网 Wi-Fi 的 Network（排除扩展链路 secondary）；避免读到切换后失效的旧主网句柄。 */
+  private static Network primaryWifiForTunnel() {
+    Network sec = secondary.get();
+    Network best = null;
+    try {
+      for (Network n : cm.getAllNetworks()) {
+        if (n.equals(sec)) continue;
+        NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+        if (nc == null || !nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue;
+        if (best == null) best = n;
+        if (nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return n;
+      }
+    } catch (Throwable ignore) { }
+    return best;
+  }
+
+  /** 用指定 Network 出站并解析：socket 绑定该网络，域名解析走同一网络 DNS；逐个地址尝试。 */
+  private static void connectBound(Socket s, Network link, String host, int port) throws IOException {
+    link.bindSocket(s);
+    InetAddress[] addrs = link.getAllByName(host);
+    IOException last = null;
+    for (InetAddress addr : addrs) {
+      try {
+        s.connect(new InetSocketAddress(addr, port), 6000);
+        last = null;
+        break;
+      } catch (IOException e) {
+        last = e;
+      }
+    }
+    if (last != null) throw last;
+  }
+
+  private static Socket openDefault(String host, int port) throws IOException {
+    Socket s = new Socket();
+    try {
+      s.setTcpNoDelay(true);
+      s.connect(new InetSocketAddress(host, port), 6000);
+      s.setKeepAlive(true);
+      return s;
+    } catch (IOException e) {
+      try { s.close(); } catch (Throwable ignore) { }
+      throw e;
+    }
+  }
 
   /** 多路径隧道启停：只有用户配置完整且启用才起客户端；稳态只比较字段，不做事。 */
   private static void syncTunnel() {

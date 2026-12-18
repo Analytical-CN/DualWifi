@@ -2506,3 +2506,26 @@ test('v1.35 视觉升级：卡片/标签图标、主卡装饰、渐变主按钮�
   assert.ok(!/body::before/.test(css));
   assert.match(css, /\.topbar \{[\s\S]{0,280}background: var\(--bg\);/);
 });
+
+
+// ---- v1.36 隧道 path0 显式绑主网 Network（热点/副链成为系统默认网络时仍走主网 + 副链） ----
+
+test('v1.36 隧道 path0 显式绑定主网 Network（失败退回默认），path1 绑扩展 WLAN', () => {
+  const start = daemon.indexOf('private static final TunnelClient.PathOpener TUNNEL_OPENER');
+  const end = daemon.indexOf('private static void syncTunnel');
+  assert.ok(start > 0 && end > start, 'TUNNEL_OPENER / syncTunnel 区域存在');
+  const opener = daemon.slice(start, end);
+  assert.match(opener, /if \(pathIndex == 0\) \{\s*Network p = primaryWifiForTunnel\(\);/);
+  assert.match(opener, /connectBound\(s, p, host, port\);/);
+  assert.match(opener, /return openDefault\(host, port\);/);
+  assert.match(opener, /if \(pathIndex == 1\)/);
+  assert.match(opener, /connectBound\(s, link, host, port\);/);
+  assert.match(daemon, /private static Network primaryWifiForTunnel\(\)/);
+  assert.match(daemon, /if \(n\.equals\(sec\)\) continue;/);
+  assert.match(daemon, /private static void connectBound\(Socket s, Network link, String host, int port\)/);
+  assert.match(daemon, /link\.bindSocket\(s\);[\s\S]{0,160}link\.getAllByName\(host\)/);
+  assert.match(daemon, /private static Socket openDefault\(String host, int port\)/);
+  // 主网分支必须在副链分支之前，且主网失败会退回旧行为默认网络
+  assert.ok(opener.indexOf('if (pathIndex == 0)') < opener.indexOf('if (pathIndex == 1)'));
+  assert.ok(opener.indexOf('fall back to default') > 0);
+});
