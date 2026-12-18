@@ -18,6 +18,7 @@ import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -166,6 +167,21 @@ public final class DualWifiDaemon {
   /** 上次请系统重测的时刻 + 是否已有一轮在跑。两个都要，前者节流、后者防并发。 */
   private static volatile long lastRecheckAt = 0;
   private static final AtomicBoolean rechecking = new AtomicBoolean(false);
+
+  // ---- 副链转发（本地代理 / 按 uid 分流）----
+  // 规则清单文件：卸载/停守护/进程被杀后重启时的唯一清理凭据，每行 "v4|v6 优先级 uid"。
+  private static final File RELAY_RULES_FILE = new File(STATE_DIR, "relay-rules");
+  private static final LocalProxy localProxy = new LocalProxy();
+  private static volatile RelayPref relayPref = RelayPref.DEFAULT;
+  private static volatile String relayError = "";
+  private static volatile boolean relayProxyRunning = false;
+  private static volatile boolean relaySplitActive = false;
+  private static volatile int relayAppliedUids = 0;
+  private static String appliedRuleSig = "";
+  private static String failedRuleSig = "";
+  private static long failedRuleAt = 0;
+  private static String lastRuleError = "";
+  private static String lastRelaySig = "";
 
   /** 副链卡在哪一段——给人看的状态，不参与判断。与状态机的 lastState 分开：
    *  lastState 服务代码逻辑，同一个状态可能对应完全不同的处境；这里把用户关心的
@@ -323,6 +339,14 @@ public final class DualWifiDaemon {
       enforcePortalOwner();
       retireLegacyNotifications();
       WebUiCli.useContext(ctx);
+      // 上一次进程若被强杀，可能留下分流规则；先按清单清干净再开始新一轮。
+      removeSplitRules();
+      Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+        @Override public void run() {
+          try { localProxy.stop(); } catch (Throwable ignore) { }
+          try { removeSplitRules(); } catch (Throwable ignore) { }
+        }
+      }, "dualwifi-relay-cleanup"));
       startCommandChannel();
       handler.post(checkPortal);
       log("daemon start uid=" + android.os.Process.myUid()
@@ -1266,6 +1290,8 @@ public final class DualWifiDaemon {
                       + bandName(c.band) + " " + c.ssid + "（已通过联网验证）");
             }
           }
+          // 验证/门户状态可能在这一刻变化：同步代理与分流规则（只在状态变化时真正动手）。
+          syncRelay();
         }
       };
       heldCb.set(cb);
@@ -1502,6 +1528,7 @@ public final class DualWifiDaemon {
       try { cm.unregisterNetworkCallback(cb); } catch (Throwable ignore) {}
     }
     clearSecondaryState();
+    syncRelay();
   }
 
   /** 目标频段这一轮到底扫到了什么，只在 pick() 返回 null 时算一次。
@@ -2139,6 +2166,9 @@ public final class DualWifiDaemon {
             writeStatus(lastState, lastSsid, lastBand, lastNote);
           }
         }
+        // 2 秒巡检的兜底同步：验证/门户/偏好变化都可能让转发状态需要变；
+        // syncRelay 自身按状态签名短路，稳态下不执行任何 ip 命令。
+        syncRelay();
       } catch (Throwable t) { log("portal check failed: " + t.getClass().getSimpleName()); }
       // 巡检周期不宜过短：每轮要读偏好、跑 getAllNetworks + 反射，过密只是拿系统服务
       // 换取几乎无感的响应速度。
@@ -2534,6 +2564,8 @@ public final class DualWifiDaemon {
       Preference second = Preference.from(json.optJSONObject("secondary"));
       boolean changed = !second.same(secondPref);
       secondPref = second;
+      // relay 配置用默认值兜底；解析失败（文件写坏）保持上一份可用配置，不静默改用户设置。
+      relayPref = RelayPref.from(json);
       return changed;
     } catch (Exception e) {
       // 读坏了不能把坏状态记进缓存：下一轮必须重读，否则用户改了目标也永远看不见。
@@ -2566,6 +2598,275 @@ public final class DualWifiDaemon {
       // 不需要靠 requestId 触发。
       return ssid.equals(other.ssid) && band == other.band && bssid.equalsIgnoreCase(other.bssid);
     }
+  }
+
+  // ---- 副链转发：本地代理出口与按 uid 策略路由 ----
+
+  private static final class RelayPref {
+    static final int MAX_APPS = 32;
+    static final RelayPref DEFAULT =
+        new RelayPref(false, LocalProxy.DEFAULT_PORT, false, new ArrayList<String>());
+    final boolean proxy;
+    final int port;
+    final boolean split;
+    final List<String> apps;
+
+    RelayPref(boolean proxy, int port, boolean split, List<String> apps) {
+      this.proxy = proxy;
+      this.port = port;
+      this.split = split;
+      this.apps = apps;
+    }
+
+    static RelayPref from(JSONObject prefs) {
+      JSONObject r = prefs == null ? null : prefs.optJSONObject("relay");
+      if (r == null) return DEFAULT;
+      boolean proxy = r.optBoolean("proxy", false);
+      int port = r.optInt("port", LocalProxy.DEFAULT_PORT);
+      if (port < LocalProxy.MIN_PORT || port > LocalProxy.MAX_PORT) port = LocalProxy.DEFAULT_PORT;
+      boolean split = r.optBoolean("split", false);
+      List<String> apps = new ArrayList<>();
+      JSONArray arr = r.optJSONArray("apps");
+      if (arr != null) {
+        for (int i = 0; i < arr.length() && apps.size() < MAX_APPS; i++) {
+          String p = arr.optString(i, "");
+          if (validRelayPackage(p) && !apps.contains(p)) apps.add(p);
+        }
+      }
+      return new RelayPref(proxy, port, split, apps);
+    }
+  }
+
+  private static boolean validRelayPackage(String p) {
+    return p != null && p.length() <= 128 && p.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+");
+  }
+
+  /** 清掉规则时并发失败的残留：只在副链就绪状态变化或配置变化时执行，不进入每 2 秒热路径。 */
+  private static void syncRelay() {
+    if (handler == null) return;
+    RelayPref rp = relayPref;
+    Network link = secondary.get();
+    // 只认"链路在 + 系统已验证 + 没被门户拦住"这一个条件；不知道（false）就不启用。
+    boolean ready = link != null && validated && !portalNeeded.get();
+    String error = "";
+
+    boolean wasProxyRunning = relayProxyRunning;
+    boolean wantProxy = rp.proxy && ready;
+    if (wantProxy) {
+      try {
+        localProxy.ensure(link, rp.port);
+        if (!wasProxyRunning) log("relay proxy listening on 127.0.0.1:" + rp.port);
+        relayProxyRunning = true;
+      } catch (Throwable t) {
+        localProxy.stop();
+        if (wasProxyRunning) log("relay proxy stop (rebind failed)");
+        relayProxyRunning = false;
+        error = "代理端口 " + rp.port + " 无法监听（被占用或无权限）";
+      }
+    } else {
+      localProxy.stop();
+      if (wasProxyRunning) log("relay proxy stopped");
+      relayProxyRunning = false;
+    }
+
+    if (rp.split && ready) {
+      List<Integer> uids = resolveRelayUids(rp.apps);
+      if (uids.isEmpty()) {
+        removeSplitRules();
+        if (!rp.apps.isEmpty()) error = "所选应用未安装或不可用，分流未启用";
+      } else {
+        String iface = "";
+        try {
+          android.net.LinkProperties lp = cm.getLinkProperties(link);
+          if (lp != null) iface = lp.getInterfaceName();
+        } catch (Throwable ignore) { }
+        String sig = iface + "|" + uids;
+        long nowElapsed = android.os.SystemClock.elapsedRealtime();
+        if (relaySplitActive && sig.equals(appliedRuleSig)) {
+          // 同一张规则表且已生效：不重复执行任何命令。
+        } else if (sig.equals(failedRuleSig) && nowElapsed - failedRuleAt < 30000L) {
+          error = lastRuleError;   // 同条件失败后 30 秒内不重试，避免每轮空跑 ip 进程
+        } else {
+          String why = applySplitRules(iface, uids, sig);
+          if (why.isEmpty()) {
+            failedRuleSig = "";
+            lastRuleError = "";
+            log("split rules applied iface=" + iface + " uids=" + uids.size()
+                + " v6=" + tableHasV6Default(iface));
+          } else {
+            failedRuleSig = sig;
+            failedRuleAt = nowElapsed;
+            lastRuleError = why;
+            error = why;
+          }
+        }
+      }
+    } else {
+      removeSplitRules();
+    }
+
+    relayError = error;
+    // 只有对外可见的转发状态变化时才触发一次 publish（避免每 2 秒重写状态文件）。
+    String view = rp.proxy + "|" + rp.port + "|" + rp.split + "|" + rp.apps + "|"
+        + relayProxyRunning + "|" + relaySplitActive + "|" + relayAppliedUids + "|" + error;
+    if (!view.equals(lastRelaySig)) {
+      lastRelaySig = view;
+      publish();
+    }
+  }
+
+  private static List<Integer> resolveRelayUids(List<String> apps) {
+    List<Integer> out = new ArrayList<>();
+    if (apps == null || apps.isEmpty() || ctx == null) return out;
+    try {
+      android.content.pm.PackageManager pm = ctx.getPackageManager();
+      if (pm == null) return out;
+      for (String pkg : apps) {
+        try {
+          int uid = pm.getPackageUid(pkg, 0);
+          if (uid >= 0 && !out.contains(uid)) out.add(uid);
+        } catch (Throwable ignore) {
+          // 已卸载/不可见的包跳过；其余应用照常分流。
+        }
+      }
+    } catch (Throwable ignore) { }
+    return out;
+  }
+
+  /** 应用分流规则（成功返回空串；失败返回给用户看的原因，且保证不留半套规则）。 */
+  private static String applySplitRules(String iface, List<Integer> uids, String sig) {
+    removeSplitRules();
+    if (iface == null || iface.isEmpty()) return "扩展链路接口未就绪，分流未启用";
+    // 路由表由 netd 按接口名维护：没有默认路由就不能把流量往这边送（否则等于断网）。
+    boolean hasDefault = false;
+    CommandResult rt = runArgsResult("/system/bin/ip", "route", "show", "table", iface);
+    if (rt.exitCode == 0) {
+      for (String line : rt.output.split("\n")) {
+        if (line.startsWith("default ")) { hasDefault = true; break; }
+      }
+    }
+    if (!hasDefault) return "扩展链路还没有默认路由，分流未启用";
+    int priority = pickFreeRulePriority();
+    if (priority < 0) return "找不到可用的策略路由优先级，分流未启用";
+    // IPv6 只在副链自身有默认路由时才同步；否则全局 IPv6 仍走原出口，不制造黑洞。
+    boolean v6 = tableHasV6Default(iface);
+    List<String> added = new ArrayList<>();
+    boolean ok = true;
+    for (int uid : uids) {
+      if (!addSplitRule(false, priority, uid, iface)) { ok = false; break; }
+      added.add("v4 " + priority + " " + uid);
+    }
+    if (ok && v6) {
+      for (int uid : uids) {
+        if (!addSplitRule(true, priority, uid, iface)) { ok = false; break; }
+        added.add("v6 " + priority + " " + uid);
+      }
+    }
+    if (!ok || !writeRuleLines(added)) {
+      deleteRuleLines(added);
+      return "分流规则写入失败，已撤销";
+    }
+    appliedRuleSig = sig;
+    relaySplitActive = true;
+    relayAppliedUids = uids.size();
+    return "";
+  }
+
+  /** 按清单删掉我们加的全部策略路由，并把清单文件清掉（可重入、无清单时零开销）。 */
+  private static void removeSplitRules() {
+    try {
+      if (RELAY_RULES_FILE.isFile()) {
+        List<String> lines = Files.readAllLines(RELAY_RULES_FILE.toPath(), StandardCharsets.UTF_8);
+        deleteRuleLines(lines);
+        RELAY_RULES_FILE.delete();
+      }
+    } catch (Throwable ignore) { }
+    appliedRuleSig = "";
+    relaySplitActive = false;
+    relayAppliedUids = 0;
+    failedRuleSig = "";
+  }
+
+  private static void deleteRuleLines(List<String> lines) {
+    if (lines == null) return;
+    for (String line : lines) {
+      String[] f = line == null ? new String[0] : line.trim().split("\\s+");
+      if (f.length != 3) continue;
+      boolean v6 = "v6".equals(f[0]);
+      int p, u;
+      try {
+        p = Integer.parseInt(f[1]);
+        u = Integer.parseInt(f[2]);
+      } catch (NumberFormatException e) { continue; }
+      deleteSplitRule(v6, p, u);
+    }
+  }
+
+  private static boolean writeRuleLines(List<String> lines) {
+    try {
+      if (lines == null || lines.isEmpty()) {
+        RELAY_RULES_FILE.delete();
+        return true;
+      }
+      StringBuilder sb = new StringBuilder();
+      for (String line : lines) sb.append(line).append('\n');
+      File tmp = new File(STATE_DIR, "relay-rules.tmp");
+      Files.write(tmp.toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+      Files.move(tmp.toPath(), RELAY_RULES_FILE.toPath(), StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING);
+      return true;
+    } catch (Throwable t) {
+      return false;
+    }
+  }
+
+  private static boolean addSplitRule(boolean v6, int priority, int uid, String iface) {
+    String p = String.valueOf(priority);
+    String u = uid + "-" + uid;
+    CommandResult r = v6
+        ? runArgsResult("/system/bin/ip", "-6", "rule", "add", "priority", p,
+            "uidrange", u, "fwmark", "0/0xffffffff", "lookup", iface)
+        : runArgsResult("/system/bin/ip", "rule", "add", "priority", p,
+            "uidrange", u, "fwmark", "0/0xffffffff", "lookup", iface);
+    return r.exitCode == 0;
+  }
+
+  private static void deleteSplitRule(boolean v6, int priority, int uid) {
+    String p = String.valueOf(priority);
+    String u = uid + "-" + uid;
+    // 删除不带 lookup：副链已断开时接口表名可能已不存在，只按优先级 + uidrange + fwmark 精确删。
+    if (v6) {
+      runArgsResult("/system/bin/ip", "-6", "rule", "del", "priority", p,
+          "uidrange", u, "fwmark", "0/0xffffffff");
+    } else {
+      runArgsResult("/system/bin/ip", "rule", "del", "priority", p,
+          "uidrange", u, "fwmark", "0/0xffffffff");
+    }
+  }
+
+  private static int pickFreeRulePriority() {
+    Set<Integer> used = new HashSet<>();
+    CommandResult r = runArgsResult("/system/bin/ip", "rule", "show");
+    if (r.exitCode != 0) return -1;
+    for (String line : r.output.split("\n")) {
+      int colon = line.indexOf(':');
+      if (colon <= 0) continue;
+      try {
+        used.add(Integer.valueOf(Integer.parseInt(line.substring(0, colon).trim())));
+      } catch (NumberFormatException ignore) { }
+    }
+    // 落在 netd 的 0 / 10000 / 11000+ 规则之前：只影响选中 uid 且 fwmark 为 0 的未绑定流量。
+    for (int p = 9000; p >= 8000; p--) if (!used.contains(Integer.valueOf(p))) return p;
+    return -1;
+  }
+
+  private static boolean tableHasV6Default(String iface) {
+    CommandResult r = runArgsResult("/system/bin/ip", "-6", "route", "show", "table", iface);
+    if (r.exitCode != 0) return false;
+    for (String line : r.output.split("\n")) {
+      if (line.startsWith("default ")) return true;
+    }
+    return false;
   }
 
   /** JSON includes no credentials and is replaced atomically for concurrent WebUI reads. */
@@ -2640,6 +2941,12 @@ public final class DualWifiDaemon {
           .put("ssid", lastSsid).put("band", lastBand).put("bssid", secondaryBssid)
           .put("targetBssid", targetBssid)
           .put("validated", validated).put("portal", portalNeeded.get());
+      JSONObject relayView = new JSONObject()
+          .put("proxyEnabled", relayPref.proxy).put("port", relayPref.port)
+          .put("proxyRunning", relayProxyRunning && localProxy.isRunning())
+          .put("splitEnabled", relayPref.split).put("apps", new JSONArray(relayPref.apps))
+          .put("splitActive", relaySplitActive).put("splitUidCount", relayAppliedUids)
+          .put("error", relayError);
       JSONObject json = new JSONObject()
           .put("schema", SCHEMA)
           .put("writer", android.os.Process.myPid())
@@ -2651,6 +2958,7 @@ public final class DualWifiDaemon {
           .put("failStreak", failStreak)
           .put("portalResult", portalResult).put("portalTs", portalTs)
           .put("portalOwner", portalOwner)
+          .put("relay", relayView)
           // ---- v1.12 兼容键：只给旧面板/旧 CLI 读，不再承载新语义 ----
           .put("state", lastState).put("ssid", lastSsid).put("band", lastBand)
           .put("primary", primarySsid).put("primaryBand", primaryBand)
@@ -2839,6 +3147,13 @@ public final class DualWifiDaemon {
       if (argv.isEmpty()) throw new IllegalArgumentException("empty request");
       byte[] stdin = Arrays.copyOfRange(data, stdinFrom, data.length);
       reply = WebUiCli.run(argv.toArray(new String[0]), stdin);
+      // 面板改完转发设置立刻在主循环同步一次，不用等下一次 2 秒巡检。
+      if (argv.get(0).startsWith("relay-")) {
+        final Handler h = handler;
+        if (h != null) h.post(new Runnable() {
+          @Override public void run() { readPreferences(); syncRelay(); }
+        });
+      }
     } catch (Throwable t) {
       reply = "{\"ok\":false,\"error\":\"internal:" + t.getClass().getSimpleName() + "\"}";
     }

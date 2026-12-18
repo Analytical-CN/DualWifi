@@ -31,6 +31,22 @@ daemon_alive() {
   esac
 }
 
+# 副链分流的 ip 规则清单：守护成功加规则后写到 /data/adb/dualwifi/relay-rules
+# （每行 "v4|v6 优先级 uid"）。停守护/还原/卸载必须删掉，否则副链拆了规则还在。
+# 删除按「优先级 + uidrange + fwmark」精确匹配，不依赖 lookup 表名（副链断开后表名可能已不存在）。
+cleanup_relay_rules() {
+  f=/data/adb/dualwifi/relay-rules
+  [ -f "$f" ] || return 0
+  while read -r fam pri uid; do
+    case "$fam" in
+      v4) /system/bin/ip rule del priority "$pri" uidrange "$uid-$uid" fwmark 0/0xffffffff 2>/dev/null ;;
+      v6) /system/bin/ip -6 rule del priority "$pri" uidrange "$uid-$uid" fwmark 0/0xffffffff 2>/dev/null ;;
+    esac
+  done < "$f"
+  rm -f "$f"
+  log "relay rules cleaned"
+}
+
 stop_daemon() {
   log "stop daemon"
   pid=$(cat /data/adb/dualwifi/pid 2>/dev/null)
@@ -59,6 +75,7 @@ stop_daemon() {
   for p in $(pgrep -f dualwifi.DualWifiDaemon 2>/dev/null); do
     kill "$p" 2>/dev/null
   done
+  cleanup_relay_rules
 }
 
 # 卸载还原：KSU 卸载时 pre-fs 数据阶段仍可执行；moduleroot 存在 remove 标记即还原。

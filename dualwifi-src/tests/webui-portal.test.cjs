@@ -2131,3 +2131,122 @@ test('重写后的交互组件：底部标签、诊断四段、设置分段、�
   // 本次重写不再残留旧结构
   assert.ok(!/class="link-btn|class="icon-btn|id="settings-layer"/.test(page + js), '旧样式类/浮层已清掉');
 });
+
+// ============================================================================
+// v1.32：副链转发（本地代理出口 + 按应用分流）
+// ============================================================================
+
+test('副链转发命令在面板白名单内且参数先校验', () => {
+  const build = app.slice(app.indexOf('function buildCommand'), app.indexOf('function invoke'));
+  assert.match(build, /case 'relay-proxy': case 'relay-split':/);
+  assert.match(build, /args\[0\] === 'on' \|\| args\[0\] === 'off'/);
+  assert.match(build, /case 'relay-port':/);
+  assert.match(build, /port >= 1024 && port <= 65535/);
+  assert.match(build, /case 'relay-add': case 'relay-remove':/);
+  assert.match(build, /validPackage\(args\[0\]\)/);
+  assert.match(build, /case 'applist':/);
+  assert.match(app, /request\('relay-proxy', \[next \? 'on' : 'off'\]\)/);
+  assert.match(app, /request\('relay-split', \[next \? 'on' : 'off'\]\)/);
+  assert.match(app, /request\('relay-port', \[String\(port\)\]\)/);
+  assert.match(app, /request\(adding \? 'relay-add' : 'relay-remove', \[pkg\]\)/);
+});
+
+test('本地代理与按应用分流收在设置页，控件与应用选择 sheet 齐全', () => {
+  const settings = html.slice(html.indexOf('id="panel-settings"'), html.indexOf('</main>'));
+  for (const id of ['proxy-toggle', 'proxy-state', 'proxy-port', 'proxy-port-save',
+    'split-toggle', 'split-state', 'split-apps', 'split-empty', 'split-add', 'relay-error']) {
+    assert.ok(settings.includes('id="' + id + '"'), id + ' 应当位于设置面板内');
+  }
+  for (const id of ['app-layer', 'app-scrim', 'app-search', 'app-candidates', 'app-list-error', 'close-apps']) {
+    assert.ok(html.includes('id="' + id + '"'), id + ' 必须在页面里');
+  }
+  assert.match(app, /\$\('proxy-toggle'\)\.addEventListener\('click', toggleProxy\)/);
+  assert.match(app, /\$\('split-toggle'\)\.addEventListener\('click', toggleSplit\)/);
+  assert.match(app, /\$\('split-add'\)\.addEventListener\('click', openApps\)/);
+  assert.match(app, /\$\('app-candidates'\)\.addEventListener\('click'/);
+  // 开关不是靠颜色单独表意：role=switch + aria-checked 同步
+  assert.match(app, /\$\('proxy-toggle'\)\.setAttribute\('aria-checked', relay\.proxyEnabled \? 'true' : 'false'\)/);
+  assert.match(html, /id="app-panel"[^>]*role="dialog"[^>]*aria-modal="true"/);
+  // 打开副链转发不引入常驻轮询：只在一次操作后校准一次
+  assert.match(app, /relayRefreshTimer = setTimeout\(\(\) => \{[\s\S]{0,400}request\('status', \[\], 5000\)/);
+  assert.ok(!/setInterval\(/.test(app), '面板不许用 setInterval 轮询');
+});
+
+test('代理与分流只在副链已验证且无门户时启用，丢链/关闭立即清理', () => {
+  const sync = daemon.slice(daemon.indexOf('private static void syncRelay()'),
+    daemon.indexOf('private static List<Integer> resolveRelayUids'));
+  assert.match(sync, /boolean ready = link != null && validated && !portalNeeded\.get\(\);/);
+  assert.match(sync, /boolean wantProxy = rp\.proxy && ready;/);
+  assert.match(sync, /if \(rp\.split && ready\)/);
+  assert.match(sync, /localProxy\.stop\(\);/);
+  assert.match(sync, /removeSplitRules\(\);/);
+  assert.match(sync, /relayProxyRunning && localProxy\.isRunning\(\)|relayProxyRunning = true;/);
+  assert.match(daemon, /clearSecondaryState\(\);\s*\n\s*syncRelay\(\);/);
+  assert.match(daemon, /syncRelay\(\);\s*\n\s*\} catch \(Throwable t\) \{ log\("portal check failed/,
+    '2 秒巡检要兜底同步，且 syncRelay 自身按签名短路');
+});
+
+test('本地代理出站必须绑定副网 Network，绑定失败不退回主网', () => {
+  const lp = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/LocalProxy.java'), 'utf8');
+  const via = lp.slice(lp.indexOf('private static Socket connectVia'), lp.indexOf('private static void relay'));
+  assert.match(via, /network\.bindSocket\(s\);/);
+  assert.match(via, /s\.connect\(new InetSocketAddress\(addr, port\), CONNECT_TIMEOUT_MS\)/);
+  assert.match(via, /catch \(IOException e\) \{\s*closeQuietly\(s\);\s*throw e;\s*\}/,
+    '绑定/连接失败必须抛出，不许退回未绑定 socket');
+  assert.ok(!via.includes('getSocketFactory'), '不许绕过 bindSocket 另开出口');
+  assert.match(lp, /network\.getAllByName\(host\)/, '域名解析也必须走副网');
+  assert.ok(!/InetAddress\.getAllByName\s*\(/.test(lp), '不许用系统默认网络解析域名');
+  assert.match(lp, /InetAddress\.getByName\("127\.0\.0\.1"\)/, '只监听本机回环');
+  assert.match(lp, /MAX_CLIENTS = 32/);
+  assert.match(lp, /if \(first == 0x05\) handleSocks5/, '同端口按首字节分流 SOCKS5 与 HTTP');
+});
+
+test('按 uid 分流规则带 fwmark 0、优先级避开 netd，删除不依赖 lookup', () => {
+  assert.match(daemon, /"rule", "add", "priority", p,\s*\n\s*"uidrange", u, "fwmark", "0\/0xffffffff", "lookup", iface/);
+  assert.match(daemon, /for \(int p = 9000; p >= 8000; p--\)/);
+  const delFn = daemon.slice(daemon.indexOf('private static void deleteSplitRule'),
+    daemon.indexOf('private static int pickFreeRulePriority'));
+  assert.ok(!delFn.includes('"lookup"'), '删除不带 lookup：副链断开后表名可能不存在');
+  assert.match(delFn, /"rule", "del", "priority", p/);
+  assert.match(delFn, /"-6", "rule", "del"/);
+  assert.match(daemon, /private static final File RELAY_RULES_FILE/);
+  assert.match(daemon, /removeSplitRules\(\);\s*\n\s*Runtime\.getRuntime\(\)\.addShutdownHook/,
+    '启动先清残留规则 + 退出钩子清理');
+  assert.match(service, /cleanup_relay_rules/);
+  assert.match(service, /\/system\/bin\/ip rule del priority "\$pri" uidrange "\$uid-\$uid" fwmark 0\/0xffffffff/);
+  assert.match(service, /relay-rules/);
+});
+
+test('规则失败不每轮重试，稳态不重复执行 ip 命令', () => {
+  assert.match(daemon, /if \(relaySplitActive && sig\.equals\(appliedRuleSig\)\)/);
+  assert.match(daemon, /nowElapsed - failedRuleAt < 30000L/);
+  assert.match(daemon, /if \(!view\.equals\(lastRelaySig\)\)/);
+  assert.match(daemon, /if \(!hasDefault\) return "扩展链路还没有默认路由，分流未启用"/);
+});
+
+test('保存 Wi-Fi 偏好时保留 relay 配置；relay 写入口校验端口与包名', () => {
+  assert.match(cli, /private static void writePrefsSections/);
+  assert.match(cli, /prefs\.put\("primary", primary\)\.put\("secondary", secondary\)/);
+  const connectBody = cli.slice(cli.indexOf('private static JSONObject connect(byte[] stdin)'),
+    cli.indexOf('private static void enableSavedProfile'));
+  assert.ok(!/writeAtomic\(PREFS/.test(connectBody), 'connect 不许整文件覆盖 preferences.json');
+  const applyBody = cli.slice(cli.indexOf('private static JSONObject apply(byte[] stdin)'),
+    cli.indexOf('private static void writePrefsSections'));
+  assert.ok(!/writeAtomic\(PREFS/.test(applyBody), 'apply 不许整文件覆盖 preferences.json');
+  const rc = cli.slice(cli.indexOf('private static JSONObject relayCommand'), cli.indexOf('private static JSONObject appList'));
+  assert.match(rc, /throw new IllegalArgumentException\("port must be 1024\.\.65535"\)/);
+  assert.match(rc, /throw new IllegalArgumentException\("app not installed"\)/);
+  assert.match(rc, /apps\.length\(\) >= 32/);
+  assert.match(rc, /throw new IllegalArgumentException\("invalid package name"\)/);
+  assert.match(rc, /writeAtomic\(PREFS, prefs\.toString\(\)\)/);
+});
+
+test('转发状态由守护统一写进 status.relay，面板单点解析', () => {
+  assert.match(daemon, /\.put\("relay", relayView\)/);
+  assert.match(daemon, /\.put\("proxyRunning", relayProxyRunning && localProxy\.isRunning\(\)\)/);
+  const rs = app.slice(app.indexOf('function readRelay'), app.indexOf('function relayApplications'));
+  assert.match(rs, /proxyEnabled: r\.proxyEnabled === true/);
+  assert.match(rs, /splitActive: r\.splitActive === true && running === true/);
+  assert.match(app, /relay = readRelay\(raw\.relay, data\.running === true\)/);
+  assert.match(app, /renderRelay\(\);/);
+});

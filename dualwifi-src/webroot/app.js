@@ -24,6 +24,8 @@
   const loneSurrogate = /[\uD800-\uDFFF]/u;
   const validString = (value) => typeof value === 'string' && !control.test(value) && !loneSurrogate.test(value);
   const validSsid = (value) => validString(value) && new TextEncoder().encode(value).length <= 32;
+  const validPackage = (value) => typeof value === 'string' && value.length <= 128
+    && /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/.test(value);
   const command = '/system/bin/sh /data/adb/modules/dualwifi/webui.sh';
   const host = window.ksu;
   const hasBridge = !!host && typeof host.exec === 'function';
@@ -181,7 +183,12 @@
     ['primary band; switch it in system settings', '这是主网络的频段，面板不负责切换主网；请在系统 Wi-Fi 设置里更换主网络。'],
     ['portal login is not currently required', '这条链路当前不在线，请刷新后重试。'],
     ['primary portal login is not currently required', '主 Wi-Fi 当前不在线，请刷新后重试。'],
-    ['secondary portal login is not currently required', '副 Wi-Fi 当前不在线，请刷新后重试。']
+    ['secondary portal login is not currently required', '副 Wi-Fi 当前不在线，请刷新后重试。'],
+    ['relay value must be on or off', '开关参数无效，请刷新面板后重试。'],
+    ['port must be 1024..65535', '端口需在 1024–65535 之间。'],
+    ['invalid package name', '应用包名无效。'],
+    ['app not installed', '设备上没有这个应用。'],
+    ['too many apps', '最多选择 32 个应用。']
   ]);
 
   /* ---------------------------------------------------------------------
@@ -216,6 +223,26 @@
       // 诊断：只读，把「选网 / 系统受理 / 链路 / 门户」四段分开说。
       case 'diagnose':
         if (!args.length) return command + ' diagnose';
+        break;
+      // 副链转发：本地代理出口 + 按 uid 分流。参数全部先校验再进 shell。
+      case 'relay-proxy': case 'relay-split':
+        if (args.length === 1 && (args[0] === 'on' || args[0] === 'off')) {
+          return command + ' ' + action + ' ' + args[0];
+        }
+        break;
+      case 'relay-port':
+        if (args.length === 1 && /^[0-9]{4,5}$/.test(args[0])) {
+          const port = Number(args[0]);
+          if (port >= 1024 && port <= 65535) return command + ' relay-port ' + port;
+        }
+        break;
+      case 'relay-add': case 'relay-remove':
+        if (args.length === 1 && validPackage(args[0])) {
+          return command + ' ' + action + " '" + args[0] + "'";
+        }
+        break;
+      case 'applist':
+        if (!args.length) return command + ' applist';
         break;
       case 'portal':
         if (args.length === 5 && sides.includes(args[0]) && args[1] === 'browser'
@@ -389,6 +416,8 @@
     if (!tabs.includes(name) || name === currentTab) return;
     currentTab = name;
     $('tabs').dataset.tab = name;
+    // 已经选过分流应用时，顺手补一次应用名称（有 5 分钟缓存；不选应用的用户零开销）。
+    if (name === 'settings' && relayApplications().length) ensureAppCatalog().catch(() => {});
     for (const item of tabs) {
       const on = item === name;
       tabEls[item].setAttribute('aria-selected', on ? 'true' : 'false');
@@ -412,6 +441,13 @@
     $('primary-portal').disabled = busy || !ready;
     for (const el of [ownerButtons.system, ownerButtons.module]) {
       if (el) el.disabled = busy || !ready || ownerBusy;
+    }
+    for (const id of ['proxy-toggle', 'split-toggle', 'proxy-port', 'proxy-port-save', 'split-add']) {
+      const el = $(id);
+      if (el) el.disabled = busy || !ready;
+    }
+    for (const el of document.querySelectorAll('[data-split-remove], .app-row')) {
+      el.disabled = busy || !ready;
     }
     $('connect-password').disabled = busy || !ready;
     $('password').disabled = busy || !ready;
@@ -459,6 +495,249 @@
         : '';
     }
     controls();
+  }
+
+  /* ---------------------------------------------------------------------
+   * 副链转发：本地代理开关/端口、按应用分流列表、应用选择 sheet
+   *  状态真源 = status.relay（守护写入）；命令返回值只用于立刻回显配置，随后单次 status 校准。
+   *  空闲时没有额外轮询：只有用户操作后才排一次 1 秒后的校准请求。
+   * --------------------------------------------------------------------- */
+  let relay = { proxyEnabled: false, port: 1080, proxyRunning: false,
+    splitEnabled: false, splitActive: false, splitUidCount: 0, apps: [], error: '' };
+  let relaySig = '';
+  let splitAppsSig = '';
+  let appCatalog = null;
+  let appCatalogAt = 0;
+  let appCatalogLoading = null;
+  let appQuery = '';
+  let appSheetOpen = false;
+  let appReturnFocus = null;
+  let relayRefreshTimer = 0;
+  const APP_CATALOG_TTL_MS = 5 * 60 * 1000;
+
+  function readRelay(value, running) {
+    const r = value && typeof value === 'object' ? value : {};
+    const portOk = Number.isSafeInteger(r.port) && r.port >= 1024 && r.port <= 65535;
+    return {
+      proxyEnabled: r.proxyEnabled === true,
+      port: portOk ? r.port : 1080,
+      proxyRunning: r.proxyRunning === true && running === true,
+      splitEnabled: r.splitEnabled === true,
+      splitActive: r.splitActive === true && running === true,
+      splitUidCount: Number.isSafeInteger(r.splitUidCount) ? r.splitUidCount : 0,
+      apps: Array.isArray(r.apps) ? r.apps.filter((p) => validPackage(p)) : [],
+      error: typeof r.error === 'string' ? r.error : ''
+    };
+  }
+  function relayApplications() { return Array.isArray(relay.apps) ? relay.apps : []; }
+  function appEntry(pkg) {
+    if (appCatalog) {
+      const hit = appCatalog.find((app) => app.package === pkg);
+      if (hit) return hit;
+    }
+    return { package: pkg, label: pkg };
+  }
+  function renderSplitApps() {
+    const apps = relayApplications();
+    const sig = apps.join('\n') + '|' + (appCatalog ? '1' : '0');
+    $('split-empty').hidden = apps.length > 0;
+    if (sig === splitAppsSig) return;
+    splitAppsSig = sig;
+    const list = $('split-apps');
+    list.textContent = '';
+    for (const pkg of apps) {
+      const entry = appEntry(pkg);
+      const li = document.createElement('li');
+      const info = text('div', '', 'split-app-info');
+      info.append(text('span', entry.label || pkg, 'split-app-name'), text('span', pkg, 'split-app-pkg'));
+      const remove = text('button', '移除', 'btn ghost sm');
+      remove.type = 'button';
+      remove.dataset.splitRemove = pkg;
+      remove.setAttribute('aria-label', '移除 ' + (entry.label || pkg));
+      li.append(info, remove);
+      list.append(li);
+    }
+  }
+  function renderRelay() {
+    const apps = relayApplications();
+    const sig = [relay.proxyEnabled, relay.port, relay.proxyRunning, relay.splitEnabled,
+      relay.splitActive, relay.error, apps.join('\u0001')].join('|');
+    if (sig !== relaySig) {
+      relaySig = sig;
+      $('proxy-toggle').setAttribute('aria-checked', relay.proxyEnabled ? 'true' : 'false');
+      $('split-toggle').setAttribute('aria-checked', relay.splitEnabled ? 'true' : 'false');
+      const portInput = $('proxy-port');
+      if (document.activeElement !== portInput) portInput.value = String(relay.port);
+      $('proxy-state').textContent = !relay.proxyEnabled ? '已关闭'
+        : relay.proxyRunning ? '运行中 · 127.0.0.1:' + relay.port
+          : '已开启，等待扩展 WLAN 通过验证后启用';
+      $('split-state').textContent = !relay.splitEnabled ? '已关闭'
+        : !apps.length ? '已开启，尚未选择应用'
+          : relay.splitActive ? '已生效 · ' + apps.length + ' 个应用'
+            : '已开启，等待扩展 WLAN 通过验证后生效';
+      const err = relay.error || '';
+      $('relay-error').hidden = !err;
+      $('relay-error').textContent = err;
+    }
+    renderSplitApps();
+  }
+  function scheduleRelayRefresh() {
+    if (relayRefreshTimer) return;
+    relayRefreshTimer = setTimeout(() => {
+      relayRefreshTimer = 0;
+      if (busy || document.visibilityState !== 'visible' || currentTab !== 'settings') return;
+      request('status', [], 5000).then((data) => {
+        try { renderStatus(data); render(); } catch (_) {}
+      }, () => {});
+    }, 1000);
+  }
+  /** 命令返回的是配置；先本地回显（保留运行态），再由一次 status 校准真实运行态。 */
+  function applyRelayReply(reply) {
+    const next = readRelay(reply && reply.relay, false);
+    relay = Object.assign({}, relay, {
+      proxyEnabled: next.proxyEnabled, port: next.port,
+      splitEnabled: next.splitEnabled, apps: next.apps, error: ''
+    });
+    relaySig = '';
+    renderRelay();
+    scheduleRelayRefresh();
+  }
+  function ensureAppCatalog(force = false) {
+    if (!force && appCatalog && Date.now() - appCatalogAt < APP_CATALOG_TTL_MS) return Promise.resolve(appCatalog);
+    if (appCatalogLoading) return appCatalogLoading;
+    appCatalogLoading = request('applist', [], 12000).then((data) => {
+      const list = Array.isArray(data.apps) ? data.apps.filter((a) => a && validPackage(a.package)) : [];
+      appCatalog = list.map((a) => ({
+        package: a.package,
+        label: typeof a.label === 'string' && a.label ? a.label : a.package,
+        uid: Number.isSafeInteger(a.uid) ? a.uid : null
+      }));
+      appCatalogAt = Date.now();
+      appCatalogLoading = null;
+      splitAppsSig = '';
+      renderSplitApps();
+      if (appSheetOpen) renderAppCandidates();
+      return appCatalog;
+    }, (error) => { appCatalogLoading = null; throw error; });
+    return appCatalogLoading;
+  }
+  function renderAppCandidates() {
+    const list = $('app-candidates');
+    list.textContent = '';
+    if (!appCatalog) {
+      list.append(text('li', '正在读取应用列表…', 'app-empty'));
+      return;
+    }
+    const q = appQuery.trim().toLowerCase();
+    const items = appCatalog.filter((a) => !q
+      || a.label.toLowerCase().includes(q) || a.package.toLowerCase().includes(q));
+    if (!items.length) {
+      list.append(text('li', '没有匹配的应用。', 'app-empty'));
+      return;
+    }
+    const selected = new Set(relayApplications());
+    for (const app of items) {
+      const li = document.createElement('li');
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'app-row';
+      row.setAttribute('role', 'checkbox');
+      row.setAttribute('aria-checked', selected.has(app.package) ? 'true' : 'false');
+      row.dataset.appToggle = app.package;
+      row.disabled = busy || !ready;
+      const check = text('span', '✓', 'app-check');
+      check.setAttribute('aria-hidden', 'true');
+      const wrap = text('span', '', 'app-label');
+      wrap.append(text('b', app.label), text('span', app.package));
+      row.append(check, wrap);
+      li.append(row);
+      list.append(li);
+    }
+  }
+  function openApps() {
+    if (busy || !hasBridge || !ready) return;
+    appSheetOpen = true;
+    appReturnFocus = document.activeElement;
+    appQuery = '';
+    $('app-search').value = '';
+    $('app-list-error').hidden = true;
+    $('app-layer').hidden = false;
+    document.body.dataset.sheet = '1';
+    $('app').inert = true;
+    renderAppCandidates();
+    $('app-search').focus();
+    ensureAppCatalog().catch((error) => {
+      if (!appSheetOpen) return;
+      $('app-list-error').textContent = error && error.message ? error.message : '应用列表读取失败。';
+      $('app-list-error').hidden = false;
+      $('app-candidates').textContent = '';
+      $('app-candidates').append(text('li', '应用列表不可用，请关闭后重试。', 'app-empty'));
+    });
+  }
+  function closeApps(restoreFocus = true) {
+    if (!appSheetOpen) return;
+    appSheetOpen = false;
+    $('app-layer').hidden = true;
+    delete document.body.dataset.sheet;
+    $('app').inert = false;
+    $('app-candidates').textContent = '';
+    if (restoreFocus && appReturnFocus && typeof appReturnFocus.focus === 'function') appReturnFocus.focus();
+    appReturnFocus = null;
+  }
+  async function toggleSplitApp(pkg) {
+    if (busy || !hasBridge || !ready || !validPackage(pkg)) return;
+    const adding = !relayApplications().includes(pkg);
+    busy = true;
+    controls();
+    try {
+      const reply = await request(adding ? 'relay-add' : 'relay-remove', [pkg]);
+      applyRelayReply(reply);
+      $('app-list-error').hidden = true;
+      toast((adding ? '已添加：' : '已移除：') + (appEntry(pkg).label || pkg));
+    } catch (error) {
+      $('app-list-error').textContent = error && error.message ? error.message : String(error);
+      $('app-list-error').hidden = false;
+    } finally {
+      busy = false;
+      controls();
+      renderAppCandidates();
+    }
+  }
+  function toggleProxy() {
+    if (busy || !hasBridge || !ready) return;
+    const next = !relay.proxyEnabled;
+    operate(next ? '正在开启本地代理…' : '正在关闭本地代理…', async () => {
+      const reply = await request('relay-proxy', [next ? 'on' : 'off']);
+      applyRelayReply(reply);
+      toast(next ? '本地代理已开启' : '本地代理已关闭');
+    });
+  }
+  function toggleSplit() {
+    if (busy || !hasBridge || !ready) return;
+    const next = !relay.splitEnabled;
+    operate(next ? '正在开启按应用分流…' : '正在关闭按应用分流…', async () => {
+      const reply = await request('relay-split', [next ? 'on' : 'off']);
+      applyRelayReply(reply);
+      toast(next ? '按应用分流已开启' : '按应用分流已关闭');
+    });
+  }
+  function saveProxyPort() {
+    if (busy || !hasBridge || !ready) return;
+    const input = $('proxy-port');
+    const raw = String(input.value || '').trim();
+    const port = Number(raw);
+    if (!/^[0-9]{4,5}$/.test(raw) || !Number.isSafeInteger(port) || port < 1024 || port > 65535) {
+      relay = Object.assign({}, relay, { error: '端口需在 1024–65535 之间。' });
+      relaySig = '';
+      renderRelay();
+      input.focus();
+      return;
+    }
+    return operate('正在保存代理端口…', async () => {
+      const reply = await request('relay-port', [String(port)]);
+      applyRelayReply(reply);
+      toast('代理端口已设为 ' + port);
+    });
   }
 
   /* ---------------------------------------------------------------------
@@ -515,6 +794,8 @@
     }
     ready = true;
     lastStatusData = data;
+    // 副链转发是可选加法字段：旧状态文件没有它时按全部关闭处理，不猜运行态。
+    relay = readRelay(raw.relay, data.running === true);
     // 版本号来自 status 的 version（守护/CLI 从 module.prop 读），页面不写死版本。
     if (typeof data.version === 'string' && /^v[0-9A-Za-z._-]{1,31}$/.test(data.version)) {
       $('version').textContent = data.version;
@@ -542,6 +823,7 @@
     // 关闭态下 status 被裁成只剩主网几项，开关状态要从原始快照读，
     // 否则"服务停了"会把用户刚选的模块窗口显示回系统窗口。
     renderPortalOwner((raw.portalOwner || status.portalOwner) === 'module' ? 'module' : 'system');
+    renderRelay();
     $('service-hint').hidden = !down;
     if (down) {
       badge(data.stale ? '服务无响应' : '服务未运行', 'error');
@@ -1296,6 +1578,47 @@
     });
   });
 
+  /* ---- 副链转发：开关 / 端口 / 应用列表事件（委托；控件禁用交给 controls） ---- */
+  $('proxy-toggle').addEventListener('click', toggleProxy);
+  $('split-toggle').addEventListener('click', toggleSplit);
+  $('proxy-port-save').addEventListener('click', saveProxyPort);
+  $('proxy-port').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); saveProxyPort(); }
+  });
+  $('split-apps').addEventListener('click', (event) => {
+    const btn = event.target && event.target.closest ? event.target.closest('[data-split-remove]') : null;
+    if (!btn || btn.disabled || busy || !ready) return;
+    const pkg = btn.dataset.splitRemove;
+    if (!validPackage(pkg)) return;
+    operate('正在移除应用…', async () => {
+      const reply = await request('relay-remove', [pkg]);
+      applyRelayReply(reply);
+      toast('已移除：' + (appEntry(pkg).label || pkg));
+    });
+  });
+  $('split-add').addEventListener('click', openApps);
+  $('close-apps').addEventListener('click', () => closeApps(true));
+  $('app-scrim').addEventListener('click', () => closeApps(true));
+  $('app-search').addEventListener('input', () => {
+    appQuery = $('app-search').value || '';
+    renderAppCandidates();
+  });
+  $('app-candidates').addEventListener('click', (event) => {
+    const row = event.target && event.target.closest ? event.target.closest('[data-app-toggle]') : null;
+    if (!row || row.disabled) return;
+    toggleSplitApp(row.dataset.appToggle);
+  });
+  $('app-layer').addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const stops = Array.from($('app-layer').querySelectorAll('button:not([disabled]), input:not([disabled])'))
+      .filter((node) => !node.hidden);
+    if (!stops.length) return;
+    const first = stops[0];
+    const last = stops[stops.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
+
   $('primary-portal').addEventListener('click', () => {
     const link = links.find((item) => item.role === 'primary');
     if (link) openPortal('primary', link);
@@ -1320,10 +1643,16 @@
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && !$('password-layer').hidden && !busy) closePassword(true);
   });
+  // 应用选择 sheet 的 Esc：与密码 sheet 分开监听，互不影响各自的生命周期。
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && appSheetOpen && !busy) { event.preventDefault(); closeApps(true); }
+  });
   window.addEventListener('pagehide', () => {
     clearTimeout(watchTimer); watchTimer = 0;
     clearTimeout(loadingTimer); loadingTimer = 0;
     clearTimeout(toastTimer); toastTimer = 0;
+    clearTimeout(relayRefreshTimer); relayRefreshTimer = 0;
+    closeApps(false);
     closePassword();
   });
 

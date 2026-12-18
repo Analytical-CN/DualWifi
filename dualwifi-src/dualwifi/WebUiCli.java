@@ -1,6 +1,8 @@
 package dualwifi;
 
 import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiConfiguration;
 import android.net.wifi.WifiInfo;
@@ -55,6 +57,12 @@ public final class WebUiCli {
       String[] portalArgs = args[0].split("-");
       Target target = args.length == 4 ? new Target(args[1], args[2], args[3]) : null;
       return portal(portalArgs[1], portalArgs[2], target);
+    }
+    if (args.length == 2 && args[0].startsWith("relay-")) {
+      return relayCommand(args[0], args[1]);
+    }
+    if (args.length == 1 && "applist".equals(args[0])) {
+      return appList();
     }
     if (args.length <= 2 && "portal-owner".equals(args[0])) {
       return portalOwner(args.length == 2 ? args[1] : null);
@@ -575,10 +583,8 @@ public final class WebUiCli {
     // 否则系统仍用旧凭据。
     else if (!password.isEmpty()) updatePassword(wifi, networkId, security, password);
     if (networkId >= 0) enableSavedProfile(wifi, networkId);
-    JSONObject prefs = new JSONObject()
-        .put("primary", new JSONObject().put("ssid", "").put("band", 0))
-        .put("secondary", target.json().put("requestId", UUID.randomUUID().toString()));
-    writeAtomic(PREFS, prefs.toString());
+    writePrefsSections(new JSONObject().put("ssid", "").put("band", 0),
+        target.json().put("requestId", UUID.randomUUID().toString()));
     return connectResult(false, true, false, "secondary");
   }
 
@@ -722,8 +728,120 @@ public final class WebUiCli {
     }
     JSONObject primary=new JSONObject().put("ssid",pSsid).put("band",pb);
     JSONObject secondary=new JSONObject().put("ssid",sSsid).put("band",sb);
-    writeAtomic(PREFS, new JSONObject().put("primary", primary).put("secondary", secondary).toString());
+    writePrefsSections(primary, secondary);
     return new JSONObject().put("ok",true).put("accepted",true);
+  }
+
+  /** 只替换 primary/secondary 两段，relay 等其它配置原样保留（apply/connect 都不能整文件覆盖）。 */
+  private static void writePrefsSections(JSONObject primary, JSONObject secondary) throws Exception {
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    prefs.put("primary", primary).put("secondary", secondary);
+    writeAtomic(PREFS, prefs.toString());
+  }
+
+  private static boolean relayListContains(JSONArray apps, String pkg) {
+    for (int i = 0; i < apps.length(); i++) if (pkg.equals(apps.optString(i, ""))) return true;
+    return false;
+  }
+
+  /**
+   * 副链转发设置的唯一写入口（relay-proxy / relay-split / relay-port / relay-add / relay-remove）。
+   * 只改 preferences.json 的 relay 段并原子落盘；守护下一次巡检（或通道后的即时触发）读走生效。
+   */
+  private static JSONObject relayCommand(String action, String value) throws Exception {
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    JSONObject relay = prefs.optJSONObject("relay");
+    if (relay == null) relay = new JSONObject();
+    boolean proxy = relay.optBoolean("proxy", false);
+    int port = relay.optInt("port", 1080);
+    if (port < 1024 || port > 65535) port = 1080;
+    boolean split = relay.optBoolean("split", false);
+    JSONArray old = relay.optJSONArray("apps");
+    JSONArray apps = new JSONArray();
+    if (old != null) {
+      for (int i = 0; i < old.length(); i++) {
+        String p = old.optString(i, "");
+        if (p.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+") && !relayListContains(apps, p)) apps.put(p);
+      }
+    }
+    switch (action) {
+      case "relay-proxy":
+        if (!"on".equals(value) && !"off".equals(value)) throw new IllegalArgumentException("relay value must be on or off");
+        proxy = "on".equals(value);
+        break;
+      case "relay-split":
+        if (!"on".equals(value) && !"off".equals(value)) throw new IllegalArgumentException("relay value must be on or off");
+        split = "on".equals(value);
+        break;
+      case "relay-port": {
+        int wanted;
+        try {
+          wanted = Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+          throw new IllegalArgumentException("port must be 1024..65535");
+        }
+        if (wanted < 1024 || wanted > 65535) throw new IllegalArgumentException("port must be 1024..65535");
+        port = wanted;
+        break;
+      }
+      case "relay-add": {
+        if (value == null || value.length() > 128 || !value.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) {
+          throw new IllegalArgumentException("invalid package name");
+        }
+        try {
+          systemContext().getPackageManager().getPackageInfo(value, 0);
+        } catch (Throwable t) {
+          throw new IllegalArgumentException("app not installed");
+        }
+        if (!relayListContains(apps, value)) {
+          if (apps.length() >= 32) throw new IllegalArgumentException("too many apps");
+          apps.put(value);
+        }
+        break;
+      }
+      case "relay-remove": {
+        if (value == null || value.length() > 128) throw new IllegalArgumentException("invalid package name");
+        JSONArray next = new JSONArray();
+        for (int i = 0; i < apps.length(); i++) {
+          String p = apps.optString(i, "");
+          if (!value.equals(p)) next.put(p);
+        }
+        apps = next;
+        break;
+      }
+      default:
+        throw new IllegalArgumentException("unknown action");
+    }
+    relay.put("proxy", proxy).put("port", port).put("split", split).put("apps", apps);
+    prefs.put("relay", relay);
+    writeAtomic(PREFS, prefs.toString());
+    return new JSONObject().put("ok", true).put("relay", relay);
+  }
+
+  /** 应用选择器数据源：有网络权限、非本模块的已安装应用（按名称排序）。按需调用，不缓存。 */
+  private static JSONObject appList() throws Exception {
+    Context ctx = systemContext();
+    PackageManager pm = ctx.getPackageManager();
+    if (pm == null) throw new IllegalStateException("package manager unavailable");
+    List<ApplicationInfo> installed = pm.getInstalledApplications(0);
+    List<JSONObject> rows = new ArrayList<>();
+    for (ApplicationInfo ai : installed) {
+      if (ai == null || ai.packageName == null || "dualwifi.portal".equals(ai.packageName)) continue;
+      if (pm.checkPermission("android.permission.INTERNET", ai.packageName) != PackageManager.PERMISSION_GRANTED) continue;
+      String label;
+      try {
+        label = String.valueOf(pm.getApplicationLabel(ai));
+      } catch (Throwable t) {
+        label = ai.packageName;
+      }
+      rows.add(new JSONObject().put("package", ai.packageName).put("label", label).put("uid", ai.uid));
+    }
+    rows.sort((a, b) -> a.optString("label").compareToIgnoreCase(b.optString("label")));
+    JSONArray out = new JSONArray();
+    for (JSONObject r : rows) out.put(r);
+    return new JSONObject().put("ok", true).put("apps", out);
   }
 
   private static JSONObject portal(String side, String mode, Target expected) throws Exception {

@@ -147,6 +147,44 @@
           <p class="hint" id="portal-owner-hint" hidden></p>
           <p class="hint">系统窗口是 Android 自带的登录页；模块窗口是模块自带浏览器，会从密码保险箱里把账号预先填好，点一下即可登录。系统窗口保留，可随时切回。</p>
         </section>
+        <section class="card" id="relay-proxy-card">
+          <div class="card-title">本地代理出口</div>
+          <p class="card-desc">在 127.0.0.1 监听一个混合代理（SOCKS5 / HTTP），出站固定走扩展 WLAN；扩展 WLAN 未通过验证时自动停。</p>
+          <div class="relay-row">
+            <div class="relay-info">
+              <div class="relay-name">启用代理</div>
+              <div class="relay-sub" id="proxy-state">已关闭</div>
+            </div>
+            <button type="button" class="switch" id="proxy-toggle" role="switch" aria-checked="false" aria-label="启用本地代理" disabled>
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </div>
+          <div class="relay-port-row">
+            <label for="proxy-port">监听端口</label>
+            <div class="relay-port-edit">
+              <input id="proxy-port" type="number" inputmode="numeric" min="1024" max="65535" step="1" value="1080" autocomplete="off" disabled>
+              <button type="button" id="proxy-port-save" class="btn ghost sm" disabled>应用</button>
+            </div>
+          </div>
+          <p class="hint">把下载器、加速器或命令行工具的 SOCKS5 / HTTP 代理设为 127.0.0.1 加这个端口即可。只监听本机，无账号认证。</p>
+        </section>
+        <section class="card" id="relay-split-card">
+          <div class="card-title">按应用分流</div>
+          <p class="card-desc">把所选应用未自行绑定网络的连接从扩展 WLAN 出口走；关闭或扩展 WLAN 未验证时立即撤销。共享 uid 的应用会一起生效。</p>
+          <div class="relay-row">
+            <div class="relay-info">
+              <div class="relay-name">启用分流</div>
+              <div class="relay-sub" id="split-state">已关闭</div>
+            </div>
+            <button type="button" class="switch" id="split-toggle" role="switch" aria-checked="false" aria-label="启用按应用分流" disabled>
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </div>
+          <ul class="split-apps" id="split-apps"></ul>
+          <p class="hint" id="split-empty">还没有选择应用。</p>
+          <p class="inline-error" id="relay-error" role="status" hidden></p>
+          <button type="button" id="split-add" class="btn ghost sm" disabled>添加应用</button>
+        </section>
         <section class="card about">
           <div class="card-title">双频并联</div>
           <p class="card-desc">主 WLAN 保持不动，在互补频段上并行建立一条扩展链路。面板只调用本机模块接口，不访问门户网页，也不收集或重放登录凭据。</p>
@@ -185,6 +223,21 @@
         </div>
       </section>
     </div>
+  </div>
+  <!-- 应用选择：与密码 sheet 同一套底部弹层样式；只作选择，点选即保存 -->
+  <div id="app-layer" class="sheet-layer" hidden>
+    <div class="sheet-scrim" id="app-scrim"></div>
+    <section id="app-panel" class="sheet app-sheet" role="dialog" aria-modal="true" aria-labelledby="app-title" aria-describedby="app-desc">
+      <span class="sheet-grab" aria-hidden="true"></span>
+      <h2 id="app-title">选择应用</h2>
+      <p id="app-desc" class="subtitle">列出已授予网络权限的应用；点选即保存，再点一次移除。</p>
+      <input id="app-search" type="search" placeholder="搜索应用" autocomplete="off" spellcheck="false" aria-label="搜索应用">
+      <p id="app-list-error" class="inline-error" role="status" hidden></p>
+      <ul id="app-candidates" class="app-list"></ul>
+      <div class="dialog-actions">
+        <button type="button" id="close-apps" class="btn ghost">完成</button>
+      </div>
+    </section>
   </div>
   <noscript><p class="feedback">此面板需要 JavaScript，请从管理器打开。</p></noscript>
 </body>
