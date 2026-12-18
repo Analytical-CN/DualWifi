@@ -1687,3 +1687,45 @@ test('常态巡检不许变密，且每轮的文件读取要走缓存', () => {
     daemon.indexOf('private static void ensureTarget()'));
   assert.ok(!/readPrimary\(\)/.test(sample), 'sampleStatus 不得重复 readPrimary');
 });
+
+// ---------------------------------------------------------------------------
+// 归因不许撒谎：信号强就不能说"偏弱"，点选目标不在就不能拿别的网络顶替。
+// 2026-12-18 实况：preferences 点选 WHUT-WLAN（2.4G），本轮采样只有「沧澜龙的gtpro」-19dBm，
+// 状态却写「沧澜龙的gtpro」信号 -19dBm 偏弱（需 -70 以上）——名字不是用户选的，数字自相矛盾。
+// ---------------------------------------------------------------------------
+test('"信号偏弱"只在真的低于门槛时说，点选目标缺失必须另说', () => {
+  const note = daemon.slice(daemon.indexOf('private static String noCandidateNote('),
+    daemon.indexOf('private static final long HINT_AFTER_MS'));
+  // pick() 对 secondPref.ssid 是硬过滤，归因必须先看用户选的那条。
+  assert.match(note, /if \(!secondPref\.ssid\.isEmpty\(\)\)/, '点选过目标时先按目标归因');
+  assert.match(note, /r\.wantSeen/, '点选目标这轮在不在扫描里');
+  assert.match(note, /r\.wantRssi/, '点选目标信号的强度');
+  assert.match(daemon, /r\.wantSeen = true;/, 'bandReport 要记录目标 SSID 出现');
+  assert.match(daemon, /bandReport\(scan, wantBand, saved, secondPref\.bssid, secondPref\.ssid\)/,
+    '调用方要把目标 SSID 传进报告');
+  // 自动模式的"偏弱"必须带门槛判断，不让强信号套偏弱文案。
+  assert.match(note, /if \(r\.savedRssi < MIN_RSSI\)/, '偏弱必须先与门槛比较');
+  // 通知同理：强信号缺链不是信号问题，不该编理由提醒。
+  const hint = daemon.slice(daemon.indexOf('private static void maybeHintUsable'),
+    daemon.indexOf('private static Candidate pick('));
+  assert.match(hint, /r\.savedRssi != -127 && r\.savedRssi >= MIN_RSSI\) return;/, '强信号不许走偏弱通知');
+  // 旧写死文案必须删掉：它对"够强但没发单"同样撒谎。
+  assert.ok(!daemon.includes('所选接入点当前信号不足，已暂停重试'), '不得再写死"信号不足"');
+  assert.match(daemon, /autoMode \? note : pinnedNote/, '点选目标在扫描里时也要按实际信号给出原因');
+});
+
+test('已保存网络列表走短 TTL 缓存，偏好变化必须立刻失效', () => {
+  // 缺链空转时每 6 秒一轮 cycle，每轮都 fork `cmd wifi list-networks`；这份数据只在
+  // 用户保存/忘记/点选时变，30 秒 TTL 把空转时的 fork 砍掉大半。
+  const fn = daemon.slice(daemon.indexOf('private static Saved readSavedNetworks()'),
+    daemon.indexOf('private static Map<String, Scan> readScanResults()'));
+  assert.match(fn, /savedCache != null && now - savedCacheAt < SAVED_TTL_MS/, '命中缓存必须直接返回');
+  assert.match(fn, /savedCache = out;/, '读完要回填缓存');
+  const ttl = Number((daemon.match(/SAVED_TTL_MS = (\d+)L/) || [])[1]);
+  assert.ok(ttl > 0 && ttl <= 60000, `TTL 应在 1~60 秒（现 ${ttl}）`);
+  // 偏好变了 = WebUiCli 刚动过保存配置，缓存必须立刻作废，不能等 TTL。
+  const changed = daemon.slice(daemon.indexOf('if (changed) {'), daemon.indexOf('if (secondary.get() != null) { sampleStatus(); return; }'));
+  assert.ok(changed.includes('invalidateSavedCache();'), '偏好变化必须清缓存');
+  assert.ok(changed.indexOf('invalidateSavedCache();') < changed.indexOf('releaseCurrent();'),
+    '清缓存要在释放旧链路之前，同一轮选网就能看到新配置');
+});

@@ -420,6 +420,8 @@ public final class DualWifiDaemon {
   private static void cycle(boolean changed) {
     readPrimary();
     if (changed) {
+      // 偏好变了说明 WebUiCli 刚动过已保存配置（输密码/点选），已保存列表的缓存立刻作废。
+      invalidateSavedCache();
       // 只有用户换了目标（SSID/频段/接入点）才释放旧链路。
       // 这里不再把模式降到 0：释放回调后已无申请单，降模式纯属多余，
       // 反而会让系统在 0↔1 之间反复重启并发能力，请求必然赶不上就绪。
@@ -658,9 +660,14 @@ public final class DualWifiDaemon {
           : "最近一分钟内 " + bandName(wantBand) + " 频段上没有 " + want + " 的信号");
       // "这一轮有什么、目标最后一次扫到是多久前"只算一次，扫描与没候选两条路径共用同一句，
       // 让用户看到具体原因，而不是含糊的"正在扫描"。
-      BandReport rep = bandReport(scan, wantBand, saved, secondPref.bssid);
+      BandReport rep = bandReport(scan, wantBand, saved, secondPref.bssid, secondPref.ssid);
       boolean autoMode = secondPref.bssid.isEmpty() || !rep.pinnedSeen;
       String note = noCandidateNote(rep, wantBand, newestSavedAgeMs(scan, wantBand, saved));
+      // 点选的那台接入点还在扫描里、却没选出候选：只有信号低于放宽门限才算"信号不足"，
+      // 其它情形（同 SSID 被主网占着、正在冷却）不扣这顶帽子。
+      String pinnedNote = rep.wantRssi != -127 && rep.wantRssi < MIN_RSSI - 10
+          ? "所选接入点信号 " + rep.wantRssi + "dBm 低于下限（" + (MIN_RSSI - 10) + "），靠近路由器再试"
+          : "所选接入点这一轮没能发单，稍后自动重试";
       // 扫描节流：双接口同时在线时全信道扫描抢不到射频、必被驱动掐断，扫得越勤
       // 越容易让主网连接跟着抖。只扫目标频段，绝不用全信道 start-scan：后者会扫出主网
       // 所在频段上更强的已保存网络，系统普通选网会借机把主网换走。
@@ -680,7 +687,7 @@ public final class DualWifiDaemon {
       }
       // 只有"用户点的那条还在扫描结果里"才算他明确在等它。扫不到了还继续说"信号不足"，
       // 用户就永远不知道旁边还有能用的——退回自动口径，把"附近有什么"说出来。
-      writeStatus("NO_CANDIDATE", "", 0, autoMode ? note : "所选接入点当前信号不足，已暂停重试");
+      writeStatus("NO_CANDIDATE", "", 0, autoMode ? note : pinnedNote);
       if (autoMode) maybeHintUsable(rep, wantBand);
       // 刚扫过还没结果/采样没扫到：短间隔回来再看，别干等常规 tick。
       // （若已过了补扫阈值，上面会走补扫分支；这里只负责短间隔复查。）
@@ -1467,17 +1474,27 @@ public final class DualWifiDaemon {
     // 用户点选的那条接入点这一轮还在不在扫描结果里。决定"信号不足"和"附近还有别的"
     // 该说哪一句：点的那条还在 → 用户知道自己在等什么；已经扫不到 → 他等的那个没了。
     boolean pinnedSeen;
+    // 用户点选的目标 SSID（没点选为空）在本轮目标频段里的出现情况。
+    // pick() 只认这个 SSID，归因也必须先看它——不能拿"已保存里最强的一条"去说信号偏弱。
+    String wantSsid = "";
+    boolean wantSeen;
+    int wantRssi = -127;
   }
 
   private static BandReport bandReport(Map<String, Scan> scan, int band, Saved saved,
-      String pinnedBssid) {
+      String pinnedBssid, String wantSsid) {
     BandReport r = new BandReport();
+    r.wantSsid = wantSsid == null ? "" : wantSsid;
     // 同 SSID 可能有多个 BSSID，按 SSID 归并取最强，否则一条网络会被数成好几条。
     Map<String, Integer> best = new HashMap<String, Integer>();
     for (Map.Entry<String, Scan> e : scan.entrySet()) {
       Scan s = e.getValue();
       if (s.band != band || s.ssid == null || s.ssid.isEmpty()) continue;
       if (!pinnedBssid.isEmpty() && pinnedBssid.equalsIgnoreCase(s.bssid)) r.pinnedSeen = true;
+      if (!r.wantSsid.isEmpty() && r.wantSsid.equals(s.ssid)) {
+        r.wantSeen = true;
+        if (s.rssi > r.wantRssi) r.wantRssi = s.rssi;
+      }
       Integer old = best.get(s.ssid);
       if (old == null || s.rssi > old.intValue()) best.put(s.ssid, Integer.valueOf(s.rssi));
     }
@@ -1516,6 +1533,21 @@ public final class DualWifiDaemon {
   private static String noCandidateNote(BandReport r, int band, long newestAgeMs) {
     String b = bandName(band);
     if (r.total == 0) return b + " 这一频段暂时没扫到网络，正在自动重试";
+    // 用户点选过目标：pick() 只认这个 SSID，别的网络再强也不是候选。归因必须先说他选的那个。
+    // 2026-12-18 实测反例：点选 WHUT-WLAN（本轮采样没扫到），状态却写
+    // 「沧澜龙的gtpro」-19dBm 偏弱（需 -70 以上）——名字不是他选的，数字还自相矛盾。
+    if (!secondPref.ssid.isEmpty()) {
+      if (!r.wantSeen) {
+        return "你选中的「" + secondPref.ssid + "」这一轮没扫到，正在重扫；"
+            + "也可以点列表里的其他网络改选";
+      }
+      if (r.wantRssi < MIN_RSSI - 10) {
+        return "「" + secondPref.ssid + "」信号 " + r.wantRssi + "dBm，低于下限 "
+            + (MIN_RSSI - 10) + "，靠近路由器再试";
+      }
+      // 扫到了、信号也够却仍没候选：只剩主网占用同频或接入点在冷却这类原因，这一层不编。
+      return "「" + secondPref.ssid + "」信号 " + r.wantRssi + "dBm 已达标，暂时还不能发单，稍后自动重试";
+    }
     // "有记录"和"此刻扫得到"是两件事：缓存能留几分钟，里面躺着早就不在的接入点。
     // 拿它说"信号偏弱"会让用户去挪位置，而真正原因是这轮扫描没把它带回来。
     if (newestAgeMs >= 0 && newestAgeMs > SCAN_TTL_PICK_MS) {
@@ -1524,8 +1556,13 @@ public final class DualWifiDaemon {
           + " 秒前，这轮扫描没带回它，正在重扫";
     }
     if (r.savedRssi != -127) {
-      return "「" + r.savedSsid + "」信号 " + r.savedRssi + "dBm 偏弱（需 "
-          + MIN_RSSI + " 以上），靠近路由器或在下方点选它";
+      // 只有真的低于门槛才叫"偏弱"。够强还选不出来是别的原因（例如同 SSID 正被主网占着），
+      // 照旧说"偏弱"会让用户白跑一趟去挪位置。
+      if (r.savedRssi < MIN_RSSI) {
+        return "「" + r.savedSsid + "」信号 " + r.savedRssi + "dBm 偏弱（需 "
+            + MIN_RSSI + " 以上），靠近路由器或在下方点选它";
+      }
+      return "「" + r.savedSsid + "」信号 " + r.savedRssi + "dBm 已达标，但这一轮没能发单，稍后自动重试";
     }
     return "扫到「" + r.bestSsid + "」(" + r.bestRssi + "dBm)，但它不在已保存列表里——在下方点它可手动连接";
   }
@@ -1548,6 +1585,8 @@ public final class DualWifiDaemon {
     if (noCandidateSince == 0) noCandidateSince = now;
     if (r.total == 0) return;
     if (now - noCandidateSince < HINT_AFTER_MS) return;
+    // 已保存的网络信号够强却仍没连上，说明缺链的原因不是信号——发"信号偏弱"是编原因。
+    if (r.savedRssi != -127 && r.savedRssi >= MIN_RSSI) return;
     String key = r.savedRssi != -127 ? r.savedSsid : r.bestSsid;
     Long last = hintedAt.get(key);
     if (last != null && now - last.longValue() < HINT_COOLDOWN_MS) return;
@@ -1718,12 +1757,27 @@ public final class DualWifiDaemon {
 
   // ---- 系统数据读取（只读命令，不改任何配置）----
 
+  /** cmd wifi list-networks 输出的行格式：`序号  SSID  安全类型`（SSID 可含空格）。 */
+  private static final java.util.regex.Pattern SAVED_LINE =
+      java.util.regex.Pattern.compile("^\\s*\\d+[ \t]+(.+?)[ \t]+(\\S+)\\s*$");
+
+  /** 已保存网络列表的缓存：这份数据只在用户保存/忘记/点选网络时变，缺链空转时却
+   *  每 6 秒 fork 一次 `cmd wifi list-networks`。缓存 30 秒，不新鲜最多 30 秒；
+   *  偏好变了（WebUiCli 刚 add/update 过配置）立刻失效，不等 TTL。 */
+  private static final long SAVED_TTL_MS = 30000L;
+  private static Saved savedCache = null;
+  private static long savedCacheAt = 0L;
+
+  private static void invalidateSavedCache() { savedCache = null; }
+
   /** cmd wifi list-networks：每行 "序号  SSID  安全类型"；安全类型用来判断是否需要网页门户。 */
   private static Saved readSavedNetworks() {
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (savedCache != null && now - savedCacheAt < SAVED_TTL_MS) return savedCache;
     Saved out = new Saved();
     String raw = runCmd("cmd wifi list-networks");
     for (String line : raw.split("\n")) {
-      java.util.regex.Matcher m = java.util.regex.Pattern.compile("^\\s*\\d+[ \t]+(.+?)[ \t]+(\\S+)\\s*$").matcher(line);
+      java.util.regex.Matcher m = SAVED_LINE.matcher(line);
       if (!m.matches()) continue;
       String ssid = m.group(1);
       String sec = m.group(2).toLowerCase(java.util.Locale.ROOT);
@@ -1731,6 +1785,8 @@ public final class DualWifiDaemon {
       // open/owe = 可能有门户；wpa2/wpa3/sae/psk = 无需网页门户
       if (sec.startsWith("wpa") || sec.contains("sae") || sec.contains("psk")) out.noPortal.add(ssid);
     }
+    savedCache = out;
+    savedCacheAt = now;
     return out;
   }
 
