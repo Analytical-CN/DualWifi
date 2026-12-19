@@ -99,10 +99,10 @@
   let busy = false;
   let ready = false;
   let ownerBusy = false;
-  const tabs = ['link', 'diag', 'settings'];
-  const panelOf = { link: 'panel-link', diag: 'panel-diag', settings: 'panel-settings' };
+  const tabs = ['link', 'diag', 'features', 'settings'];
+  const panelOf = { link: 'panel-link', diag: 'panel-diag', features: 'panel-features', settings: 'panel-settings' };
   // 显式持有标签/分段按钮引用：元素 id 都在页面里，脚本每个可交互控件都有引用。
-  const tabEls = { link: $('tab-link'), diag: $('tab-diag'), settings: $('tab-settings') };
+  const tabEls = { link: $('tab-link'), diag: $('tab-diag'), features: $('tab-features'), settings: $('tab-settings') };
   const ownerButtons = { system: $('portal-owner-system'), module: $('portal-owner-module') };
   let currentTab = 'link';
   const bands = ['1', '2'];
@@ -219,9 +219,14 @@
         if (!args.length) return command + ' start';
         break;
       // fresh 才真的去扫，不带就走模块侧的缓存文件。
+      // scan-start 只触发系统扫描（立刻返回），scan-read 只读当前缓存：
+      // 拆成两条短命令，扫描等待期间面板命令通道不会被堵住。
       case 'scan':
         if (!args.length) return command + ' scan';
         if (args.length === 1 && args[0] === 'fresh') return command + ' scan fresh';
+        break;
+      case 'scan-start': case 'scan-read':
+        if (!args.length) return command + ' ' + action;
         break;
       // 门户登录窗口归属。module / system 两值都必须在白名单内放行，
       // 否则面板先拒绝，用户会误以为是系统拒绝了他。
@@ -378,7 +383,7 @@
   async function request(action, args = [], timeout) {
     const cmd = buildCommand(action, args);
     let reply, data;
-    const readable = action === 'status' || action === 'boot';
+    const readable = action === 'status' || action === 'boot' || action === 'scan' || action === 'scan-read';
     if (!bridgeStyle && readable) {
       [reply, data] = await probeBridge(cmd);
     } else {
@@ -460,7 +465,7 @@
     currentTab = name;
     $('tabs').dataset.tab = name;
     // 已经选过分流应用时，顺手补一次应用名称（有 5 分钟缓存；不选应用的用户零开销）。
-    if (name === 'settings' && (relayApplications().length || captureApplications().length)) ensureAppCatalog().catch(() => {});
+    if ((name === 'features' || name === 'settings') && (relayApplications().length || captureApplications().length)) ensureAppCatalog().catch(() => {});
     for (const item of tabs) {
       const on = item === name;
       tabEls[item].setAttribute('aria-selected', on ? 'true' : 'false');
@@ -827,7 +832,7 @@
     if (relayRefreshTimer) return;
     relayRefreshTimer = setTimeout(() => {
       relayRefreshTimer = 0;
-      if (busy || document.visibilityState !== 'visible' || currentTab !== 'settings') return;
+      if (busy || document.visibilityState !== 'visible' || currentTab !== 'features') return;
       request('status', [], 5000).then((data) => {
         try { renderStatus(data); render(); } catch (_) {}
       }, () => {});
@@ -1571,23 +1576,43 @@
     return connect(pending.net, pending.button, true);
   }
 
-  /** 读一轮扫描结果。fresh=false 走模块侧缓存，true 才真扫。
+  /** 真扫描等待：系统回填通常 1~3 秒，这里只等一次固定时长且不发任何 exec，
+   *  推导/连接/设置等命令都能在这段时间里照常执行——面板与扫描真正并行。 */
+  const SCAN_SETTLE_MS = 2600;
+  let scanSeq = 0;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** 读一轮扫描结果。fresh=false 走模块侧缓存；true 先发 scan-start 触发系统扫描（立刻返回），
+   *  等系统回填后再发 scan-read 读缓存——两条都是短命令，不堵通道。
    *  状态不在这里读：调用方刚读过就别再读一遍——一次 exec 就是一次 root shell。 */
   async function refreshScan(fresh) {
+    const seq = ++scanSeq;
     scanning = true;
     render();
     try {
-      readScan(await request('scan', fresh ? ['fresh'] : []));
+      if (fresh) {
+        await request('scan-start', [], 5000);
+        if (seq !== scanSeq) return;
+        await sleep(SCAN_SETTLE_MS);
+        if (seq !== scanSeq) return;
+        readScan(await request('scan-read', [], 8000));
+        // 目标频段还没结果：再给系统一次回填时间，只补读一次，不把扫描拖长。
+        if (seq === scanSeq && !rows.some((row) => row.band === extensionBand())) {
+          await sleep(1200);
+          if (seq === scanSeq) readScan(await request('scan-read', [], 8000));
+        }
+      } else {
+        readScan(await request('scan', []));
+      }
+      if (seq !== scanSeq) return;
       ready = true;
       scanFailed = false;
       rememberSnapshot();
     } catch (error) {
       // 记下"读失败过"：否则空态会一直说"正在读取附近网络"。
-      scanFailed = true;
+      if (seq === scanSeq) scanFailed = true;
       throw error;
     } finally {
-      scanning = false;
-      render();
+      if (seq === scanSeq) { scanning = false; render(); }
     }
   }
 
@@ -1600,13 +1625,21 @@
         : '这一频段暂时没扫到网络，请确认 Wi-Fi 已开启后重试。';
   };
 
-  const scan = () => operate('正在扫描附近 Wi-Fi…', async () => {
-    // 点「刷新」才真的去扫。状态顺手更新一次——用户点刷新时页面可能已经放了很久。
-    try { renderStatus(await request('status', [], 5000)); } catch (_) {}
-    await refreshScan(true);
-    feedback(scanResult());
-    toast('扫描结果已刷新');
-  });
+  // 手动刷新同样不占用 busy：扫描等待期间用户还能切页签、开开关、连网络。
+  const scan = async () => {
+    if (busy || !hasBridge || !ready || scanning) return;
+    feedback('正在扫描附近 Wi-Fi…');
+    try {
+      // 点「刷新」才真的去扫。状态顺手更新一次——用户点刷新时页面可能已经放了很久。
+      try { renderStatus(await request('status', [], 5000)); } catch (_) {}
+      render();
+      await refreshScan(true);
+      feedback(scanResult());
+      toast('扫描结果已刷新');
+    } catch (error) {
+      feedback(error && error.message ? error.message : '扫描失败，请稍后重试。', true);
+    }
+  };
 
   /** 开屏扫描缓存已由 boot 那一条命令带回（和状态同一次 exec）；这里只判新鲜度：
    *  太旧或目标频段里没货，才在后台补一次真扫描。不再额外发一条读缓存命令。 */

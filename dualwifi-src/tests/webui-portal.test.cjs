@@ -1354,8 +1354,10 @@ test('面板列表按行签名增量复用：只重建变化行，密码 sheet �
   assert.match(page, /id="password-layer"[\s\S]{0,360}aria-modal="true"/, '密码层是模态对话框');
   assert.match(page, /id="tab-settings" role="tab" aria-selected="false" aria-controls="panel-settings"/,
     '设置是底部标签页，需 aria-controls 指向设置面板');
-  assert.match(css, /\.tabbar-inner\[data-tab="settings"\] \.tab-ind \{ transform: translateX\(200%\); \}/,
-    '标签指示器随设置页滑到第三格');
+  assert.match(css, /\.tabbar-inner\[data-tab="features"\] \.tab-ind \{ transform: translateX\(200%\); \}/,
+    '标签指示器随功能页滑到第三格');
+  assert.match(css, /\.tabbar-inner\[data-tab="settings"\] \.tab-ind \{ transform: translateX\(300%\); \}/,
+    '标签指示器随设置页滑到第四格');
   assert.match(page, /name="theme-color" content="#F4F5F7" media="\(prefers-color-scheme: light\)"/,
     '浅色主题色要交给系统，减少启动时的色闪');
   assert.match(page, /name="theme-color" content="#0B0B0D" media="\(prefers-color-scheme: dark\)"/,
@@ -1954,9 +1956,10 @@ test('开屏不等系统扫描：缓存先上屏，过期/无缓存后台补扫'
   const load = app.slice(app.indexOf('function loadScan()'), app.indexOf('function showUnavailable'));
   assert.match(load, /refreshScan\(true\)\.then\(/, 'loadScan 的 fresh 要在后台补');
   assert.ok(!load.includes('await refreshScan(true)'), 'loadScan 不得再 await 真扫描');
-  // 用户主动点「刷新」仍要等新结果
-  const scanFn = app.slice(app.indexOf('const scan = () => operate('), app.indexOf('function loadScan'));
+  // 用户主动点「刷新」仍要等新结果（但不占用 busy，扫描期间仍可操作其它控件）
+  const scanFn = app.slice(app.indexOf('const scan = async () =>'), app.indexOf('function loadScan'));
   assert.match(scanFn, /await refreshScan\(true\)/, '手动刷新必须等新扫描');
+  assert.ok(!scanFn.includes('operate('), '手动刷新不占用 busy，等待期间控件照常可用');
 });
 
 
@@ -1999,7 +2002,7 @@ test('开屏一条 boot 命令同时取回状态与扫描缓存（合并 status 
   assert.ok(!/\$\(cat /.test(bootFast), 'boot 同样只用内建 read，不许命令替换 fork');
   assert.ok(bootFast.indexOf('"scan":%s') > bootFast.indexOf('scan.json'), '先读缓存再拼 JSON');
   assert.match(app, /case 'boot':\s*\n\s*if \(!args\.length\) return command \+ ' boot';/);
-  assert.match(app, /const readable = action === 'status' \|\| action === 'boot';/);
+  assert.match(app, /const readable = action === 'status' \|\| action === 'boot' \|\| action === 'scan' \|\| action === 'scan-read';/);
   assert.match(app, /if \(!bridgeStyle && readable\)/);
   const boot = app.slice(app.indexOf('async function boot()'), app.indexOf("$('scan').addEventListener"));
   assert.ok(!boot.includes("request('scan'"), '开屏不许再单独请求 scan');
@@ -2063,7 +2066,8 @@ test('webui 重写视觉基线：品牌标、版本胶囊、渐变主卡、主�
   assert.match(css, /\.feedback:empty \{ display: none; \}/, '空反馈不占灰条');
   assert.match(css, /body\[data-loading="1"\] \.loading-bar::after \{/, '加载流光条在扩展 WLAN 标题下');
   assert.match(css, /\.tabbar-inner\[data-tab="diag"\] \.tab-ind \{ transform: translateX\(100%\); \}/, '标签滑块第二格');
-  assert.match(css, /\.tabbar-inner\[data-tab="settings"\] \.tab-ind \{ transform: translateX\(200%\); \}/, '标签滑块第三格');
+  assert.match(css, /\.tabbar-inner\[data-tab="features"\] \.tab-ind \{ transform: translateX\(200%\); \}/, '标签滑块第三格');
+  assert.match(css, /\.tabbar-inner\[data-tab="settings"\] \.tab-ind \{ transform: translateX\(300%\); \}/, '标签滑块第四格');
   assert.match(css, /\.seg\[data-owner="module"\] \.seg-ind \{ transform: translateX\(100%\); \}/, '分段滑块');
   assert.match(css, /\.sheet \{[\s\S]{0,320}animation: sheet-up var\(--dur-sheet\) var\(--ease-emphasized\) both;/, '密码底部 sheet');
   assert.match(css, /#toast\.show \{ opacity: 1; transform: translate\(-50%, 0\); \}/);
@@ -2107,12 +2111,14 @@ test('重写后的交互组件：底部标签、诊断四段、设置分段、�
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
   const page = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
 
-  // 底部标签：三个 tab 各指一个面板；首屏连接页可见，其余 hidden
-  for (const [id, panel] of [['tab-link', 'panel-link'], ['tab-diag', 'panel-diag'], ['tab-settings', 'panel-settings']]) {
+  // 底部标签：四个 tab 各指一个面板；首屏连接页可见，其余 hidden
+  for (const [id, panel] of [['tab-link', 'panel-link'], ['tab-diag', 'panel-diag'],
+    ['tab-features', 'panel-features'], ['tab-settings', 'panel-settings']]) {
     assert.match(page, new RegExp('id="' + id + '"[^>]*role="tab"[^>]*aria-controls="' + panel + '"'));
   }
   assert.match(page, /role="tablist"/);
   assert.match(page, /id="panel-diag"[^>]*hidden/);
+  assert.match(page, /id="panel-features"[^>]*hidden/);
   assert.match(page, /id="panel-settings"[^>]*hidden/);
   assert.ok(!/id="panel-link"[^>]*hidden/.test(page), '首屏是连接页，不隐藏');
   assert.match(js, /function switchTab\(name\)/);
@@ -2178,11 +2184,11 @@ test('副链转发命令在面板白名单内且参数先校验', () => {
   assert.match(app, /request\(adding \? 'relay-add' : 'relay-remove', \[pkg\]\)/);
 });
 
-test('本地代理与按应用分流收在设置页，控件与应用选择 sheet 齐全', () => {
-  const settings = html.slice(html.indexOf('id="panel-settings"'), html.indexOf('</main>'));
+test('本地代理与按应用分流收在功能页，控件与应用选择 sheet 齐全', () => {
+  const features = html.slice(html.indexOf('id="panel-features"'), html.indexOf('id="panel-settings"'));
   for (const id of ['proxy-toggle', 'proxy-state', 'proxy-port', 'proxy-port-save',
     'split-toggle', 'split-state', 'split-apps', 'split-empty', 'split-add', 'relay-error']) {
-    assert.ok(settings.includes('id="' + id + '"'), id + ' 应当位于设置面板内');
+    assert.ok(features.includes('id="' + id + '"'), id + ' 应当位于功能面板内');
   }
   for (const id of ['app-layer', 'app-scrim', 'app-search', 'app-candidates', 'app-list-error', 'close-apps']) {
     assert.ok(html.includes('id="' + id + '"'), id + ' 必须在页面里');
@@ -2514,8 +2520,7 @@ test('v1.35 视觉升级：卡片/标签图标、主卡装饰、渐变主按钮�
   const html = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
   const cards = (html.match(/class="card-ico"/g) || []).length;
   assert.ok(cards >= 5, '设置页卡片应有统一图标');
-  assert.equal((html.match(/class="tab-ico"/g) || []).length, 3, '三个底部标签各有一个图标');
-  assert.equal((html.match(/class="tab-ico"/g) || []).length, 3);
+  assert.equal((html.match(/class="tab-ico"/g) || []).length, 4, '四个底部标签各有一个图标');
   assert.match(css, /--card-glow: rgba\(255, 255, 255, \.58\);/);
   assert.match(css, /--card-grad: linear-gradient\(180deg, rgba\(255, 255, 255, \.5\) 0%, rgba\(255, 255, 255, 0\) 46%\);/);
   assert.match(css, /--accent-grad: linear-gradient\(135deg, #2D74FF 0%, #0D51FF 55%, #0A45E0 100%\);/);
@@ -2669,4 +2674,57 @@ test('v1.41 主网被系统换到与副链同频段时主动让位，下一拍�
   assert.match(cycle.slice(hit, hit + 500), /scheduleCycle\(300\)/);
   assert.ok(rel < cycle.indexOf('if (secondary.get() != null) { sampleStatus(); return; }'),
     '撞频处理必须在「有副链就只采样」之前');
+});
+
+
+// ---- v1.42 扫描与面板真正并行 + 功能页 ----
+
+test('v1.42 开屏扫描不堵面板：scan-start/scan-read 拆成两条短命令，等待在页面侧 sleep', () => {
+  assert.match(cli, /case "scan-start": return scanStart\(\);/);
+  assert.match(cli, /case "scan-read": return scanRead\(\);/);
+  const start = cli.slice(cli.indexOf('private static JSONObject scanStart()'), cli.indexOf('private static JSONObject scanRead()'));
+  assert.match(start, /run\("cmd", "wifi", "start-scan"\)/, 'scan-start 只触发扫描');
+  assert.ok(!start.includes('SCAN_WAIT_MS') && !start.includes('Thread.sleep'), 'scan-start 不许等待回填');
+  const read = cli.slice(cli.indexOf('private static JSONObject scanRead()'), cli.indexOf('private static JSONObject scan()'));
+  assert.ok(!read.includes('start-scan') && !read.includes('Thread.sleep'), 'scan-read 只读当前缓存不等待');
+  assert.match(read, /writeCache\(SCAN, out\)/);
+  assert.match(read, /scanNetworks\(\)/);
+  // 前端两条新命令进白名单，scan-read 归为可重试只读命令
+  assert.match(app, /case 'scan-start': case 'scan-read':/);
+  assert.match(app, /action === 'scan-read'/);
+  const rs = app.slice(app.indexOf('async function refreshScan('), app.indexOf('const scanResult ='));
+  assert.match(rs, /request\('scan-start', \[\], 5000\)/, '先触发扫描，短命令');
+  assert.match(rs, /await sleep\(SCAN_SETTLE_MS\)/, '等待放在页面侧，不占命令通道');
+  assert.match(rs, /request\('scan-read', \[\], 8000\)/, '再读缓存，短命令');
+  assert.ok(!rs.includes("'fresh'"), '新流程不再发会阻塞 6 秒的 scan fresh');
+  assert.match(app, /const SCAN_SETTLE_MS = 2600;/);
+  // 扫描期间只有「刷新」自己禁用，其它控件不因 scanning 被锁
+  const ctl = app.slice(app.indexOf('function controls()'), app.indexOf('async function operate('));
+  assert.match(ctl, /\$\('scan'\)\.disabled = busy \|\| !ready \|\| scanning/);
+  assert.ok(!/\$\('fallback-toggle'\).*scanning/.test(ctl));
+  assert.match(ctl, /el\.disabled = busy \|\| !ready;/);
+});
+
+test('v1.42 功能页独立于设置页：本地代理 / 按应用分流 / 多路径隧道挪到诊断与设置之间', () => {
+  const order = ['tab-link', 'tab-diag', 'tab-features', 'tab-settings'].map((id) => html.indexOf('id="' + id + '"'));
+  assert.ok(order.every((n) => n > 0) && order.every((n, i) => i === 0 || n > order[i - 1]),
+    '标签顺序：连接 → 诊断 → 功能 → 设置');
+  const features = html.slice(html.indexOf('id="panel-features"'), html.indexOf('id="panel-settings"'));
+  for (const id of ['relay-proxy-card', 'relay-split-card', 'tunnel-card']) {
+    assert.ok(features.includes('id="' + id + '"'), id + ' 应在功能页');
+  }
+  const settings = html.slice(html.indexOf('id="panel-settings"'), html.indexOf('</main>'));
+  for (const id of ['portal-owner-seg', 'fallback-card', 'about-card']) {
+    assert.ok(settings.includes('id="' + id + '"'), id + ' 应留在设置页');
+  }
+  for (const id of ['relay-proxy-card', 'relay-split-card', 'tunnel-card']) {
+    assert.ok(!settings.includes('id="' + id + '"'), id + ' 不应留在设置页');
+  }
+  assert.match(app, /const tabs = \['link', 'diag', 'features', 'settings'\];/);
+  assert.match(app, /features: 'panel-features', settings: 'panel-settings'/);
+  assert.match(app, /\$\('tab-features'\)/);
+  assert.match(app, /currentTab !== 'features'/);
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  assert.match(css, /grid-template-columns: repeat\(4, 1fr\)/);
+  assert.match(css, /width: calc\(100% \/ 4\)/);
 });

@@ -94,6 +94,8 @@ public final class WebUiCli {
       case "status": case "status-deep": return status();
       case "diagnose": return diagnose();
       case "scan": return scan();
+      case "scan-start": return scanStart();
+      case "scan-read": return scanRead();
       case "connect": return connect(stdin);
       case "apply": return apply(stdin);
       default: throw new IllegalArgumentException("unknown action");
@@ -449,11 +451,38 @@ public final class WebUiCli {
   /** 第几轮之后才放宽到"同 SSID 兄弟接入点"：按时间换算（≈1.4 秒），别按轮数照抄旧值。 */
   private static final int RESCAN_SIBLING_FROM = 7;
 
-  private static JSONObject scan() throws Exception {
+  private static boolean scanRequestActive() throws Exception {
     JSONObject stat = daemonRunning() ? readJson(STATUS) : null;
     // phase 是契约字段名；state 只在 v1.12 的旧快照里才有，一并认。
-    boolean requestActive = stat != null
+    return stat != null
         && "REQUESTING".equals(stat.optString("phase", stat.optString("state", "")));
+  }
+
+  /** 只触发系统扫描、不等结果：面板调用后立刻返回，用户可以继续操作面板；
+   *  过一两秒再发 scan-read 取当前缓存。这样一次面板命令只占几十毫秒，
+   *  不会把命令通道（以及排在后面的连接/开关命令）堵住 6 秒。 */
+  private static JSONObject scanStart() throws Exception {
+    boolean requestActive = scanRequestActive();
+    if (!requestActive) run("cmd", "wifi", "start-scan");
+    return new JSONObject().put("ok", true).put("started", !requestActive);
+  }
+
+  /** 只读系统当前扫描缓存并落盘，不触发扫描也不等待回填。 */
+  private static JSONObject scanRead() throws Exception {
+    boolean requestActive = scanRequestActive();
+    JSONObject out = new JSONObject().put("ok", true).put("networks", scanNetworks())
+        .put("note", requestActive
+            ? "Connection is pending; showing the current Android scan cache without interrupting it"
+            : "Showing Android scan cache; results may not yet reflect the requested scan")
+        .put("ts", System.currentTimeMillis());
+    writeCache(SCAN, out);
+    return out;
+  }
+
+  /** 旧版一次性扫描：触发 + 等待回填（最长 SCAN_WAIT_MS）。保留给旧面板与命令行兼容，
+   *  新版面板走 scan-start / scan-read 两段，避免长命令阻塞。 */
+  private static JSONObject scan() throws Exception {
+    boolean requestActive = scanRequestActive();
     if (!requestActive) {
       // 息屏或唤醒时扫描缓存会被清空，回填较慢；等待不足会出现"已连接"与"无附近网络"并存的矛盾。
       WifiManager wifi = wifi();
