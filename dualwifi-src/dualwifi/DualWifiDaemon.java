@@ -153,6 +153,9 @@ public final class DualWifiDaemon {
   private static String primaryLockSsid = "", primaryLockBssid = "";
   private static int primaryLockBand = 0;
   private static long lastLockEnforceAt = 0, lastLockNoteAt = 0;
+  /** 上次同步给门户 APK 的静默开关值（null=还没同步过）。 */
+  private static String portalSilentSynced = null;
+  private static long lastPortalSilentTryAt = 0;
   /** 接管模式配合的框架开关：已连接时关闭「关联网络选择」，系统不会因扫描到别的网络而换主网。
    *  只在内存里生效，重启/Wi-Fi 开关可能复位，所以接管期间定期补设；退出时恢复为默认。 */
   private static boolean assocSelectionOff = false;
@@ -2121,6 +2124,50 @@ public final class DualWifiDaemon {
     catch (ReflectiveOperationException | SecurityException e) { return null; }
   }
 
+  /** 把 config.sh 的 DUALWIFI_SILENT_PORTAL 同步给门户 APK 的私有标记文件：
+   *  系统自己发 CAPTIVE_PORTAL 拉起门户时没有 extra，Activity 只能读这个值决定是否静默。
+   *  不走广播同步——root 发出的广播冷启动应用会被联想 ZuiAutoRunManager 拦掉
+   *  （"isAllowStart not allow start callingPackage = null"），实测收不到；
+   *  直接写 /data/data/dualwifi.portal/files/portal-silent（内容 "1"/"0"），
+   *  临时文件写完 chown 成应用 uid 再原子改名，只读文件判断门户装载状态，
+   *  不依赖 PackageManager 的包可见性。只在值变化或文件缺失时写一次。 */
+  private static void syncPortalSilentConfig() {
+    String value = "1".equals(readConf("DUALWIFI_SILENT_PORTAL", "1")) ? "1" : "0";
+    if (value.equals(portalSilentSynced)) return;
+    java.io.File dir = new java.io.File("/data/data/dualwifi.portal/files");
+    if (!dir.isDirectory()) return;   // 门户 APK 还没装好，装好后的下一轮再同步
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastPortalSilentTryAt < 30000L) return;
+    lastPortalSilentTryAt = now;
+    java.io.File tmp = new java.io.File(dir, "portal-silent.tmp");
+    java.io.File target = new java.io.File(dir, "portal-silent");
+    try {
+      java.io.FileOutputStream out = new java.io.FileOutputStream(tmp);
+      try {
+        out.write(value.getBytes("UTF-8"));
+        out.getFD().sync();
+      } finally { out.close(); }
+      String uid = runArgs("/system/bin/stat", "-c", "%u", dir.getAbsolutePath()).trim();
+      if (!uid.matches("[0-9]+")) {
+        tmp.delete();
+        log("portal silent config: owner uid unknown, retry later");
+        return;
+      }
+      runArgs("/system/bin/chown", uid + ":" + uid, tmp.getAbsolutePath());
+      runArgs("/system/bin/chmod", "644", tmp.getAbsolutePath());
+      if (!tmp.renameTo(target)) {
+        tmp.delete();
+        log("portal silent config: rename failed");
+        return;
+      }
+      portalSilentSynced = value;
+      lastPortalSilentTryAt = 0;   // 成功即清零：改配置下一次巡检立刻生效，30 秒节流只用于失败重试
+      log("portal silent config → " + value + " (file)");
+    } catch (Throwable t) {
+      log("portal silent config failed: " + t.getClass().getSimpleName());
+    }
+  }
+
   /** 框架级配合：接管期间把「已连接时的网络选择」关掉（AOSP 的 associated network selection）。
    *  作用：已连上主网时，即使扫到更强的其它 Wi-Fi 或同 SSID 的另一频段，系统也不主动换网；
    *  不影响已连接网络的正常收发，也不改动任何已保存网络；主网断开后的正常选网仍走系统默认。
@@ -2332,6 +2379,7 @@ public final class DualWifiDaemon {
         // portalOwner，否则自动开窗仍按开机时的旧值判断，切了 ownership 也不生效。
         refreshPortalOwner();
         boolean preferencesChanged = readPreferences();
+        syncPortalSilentConfig();
         syncTakeoverAssocSelection();
         if (preferencesChanged) cycle(true);
         String previousBssid = primaryBssid;

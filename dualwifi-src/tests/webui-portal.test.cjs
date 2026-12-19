@@ -1912,12 +1912,14 @@ test('门户浏览器：静默模式自动提交、无凭据即退、关窗回�
   const pa = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
   const vj = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/assets/vault.js'), 'utf8');
   assert.match(pa, /getBooleanExtra\("silent", false\)/);
-  assert.match(pa, /if \(silent && vault\.hostNames\(\)\.isEmpty\(\)\)/, '保险箱为空时静默立即退出，不占窗口');
+  assert.match(pa, /if \(wantSilent && !hasVault\) fileLog\("silent skipped: vault empty → visible"\)/,
+    '保险箱为空时不进静默、直接开可见窗口让用户首次登录');
   assert.match(pa, /duplicate system captive portal intent suppressed/);
   assert.match(pa, /nowM - lastSystemAutoAt < 20000L/);
   assert.match(pa, /if \(silent\) view\.evaluateJavascript\("window\.__cfPortalSilent=true", null\);/);
   assert.match(pa, /if \(silent\) \{[\s\S]{0,400}FLAG_NOT_TOUCHABLE/);
   assert.match(pa, /silent timeout 18s/);
+  assert.match(pa, /selfFallback \? 15000L : 18000L/);
   assert.match(pa, /returnToManager\(\);/);
   assert.match(pa, /getLaunchIntentForPackage\(pkg\)/);
   // 自动提交只在静默模式，且同一页面最多一次
@@ -2839,4 +2841,54 @@ test('v1.44 接管主链框架级配合：关闭已连接时的关联网络选�
 test('v1.45 功能页卡片与设置页同内边距（拆页后色块不贴边）', () => {
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
   assert.match(css, /#panel-settings > \.card,\n#panel-features > \.card \{ padding: 16px; \}/);
+});
+
+
+// ---- v1.46 系统门户入口静默 + 失败转可视 ----
+
+test('v1.46 系统拉起门户也静默：读同步偏好、无账号走可见、失败/超时转可视', () => {
+  const pa = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  assert.match(pa, /ACTION_SYSTEM_CAPTIVE_PORTAL\.equals\(launch\.getAction\(\)\)/);
+  assert.match(pa, /boolean wantSilent = requestedSilent \|\| \(fromSystem && systemSilentPreferred\(\)\);/);
+  assert.match(pa, /boolean quietLaunch = wantSilent && hasVault;/);
+  assert.match(pa, /selfFallback = fromSystem && quietLaunch;/);
+  assert.match(pa, /private boolean systemSilentPreferred\(\)/);
+  assert.match(pa, /getSharedPreferences\("portal_config", MODE_PRIVATE\)\.getBoolean\("silent", true\)/);
+  // 自回退：超时/无可识别门户/错误 → 同一 WebView 转可见，而不是 finish 晾着
+  assert.match(pa, /private void showVisibleChrome\(String hint\)/);
+  assert.match(pa, /showVisibleChrome\(hint\);\s*webView\.loadUrl\(url\);/);
+  assert.match(pa, /private void fallbackToVisible\(String why, String hint\)/);
+  assert.match(pa, /fallbackToVisible\("timeout", ""\)/);
+  assert.match(pa, /webView\.evaluateJavascript\("window\.__cfPortalSilent=false", null\)/);
+  assert.match(pa, /silent no portal → visible/);
+  assert.match(pa, /same handle visible request → fallback visible/);
+  assert.match(pa, /fallbackToVisible\("external visible request"/);
+  // 系统静默偏好同步（v1.47 改为私有标记文件，不再走广播）：文件优先、SharedPreferences 兜底
+  assert.match(pa, /new java\.io\.File\(getFilesDir\(\), "portal-silent"\)/);
+  assert.match(pa, /if \("0"\.equals\(v\)\) return false;/);
+  assert.match(pa, /if \("1"\.equals\(v\)\) return true;/);
+  // 旧广播接收器已移除（ZuiAutoRunManager 拦截 root 广播冷启动，实测收不到）
+  assert.ok(!fs.existsSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalConfigReceiver.java')));
+  const man = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/AndroidManifest.xml'), 'utf8');
+  assert.ok(!man.includes('PortalConfigReceiver'));
+  // 守护：写 portal-silent 标记文件，临时文件 + chown 应用 uid + 原子改名；带 30 秒重试节流
+  assert.match(daemon, /private static void syncPortalSilentConfig\(\)/);
+  const sync = daemon.slice(daemon.indexOf('private static void syncPortalSilentConfig()'),
+      daemon.indexOf('private static void syncTakeoverAssocSelection()'));
+  assert.match(sync, /String value = "1"\.equals\(readConf\("DUALWIFI_SILENT_PORTAL", "1"\)\) \? "1" : "0";/);
+  assert.match(sync, /new java\.io\.File\("\/data\/data\/dualwifi\.portal\/files"\)/);
+  assert.match(sync, /new java\.io\.File\(dir, "portal-silent\.tmp"\)/);
+  assert.match(sync, /new java\.io\.File\(dir, "portal-silent"\)/);
+  assert.match(sync, /\/system\/bin\/stat/);
+  assert.match(sync, /\/system\/bin\/chown/);
+  assert.match(sync, /\/system\/bin\/chmod/);
+  assert.match(sync, /tmp\.renameTo\(target\)/);
+  assert.ok(!sync.includes('am broadcast') && !sync.includes('am", "broadcast'), '不再走广播同步');
+  assert.match(sync, /30000L/);
+  assert.match(sync, /lastPortalSilentTryAt = 0;.*成功即清零/, '成功后清零节流时间，改配置立刻生效');
+  assert.match(daemon, /portalSilentSynced/);
+  assert.match(daemon, /refreshPortalOwner\(\);[\s\S]{0,220}syncPortalSilentConfig\(\);/);
+  // 门户版本已升（触发 ensure_portal_app 覆盖安装）
+  const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
+  assert.match(gradle, /versionName '2\.1[1-9]'/);
 });

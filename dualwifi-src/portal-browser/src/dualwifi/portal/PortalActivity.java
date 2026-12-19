@@ -91,8 +91,11 @@ public final class PortalActivity extends Activity {
   /** 当前页面地址，供「窗口被系统重建」时回到原处：重建后若重新探测，表单会被清空、跳回门户首页。
    *  manifest 的 configChanges 已写全，但 ROM 仍可能因内存紧张或显示模式切换重建 Activity。 */
   private String lastUrl;
-  /** 静默模式（extra silent=true）：窗口透明、不拦触摸，后台填表并自动提交，不进浏览器界面。 */
+  /** 静默模式（extra silent=true 或系统直接找上门且配置静默开启）：窗口透明、不拦触摸，
+   *  后台填表并自动提交，不进浏览器界面。 */
   private boolean silent;
+  /** 系统门户 intent 拉起的静默：失败/超时不能直接 finish 把用户晾着，要自己转成可见窗口。 */
+  private boolean selfFallback;
   /** 系统每轮验证失败都可能重发 CAPTIVE_PORTAL intent；20 秒内同一链路的重复自动拉起直接吞掉，
    *  否则关掉窗口后会被"反复回弹"。手动的 ACTION_OPEN 不受影响。 */
   private static volatile long lastSystemAutoAt = 0L;
@@ -131,7 +134,19 @@ public final class PortalActivity extends Activity {
     // 正是那一帧。可视模式把窗口底铺白：主题是透明的，错误页/说明页没自带底色时也
     // 不能透出下层应用。
     Window firstWindow = getWindow();
-    boolean quietLaunch = getIntent() != null && getIntent().getBooleanExtra("silent", false);
+    Intent launch = getIntent();
+    boolean requestedSilent = launch != null && launch.getBooleanExtra("silent", false);
+    // 系统接手门户后，ConnectivityService 会自己发隐式 CAPTIVE_PORTAL intent 进本 Activity，
+    // 这条路径没有守护的 silent extra；只要模块接管的门户窗开着且静默开关未关、保险箱有账号，
+    // 就跟副链的显式静默一样后台完成，避免主链弹窗打断当前应用。
+    boolean fromSystem = launch != null
+        && ACTION_SYSTEM_CAPTIVE_PORTAL.equals(launch.getAction());
+    vault = new VaultStore(this);
+    boolean hasVault = !vault.hostNames().isEmpty();
+    boolean wantSilent = requestedSilent || (fromSystem && systemSilentPreferred());
+    boolean quietLaunch = wantSilent && hasVault;
+    if (wantSilent && !hasVault) fileLog("silent skipped: vault empty → visible");
+    selfFallback = fromSystem && quietLaunch;
     silent = quietLaunch;
     if (quietLaunch) {
       firstWindow.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -148,7 +163,6 @@ public final class PortalActivity extends Activity {
     // 自己在前台启动不受限；失败不影响门户本身。
     try { startForegroundService(new Intent(this, StatusService.class)); }
     catch (Throwable ignore) { }
-    vault = new VaultStore(this);
     if (state != null) {
       String saved = state.getString(STATE_URL);
       if (saved != null && validWebUrl(saved)) lastUrl = saved;
@@ -167,7 +181,17 @@ public final class PortalActivity extends Activity {
     setIntent(intent);
     long requested = handleOf(intent);
     // 比的是当初请求的句柄，不是 network.getNetworkHandle()：绕 Private DNS 返回 copy、句柄不同。
-    if (requestedHandle > 0 && requested == requestedHandle) return;
+    if (requestedHandle > 0 && requested == requestedHandle) {
+      // 同一网络：静默窗口还在时收到显式的可视请求（守护 15 秒回退会这样发），把它转成
+      // 可见窗口，而不是被同句柄去重吞掉、让静默失败后永远看不到登录页。
+      boolean incomingSilent = intent.getBooleanExtra("silent", false);
+      if (!incomingSilent && silent && !ACTION_SYSTEM_CAPTIVE_PORTAL.equals(intent.getAction())) {
+        fileLog("same handle visible request → fallback visible");
+        selfFallback = true;
+        fallbackToVisible("external visible request", "自动登录未完成，请手动确认或登录。");
+      }
+      return;
+    }
     shutdown();
     showError("已有其他网络的门户页面，请先关闭此窗口再打开。");
     finish();
@@ -213,17 +237,17 @@ public final class PortalActivity extends Activity {
       lastSystemAutoAt = nowM;
     }
     if (handle <= 0 || !validHttpProbe(probeUrl)) { showError("门户检测请求无效"); return; }
-    if (silent && vault.hostNames().isEmpty()) {
-      fileLog("silent requested but vault empty → abort");
-      finish();
-      return;
-    }
     if (silent) new Handler(Looper.getMainLooper()).postDelayed(() -> {
       if (!closed && !closing) {
-        fileLog("silent timeout 18s → finish");
-        finish();
+        if (selfFallback) {
+          fileLog("silent timeout → visible fallback");
+          fallbackToVisible("timeout", "");
+        } else {
+          fileLog("silent timeout 18s → finish");
+          finish();
+        }
       }
-    }, 18000L);
+    }, selfFallback ? 15000L : 18000L);
     this.probeUrl = probeUrl;
     this.requestedHandle = handle;
 
@@ -580,50 +604,118 @@ public final class PortalActivity extends Activity {
         return;
       }
 
-      FrameLayout root = new FrameLayout(this);
-      root.setBackgroundColor(Color.WHITE);
-      LinearLayout layout = new LinearLayout(this);
-      layout.setOrientation(LinearLayout.VERTICAL);
-
-      LinearLayout bar = new LinearLayout(this);
-      bar.setOrientation(LinearLayout.HORIZONTAL);
-      bar.setBackgroundColor(0xFFF2F4F6);
-      TextView origin = new TextView(this);
-      origin.setTextColor(Color.DKGRAY);
-      origin.setTextSize(14); origin.setSingleLine(true); origin.setPadding(16, 10, 16, 10);
-      // 地址栏兼做重试按钮：加载失败时它会被改成"加载失败，点这里重试"。
-      origin.setOnClickListener(v -> { if (webView != null) webView.reload(); });
-      TextView account = new TextView(this);
-      account.setText("账号"); account.setTextSize(14); account.setTextColor(0xFF1A73E8);
-      account.setPadding(20, 10, 20, 10);
-      account.setOnClickListener(v -> showVault());
-      bar.addView(origin, new LinearLayout.LayoutParams(0, -2, 1));
-      bar.addView(account, new LinearLayout.LayoutParams(-2, -2));
-
-      layout.addView(bar, new LinearLayout.LayoutParams(-1, -2));
-      // 保险箱为空时给出说明，避免用户误以为自动填写失效（实为还没有账号）。
-      String bannerText = hint == null ? "" : hint;
-      if (bannerText.isEmpty() && vault.hostNames().isEmpty()) {
-        bannerText = "首次使用这个门户：账号只保存在本机，输入一次后自动记住，下次打开自动填入。";
-      }
-      if (!bannerText.isEmpty()) {
-        TextView banner = new TextView(this);
-        banner.setText(bannerText);
-        banner.setTextSize(13);
-        banner.setTextColor(0xFF444444);
-        banner.setBackgroundColor(0xFFFFF8E1);
-        banner.setPadding(16, 8, 16, 8);
-        layout.addView(banner, new LinearLayout.LayoutParams(-1, -2));
-      }
-      layout.addView(webView, new LinearLayout.LayoutParams(-1, 0, 1));
-      webView.setTag(origin);
-      root.addView(layout, new FrameLayout.LayoutParams(-1, -1));
-      setContentView(root);
-
+      showVisibleChrome(hint);
       webView.loadUrl(url);
     } catch (Throwable t) {
       android.util.Log.e(TAG, "webview start failed", t);
       shutdown(); showError("无法启动门户浏览器");
+    }
+  }
+
+  /** 把地址栏 + 提示条 + 已有 WebView 装成可视窗口（静默转可视时复用同一个 WebView，不重新加载）。 */
+  private void showVisibleChrome(String hint) {
+    FrameLayout root = new FrameLayout(this);
+    root.setBackgroundColor(Color.WHITE);
+    LinearLayout layout = new LinearLayout(this);
+    layout.setOrientation(LinearLayout.VERTICAL);
+
+    LinearLayout bar = new LinearLayout(this);
+    bar.setOrientation(LinearLayout.HORIZONTAL);
+    bar.setBackgroundColor(0xFFF2F4F6);
+    TextView origin = new TextView(this);
+    origin.setTextColor(Color.DKGRAY);
+    origin.setTextSize(14); origin.setSingleLine(true); origin.setPadding(16, 10, 16, 10);
+    // 地址栏兼做重试按钮：加载失败时它会被改成"加载失败，点这里重试"。
+    origin.setOnClickListener(v -> { if (webView != null) webView.reload(); });
+    TextView account = new TextView(this);
+    account.setText("账号"); account.setTextSize(14); account.setTextColor(0xFF1A73E8);
+    account.setPadding(20, 10, 20, 10);
+    account.setOnClickListener(v -> showVault());
+    bar.addView(origin, new LinearLayout.LayoutParams(0, -2, 1));
+    bar.addView(account, new LinearLayout.LayoutParams(-2, -2));
+
+    layout.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+    // 保险箱为空时给出说明，避免用户误以为自动填写失效（实为还没有账号）。
+    String bannerText = hint == null ? "" : hint;
+    if (bannerText.isEmpty() && vault.hostNames().isEmpty()) {
+      bannerText = "首次使用这个门户：账号只保存在本机，输入一次后自动记住，下次打开自动填入。";
+    }
+    if (!bannerText.isEmpty()) {
+      TextView banner = new TextView(this);
+      banner.setText(bannerText);
+      banner.setTextSize(13);
+      banner.setTextColor(0xFF444444);
+      banner.setBackgroundColor(0xFFFFF8E1);
+      banner.setPadding(16, 8, 16, 8);
+      layout.addView(banner, new LinearLayout.LayoutParams(-1, -2));
+    }
+    if (webView.getParent() instanceof android.view.ViewGroup) {
+      ((android.view.ViewGroup) webView.getParent()).removeView(webView);
+    }
+    layout.addView(webView, new LinearLayout.LayoutParams(-1, 0, 1));
+    webView.setTag(origin);
+    root.addView(layout, new FrameLayout.LayoutParams(-1, -1));
+    setContentView(root);
+  }
+
+  /** 门户静默偏好：先读守护写的标记文件 files/portal-silent（"1" 静默 / "0" 可见），
+   *  没有该文件时退回旧的 SharedPreferences（默认开）。
+   *  系统直接发 CAPTIVE_PORTAL 意图拉起本 Activity 时没有额外参数可传，只能读这里。
+   *  不走广播同步：联想的 ZuiAutoRunManager 会拦截 root 广播冷启动应用
+   *  （isAllowStart not allow start callingPackage = null），实测广播收不到，
+   *  应用私有文件由 root 直接写、属主改成应用 uid，任何机型都能读到。 */
+  private boolean systemSilentPreferred() {
+    try {
+      java.io.File f = new java.io.File(getFilesDir(), "portal-silent");
+      if (f.exists()) {
+        byte[] buf = new byte[8];
+        java.io.FileInputStream in = new java.io.FileInputStream(f);
+        try {
+          int n = in.read(buf);
+          if (n > 0) {
+            String v = new String(buf, 0, n, "UTF-8").trim();
+            if ("0".equals(v)) return false;
+            if ("1".equals(v)) return true;
+          }
+        } finally { try { in.close(); } catch (Throwable ignore) { } }
+      }
+    } catch (Throwable ignore) { }
+    try {
+      return getSharedPreferences("portal_config", MODE_PRIVATE).getBoolean("silent", true);
+    } catch (Throwable t) { return true; }
+  }
+
+  private void resetVisibleWindow() {
+    try {
+      Window w = getWindow();
+      w.clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+          | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+      w.getDecorView().setAlpha(1f);
+      w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.WHITE));
+    } catch (Throwable ignore) { }
+  }
+
+  /** 静默失败/超时：系统拉起的场景不能直接 finish，把同一个页面转成可见窗口让用户接手；
+   *  显式静默（守护自己发起、已有 15 秒回退）仍按旧行为结束，避免双窗口。 */
+  private void fallbackToVisible(String why, String hint) {
+    if (closed || closing) return;
+    if (!selfFallback) { finish(); return; }
+    if (!silent) return;
+    fileLog("silent → visible fallback: " + why);
+    silent = false;
+    resetVisibleWindow();
+    final String message = hint == null || hint.isEmpty()
+        ? "自动登录未完成，请确认后手动登录。" : hint;
+    if (webView != null) {
+      try { webView.evaluateJavascript("window.__cfPortalSilent=false", null); } catch (Throwable ignore) { }
+      try {
+        showVisibleChrome(message);
+      } catch (Throwable t) {
+        android.util.Log.w(TAG, "visible chrome fallback failed", t);
+        showError("无法显示门户窗口");
+      }
+    } else {
+      startBrowser(probeUrl == null || probeUrl.isEmpty() ? FALLBACK_PROBE_URL : probeUrl, message);
     }
   }
 
@@ -1002,7 +1094,17 @@ public final class PortalActivity extends Activity {
    *  "没探到"原因多样（网关只认 HTTPS、探针被白名单放行、favicon 404、meta refresh 等），
    *  应让 WebView 亲自试一次。 */
   private void showNoPortal(final String probeUrl) {
-    if (silent) { finishSoon(0L, "silent no portal"); return; }
+    if (silent) {
+      if (selfFallback) {
+        fileLog("silent no portal → visible");
+        silent = false;
+        resetVisibleWindow();
+        showNoPortal(probeUrl);
+        return;
+      }
+      finishSoon(0L, "silent no portal");
+      return;
+    }
     // 系统未配 captive_portal_http_url 时守护回落到通用起点，该起点并非登录入口；
     // 直接打开会让用户以为"点登录结果是百度"。故防呆起点改给说明页，系统配置的探针地址仍直接打开。
     if (sameSite(probeUrl, FALLBACK_PROBE)) {
@@ -1050,7 +1152,15 @@ public final class PortalActivity extends Activity {
   }
 
   private void showError(String message) {
-    if (silent) { finish(); return; }
+    if (silent) {
+      if (selfFallback) {
+        silent = false;
+        resetVisibleWindow();
+      } else {
+        finish();
+        return;
+      }
+    }
     TextView text = new TextView(this);
     text.setText(message); text.setTextSize(18); text.setPadding(32, 32, 32, 32);
     text.setGravity(Gravity.CENTER); setContentView(text);
