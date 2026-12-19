@@ -4,13 +4,13 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Android%2013%2B-KernelSU-3ddc84?style=flat-square)](#装之前三条自检)
 [![Server](https://img.shields.io/badge/server-Android%20APK%20%7C%20Java%2017-orange?style=flat-square)](#两个工程一个仓库)
-[![支持开发](https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E5%BC%80%E5%8F%91-%E5%BE%AE%E4%BF%A1%E6%94%B6%E6%AC%BE%E7%A0%81-07C160?style=flat-square)](#支持开发)
+[![如果它帮到了你](https://img.shields.io/badge/%E5%A6%82%E6%9E%9C%E5%AE%83%E5%B8%AE%E5%88%B0%E4%BA%86%E4%BD%A0-%E8%AF%B7%E4%BD%9C%E8%80%85%E5%96%9D%E6%9D%AF%E5%92%96%E5%95%A1-07C160?style=flat-square)](#如果它帮到了你)
 
 **让一台 Android 设备同时用两条网络**：主 WiFi 照常上网，再在另一个频段（5G ↔ 2.4G）或另一台手机的热点上建一条扩展链路；再用**多路径隧道**把两条路合起来，给一次下载、一个代理会话或一个应用使用。
 
 > 先说清楚：**它不是“网速翻倍”工具，也不是 VPN。** 两条链路要真正同时出力，需要你自己一侧有隧道服务端；普通 App 不配代理也不会自动变快。它解决的是「只有一条链路时没办法」的问题，附带做到不占系统 VPN 槽位。
 
-> 觉得它帮到了你？文末有 [支持开发](#支持开发) 微信收款码，纯自愿，不影响任何功能、更新与问题解答。
+> 如果这个项目对你有帮助，欢迎支持开发——文末可以请作者喝杯咖啡，纯属心意，不影响任何功能、更新与问题解答。
 
 ## 配置正确时，你实际能得到什么
 
@@ -56,7 +56,7 @@
 - [边界与常见问题](#边界与常见问题)
 - [从源码构建](#从源码构建)
 - [目录结构](#目录结构)
-- [支持开发](#支持开发)
+- [如果它帮到了你](#如果它帮到了你)
 - [许可与致谢](#许可与致谢)
 
 ---
@@ -174,7 +174,6 @@ flowchart LR
    - 门户登录窗口（系统 / 模块）
    - 主链路策略（跟随系统 / 撞频让位 / 接管主链）
    - 自动换网（「等不到所选网络时临时换网」开关）
-   - 支持开发（微信收款码直接展示 + 保存到相册）
    - 关于（版本、仓库、问题反馈、许可与致谢）
 
 ---
@@ -311,7 +310,9 @@ sh feedbooster/build.sh     # 产出 build/feedbooster/feedbooster.apk
 
 ---
 
-## 支持开发
+## 如果它帮到了你
+
+如果你觉得这个项目对你有用，欢迎支持开发——请作者喝杯咖啡。**纯属心意**：不影响任何功能，也不影响更新与问题解答。
 
 <p align="center">
   <img src="assets/donate.png" alt="微信收款码：Analytical" width="280">
@@ -319,10 +320,7 @@ sh feedbooster/build.sh     # 产出 build/feedbooster/feedbooster.apk
 
 <p align="center"><b>微信扫一扫 · 或用另一台手机扫</b></p>
 
-如果双频并联帮到了你，欢迎请作者喝杯咖啡。**纯属心意**：不影响任何功能，也不影响更新与问题解答。
-
-- **模块面板**：设置 → 支持开发，二维码直接可见；点「保存收款码到相册」后，在本机微信「扫一扫 → 右上角相册」里选它。
-- **FeedBooster（手机服务端）**：打开 App，状态卡下方是同一张收款码，点按可放大。
+模块面板设置页底部与 FeedBooster 状态卡下方也放了同一张收款码：面板可保存到相册，FeedBooster 点按可放大；不扫码也不影响任何功能。
 
 ---
 

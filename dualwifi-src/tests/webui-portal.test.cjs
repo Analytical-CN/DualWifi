@@ -2955,10 +2955,16 @@ test('v1.48 支持开发覆盖三端：FeedBooster 1.3 卡片/弹窗、README �
   const man = fs.readFileSync(path.join(root, 'feedbooster/AndroidManifest.xml'), 'utf8');
   assert.match(man, /android:versionName="1\.3"/);
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
-  assert.match(readme, /## 支持开发/);
+  assert.match(readme, /## 如果它帮到了你/);
+  assert.match(readme, /欢迎支持开发/);
   assert.match(readme, /assets\/donate\.png/);
   assert.ok(fs.statSync(path.join(root, 'assets/donate.png')).size > 10000);
   const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
   assert.match(changelog, /## v1\.48（2026-12-20）/);
   assert.match(changelog, /## FeedBooster 1\.3（2026-12-20）/);
+  // 更新日志不写“新增支持开发功能”，只以客套话表达欢迎支持开发
+  const head = changelog.slice(0, changelog.indexOf('## v1.47'));
+  assert.ok(!/新增.*支持开发|添加.*支持开发/.test(head), '不写新增支持开发功能');
+  assert.match(head, /欢迎支持开发/);
+  assert.match(head, /请作者喝杯咖啡/);
 });

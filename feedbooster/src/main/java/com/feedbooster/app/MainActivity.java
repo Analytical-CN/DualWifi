@@ -299,7 +299,7 @@ public final class MainActivity extends Activity {
         "https://github.com/Analytical-CN/DualWifi/issues"));
     card.addView(aboutItem("开源许可", "AGPL-3.0 · 点按查看许可全文",
         "https://github.com/Analytical-CN/DualWifi/blob/main/LICENSE"));
-    card.addView(aboutRow("支持开发", "微信扫码支持作者 · 点按查看二维码", new Runnable() {
+    card.addView(aboutRow("支持开发", "如果它帮到了你 · 点按查看收款码", new Runnable() {
       @Override public void run() { showDonateDialog(); }
     }));
 
@@ -309,7 +309,8 @@ public final class MainActivity extends Activity {
     TextView note = new TextView(this);
     note.setText("令牌与配置只保存在本机，安装包不内置任何服务器地址或令牌；把客户端的隧道服务器地址设为上方本机地址、端口与令牌保持一致即可。"
         + " 服务以常驻通知前台服务运行，系统回收后自动恢复。\n\n"
-        + "本应用作为网络服务运行时，对应源码见 github.com/Analytical-CN/DualWifi（AGPL-3.0 第 13 条）。");
+        + "本应用作为网络服务运行时，对应源码见 github.com/Analytical-CN/DualWifi（AGPL-3.0 第 13 条）。"
+        + "如果 FeedBooster 帮到了你，欢迎支持开发，请作者喝杯咖啡。");
     note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
     note.setTextColor(C_SUB);
     note.setLineSpacing(dp(2), 1f);
