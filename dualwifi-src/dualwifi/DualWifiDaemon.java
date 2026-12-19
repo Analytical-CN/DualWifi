@@ -153,6 +153,10 @@ public final class DualWifiDaemon {
   private static String primaryLockSsid = "", primaryLockBssid = "";
   private static int primaryLockBand = 0;
   private static long lastLockEnforceAt = 0, lastLockNoteAt = 0;
+  /** 接管模式配合的框架开关：已连接时关闭「关联网络选择」，系统不会因扫描到别的网络而换主网。
+   *  只在内存里生效，重启/Wi-Fi 开关可能复位，所以接管期间定期补设；退出时恢复为默认。 */
+  private static boolean assocSelectionOff = false;
+  private static long assocSelectionAppliedAt = 0;
   private static final long FALLBACK_AFTER_MS = 90000L;
   private static boolean fallbackActive = false;
   private static long targetMissingSince = 0L;
@@ -2117,6 +2121,28 @@ public final class DualWifiDaemon {
     catch (ReflectiveOperationException | SecurityException e) { return null; }
   }
 
+  /** 框架级配合：接管期间把「已连接时的网络选择」关掉（AOSP 的 associated network selection）。
+   *  作用：已连上主网时，即使扫到更强的其它 Wi-Fi 或同 SSID 的另一频段，系统也不主动换网；
+   *  不影响已连接网络的正常收发，也不改动任何已保存网络；主网断开后的正常选网仍走系统默认。
+   *  该开关是运行时状态，重启/部分 ROM 的 Wi-Fi 开关可能复位，所以接管期间每 5 分钟补设一次；
+   *  退出接管（或停用/卸载还原）立刻设回默认 0。失败只记日志，不影响守护主流程。 */
+  private static void syncTakeoverAssocSelection() {
+    boolean want = "takeover".equals(primaryPolicy);
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (want) {
+      if (assocSelectionOff && now - assocSelectionAppliedAt < 300000L) return;
+      assocSelectionAppliedAt = now;
+      runCmd("cmd wifi set-network-selection-config enabled enabled -a 2");
+      if (!assocSelectionOff) log("takeover: associated network selection disabled (-a 2)");
+      assocSelectionOff = true;
+    } else if (assocSelectionOff) {
+      assocSelectionOff = false;
+      assocSelectionAppliedAt = 0;
+      runCmd("cmd wifi set-network-selection-config enabled enabled -a 0");
+      log("takeover off: associated network selection restored (-a 0)");
+    }
+  }
+
   /** 接管主链：系统把主网换到别的 Wi-Fi 时切回锁定的主网。
    *
    *  只在锁定的接入点当前扫得到时才动手：锁定网络不在附近时若强行 connect，会把
@@ -2306,6 +2332,7 @@ public final class DualWifiDaemon {
         // portalOwner，否则自动开窗仍按开机时的旧值判断，切了 ownership 也不生效。
         refreshPortalOwner();
         boolean preferencesChanged = readPreferences();
+        syncTakeoverAssocSelection();
         if (preferencesChanged) cycle(true);
         String previousBssid = primaryBssid;
         String previousSsid = primarySsid;

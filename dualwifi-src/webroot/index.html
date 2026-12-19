@@ -248,7 +248,7 @@
             <button type="button" class="seg-item" id="primary-policy-takeover" role="radio" data-policy="takeover" aria-checked="false" disabled>接管主链</button>
           </div>
           <p class="hint" id="primary-policy-hint" hidden></p>
-          <p class="hint">跟随系统：主网由系统自由切换，副链被拆后自动重建（默认）。撞频让位：主网频段和副链相同时，模块先释放副链并在互补频段重建。接管主链：锁定当前主 WLAN（<span id="primary-lock-name">—</span>），系统若换到别的 Wi-Fi，模块自动切回；锁定的网络暂时扫不到时先保留当前主网，不会把网踢断。</p>
+          <p class="hint">跟随系统：主网由系统自由切换，副链被拆后自动重建（默认）。撞频让位：主网频段和副链相同时，模块先释放副链并在互补频段重建。接管主链：锁定当前主 WLAN（<span id="primary-lock-name">—</span>），同时临时关闭系统“已连接时的自动换网”（不改已保存网络），系统若仍换到别的 Wi-Fi 会自动切回；锁定的网络暂时扫不到时先保留当前主网，不会把网踢断。退出接管立即恢复系统选网。</p>
         </section>
         <section class="card" id="fallback-card">
           <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5h11"/><path d="m12 4.5 3 3-3 3"/><path d="M20 16.5H9"/><path d="m12 13.5-3 3 3 3"/></svg></span>自动换网</div>

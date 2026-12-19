@@ -2821,3 +2821,16 @@ test('v1.43 局域网发现：FeedBooster UDP 18444 应答（只回端口）+ �
   assert.match(app, /discovery_not_found/);
   assert.match(html, /class="tunnel-actions"/);
 });
+
+
+test('v1.44 接管主链框架级配合：关闭已连接时的关联网络选择，退出/还原恢复默认', () => {
+  assert.match(daemon, /private static void syncTakeoverAssocSelection\(\)/);
+  const fn = daemon.slice(daemon.indexOf('private static void syncTakeoverAssocSelection()'),
+      daemon.indexOf('private static void enforcePrimaryLock()'));
+  assert.match(fn, /"takeover"\.equals\(primaryPolicy\)/);
+  assert.match(fn, /set-network-selection-config enabled enabled -a 2/);
+  assert.match(fn, /set-network-selection-config enabled enabled -a 0/);
+  assert.match(fn, /300000L/, '运行时开关需要定期补设');
+  assert.match(daemon, /refreshPortalOwner\(\);[\s\S]{0,160}syncTakeoverAssocSelection\(\);/);
+  assert.match(service, /set-network-selection-config enabled enabled -a 0/, '卸载/还原脚本要恢复系统选网默认');
+});

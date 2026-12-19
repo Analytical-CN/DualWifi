@@ -114,6 +114,8 @@ stop_daemon() {
 # 卸载还原：KSU 卸载时 pre-fs 数据阶段仍可执行；moduleroot 存在 remove 标记即还原。
 restore() {
   cmd wifi set-multi-internet-mode 0 >> /data/local/tmp/dualwifi-service.log 2>&1
+  # 接管主链时临时关闭的「已连接网络选择」还原为系统默认（0=不覆盖）
+  cmd wifi set-network-selection-config enabled enabled -a 0 >> /data/local/tmp/dualwifi-service.log 2>&1 || true
   # 没有 get-multi-internet-mode 子命令（写了只会往日志里塞 "Unknown command"），
   # 要核对就从 dumpsys 读运行时那位。
   log "restore: multi-internet-mode → 0"
