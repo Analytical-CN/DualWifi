@@ -7,6 +7,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -19,6 +20,7 @@ import android.view.Window;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -35,6 +37,7 @@ import java.util.List;
 /** FeedBooster：在本机运行多路径隧道服务端的配置与状态页面。 */
 public final class MainActivity extends Activity {
   private static final int C_BG = 0xFFF3F5F9;
+  private static final int C_SOFT = 0xFFF3F5F9;
   private static final int C_CARD = 0xFFFFFFFF;
   private static final int C_STROKE = 0xFFE2E8F1;
   private static final int C_TEXT = 0xFF162033;
@@ -222,17 +225,156 @@ public final class MainActivity extends Activity {
     logCard.addView(tvLog);
     root.addView(logCard);
 
-    TextView footer = new TextView(this);
-    footer.setText("令牌不会内置在安装包里，仅存在本机配置；把客户端的隧道服务器地址设为上方本机地址、端口与令牌保持一致即可。"
-        + " 服务以常驻通知前台服务运行，系统回收后自动恢复。\n\n"
-        + "许可：AGPL-3.0（GNU Affero General Public License v3.0）。本应用作为网络服务运行时，"
-        + "对应源码见 https://github.com/Analytical-CN/DualWifi （AGPL 第 13 条）。");
-    footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-    footer.setTextColor(C_SUB);
-    footer.setLineSpacing(dp(2), 1f);
-    root.addView(footer);
+    // 关于卡片：hero + 分组行（版式框架同模块面板关于卡，视觉沿用本页卡片体系）
+    root.addView(buildAboutCard());
 
     return scroll;
+  }
+
+  /** 关于卡片：图标 + 名称 + 版本 + 一句说明，下面按「开发者 / 项目信息 / 致谢」分组。 */
+  private LinearLayout buildAboutCard() {
+    LinearLayout card = card();
+
+    ImageView icon = new ImageView(this);
+    icon.setImageResource(R.drawable.ic_launcher);
+    icon.setContentDescription("FeedBooster 图标");
+    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(56), dp(56));
+    ilp.gravity = Gravity.CENTER_HORIZONTAL;
+    ilp.setMargins(0, dp(4), 0, dp(8));
+    card.addView(icon, ilp);
+
+    TextView title = new TextView(this);
+    title.setText("FeedBooster");
+    title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+    title.setTypeface(Typeface.DEFAULT_BOLD);
+    title.setTextColor(C_TEXT);
+    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    tlp.gravity = Gravity.CENTER_HORIZONTAL;
+    card.addView(title, tlp);
+
+    String ver = appVersion();
+    if (!ver.isEmpty()) {
+      TextView verTv = new TextView(this);
+      verTv.setText("v" + ver);
+      verTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+      verTv.setTextColor(C_SUB);
+      verTv.setPadding(0, dp(2), 0, 0);
+      LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+          LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+      vlp.gravity = Gravity.CENTER_HORIZONTAL;
+      card.addView(verTv, vlp);
+    }
+
+    TextView tag = new TextView(this);
+    tag.setText("多路径隧道服务端 · 让两条链路同时可用");
+    tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+    tag.setTextColor(C_SUB);
+    tag.setPadding(0, dp(3), 0, dp(12));
+    LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    glp.gravity = Gravity.CENTER_HORIZONTAL;
+    card.addView(tag, glp);
+
+    View divider = new View(this);
+    divider.setBackgroundColor(C_STROKE);
+    card.addView(divider, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+    aboutGroup(card, "开发者");
+    card.addView(aboutItem("Analytical_CN", "项目发起人 · 守护逻辑 / 面板", null));
+
+    aboutGroup(card, "项目信息");
+    card.addView(aboutItem("GitHub 仓库", "github.com/Analytical-CN/DualWifi",
+        "https://github.com/Analytical-CN/DualWifi"));
+    card.addView(aboutItem("问题反馈", "在仓库提交 Issue，附机型与复现步骤",
+        "https://github.com/Analytical-CN/DualWifi/issues"));
+    card.addView(aboutItem("开源许可", "AGPL-3.0 · 点按查看许可全文",
+        "https://github.com/Analytical-CN/DualWifi/blob/main/LICENSE"));
+
+    aboutGroup(card, "致谢");
+    card.addView(aboutItem("hev-socks5-tunnel", "TUN 转发组件 · MIT（客户端侧）", null));
+
+    TextView note = new TextView(this);
+    note.setText("令牌与配置只保存在本机，安装包不内置任何服务器地址或令牌；把客户端的隧道服务器地址设为上方本机地址、端口与令牌保持一致即可。"
+        + " 服务以常驻通知前台服务运行，系统回收后自动恢复。\n\n"
+        + "本应用作为网络服务运行时，对应源码见 github.com/Analytical-CN/DualWifi（AGPL-3.0 第 13 条）。");
+    note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+    note.setTextColor(C_SUB);
+    note.setLineSpacing(dp(2), 1f);
+    note.setPadding(0, dp(12), 0, 0);
+    card.addView(note);
+
+    return card;
+  }
+
+  private void aboutGroup(LinearLayout card, String name) {
+    TextView g = new TextView(this);
+    g.setText(name);
+    g.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+    g.setTypeface(Typeface.DEFAULT_BOLD);
+    g.setTextColor(C_SUB);
+    g.setPadding(dp(2), dp(14), dp(2), dp(2));
+    card.addView(g);
+  }
+
+  private LinearLayout aboutItem(String title, String sub, final String url) {
+    LinearLayout row = new LinearLayout(this);
+    row.setOrientation(LinearLayout.HORIZONTAL);
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    row.setPadding(dp(12), dp(10), dp(12), dp(10));
+    row.setBackground(roundRect(C_SOFT, 0, 12));
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    lp.setMargins(0, dp(6), 0, 0);
+    row.setLayoutParams(lp);
+
+    LinearLayout text = new LinearLayout(this);
+    text.setOrientation(LinearLayout.VERTICAL);
+    TextView t = new TextView(this);
+    t.setText(title);
+    t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+    t.setTypeface(Typeface.DEFAULT_BOLD);
+    t.setTextColor(C_TEXT);
+    TextView s = new TextView(this);
+    s.setText(sub);
+    s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+    s.setTextColor(C_SUB);
+    s.setPadding(0, dp(2), 0, 0);
+    s.setLineSpacing(dp(1), 1f);
+    text.addView(t);
+    text.addView(s);
+    row.addView(text, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+    if (url != null) {
+      TextView go = new TextView(this);
+      go.setText("›");
+      go.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+      go.setTextColor(C_SUB);
+      row.addView(go);
+      row.setClickable(true);
+      row.setFocusable(true);
+      row.setOnClickListener(new View.OnClickListener() {
+        @Override public void onClick(View v) { openUrl(url); }
+      });
+    }
+    return row;
+  }
+
+  private void openUrl(String url) {
+    if (url == null || !url.startsWith("https://github.com/Analytical-CN/DualWifi")) return;
+    try {
+      startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+    } catch (Throwable t) {
+      Toast.makeText(this, "无法打开链接：" + url, Toast.LENGTH_LONG).show();
+    }
+  }
+
+  private String appVersion() {
+    try {
+      String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+      return v == null ? "" : v;
+    } catch (Throwable t) { return ""; }
   }
 
   private TextView caption(String s) {

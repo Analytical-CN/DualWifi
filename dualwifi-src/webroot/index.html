@@ -231,9 +231,9 @@
           <button type="button" id="capture-add" class="btn ghost sm" disabled>添加要接管的应用</button>
           <p class="hint">用 root TUN 接管所选普通应用的 IPv4 流量：经本机 SOCKS5 进入多路径隧道，不占系统 VPN 槽位，也不改默认出口。系统 DNS 与 IPv6 仍走原网络；扩展 WLAN 未验证、隧道断开或停守护时自动撤销。</p>
         </section>
-        <section class="card about">
-          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 9.3a13.2 13.2 0 0 1 17.2 0"/><path d="M6.5 12.8a8.8 8.8 0 0 1 11 0"/><circle cx="12" cy="17" r="1.2" fill="currentColor" stroke="none"/></svg></span>双频并联</div>
-          <p class="card-desc">主 WLAN 保持不动，在互补频段上并行建立一条扩展链路。面板只调用本机模块接口，不访问门户网页，也不收集或重放登录凭据。</p>
+        <section class="card" id="fallback-card">
+          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5h11"/><path d="m12 4.5 3 3-3 3"/><path d="M20 16.5H9"/><path d="m12 13.5-3 3 3 3"/></svg></span>自动换网</div>
+          <p class="card-desc">扩展 WLAN 默认只连你点选的网络。等不到它时，可以选择是否先用其它已保存网络临时顶上。</p>
           <div class="relay-row">
             <div class="relay-info">
               <div class="relay-name">等不到所选网络时临时换网</div>
@@ -244,7 +244,51 @@
             </button>
           </div>
           <p class="hint">开启后：所选的第二 WiFi 连续约 90 秒扫不到，会先用其它已保存网络顶上；所选网络重新出现后自动切回。关闭则一直等所选网络。</p>
-          <p class="card-foot">AGPL-3.0 · 状态与配置都落在设备本地 · 源码 github.com/Analytical-CN/DualWifi</p>
+        </section>
+        <!-- 关于卡（框架同 CurrentFish：hero + 分组行；色/圆角/字阶全部取本面板令牌）。
+             交互行用 button + data-url，脚本里只认 https://github.com/Analytical-CN/DualWifi 前缀。 -->
+        <section class="card about" id="about-card" aria-label="关于">
+          <div class="about-hero">
+            <div class="about-logo" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                <path d="M2.8 9.4a13.6 13.6 0 0 1 18.4 0"/>
+                <path d="M6.2 12.9a9 9 0 0 1 11.6 0"/>
+                <path d="M9.4 16.2a4.5 4.5 0 0 1 5.2 0"/>
+                <circle cx="12" cy="19.4" r="1.45" fill="currentColor" stroke="none"/>
+              </svg>
+            </div>
+            <div class="about-title">双频并联</div>
+            <div class="about-ver" id="about-ver"></div>
+            <div class="about-tag">主 WLAN 不动 · 互补频段再建一条扩展链路</div>
+          </div>
+          <div class="about-group">
+            <div class="ag-t">开发者</div>
+            <div class="about-item">
+              <div class="t"><b>Analytical_CN</b><span>项目发起人 · 守护逻辑 / 面板</span></div>
+            </div>
+          </div>
+          <div class="about-group">
+            <div class="ag-t">项目信息</div>
+            <button type="button" class="about-item" data-url="https://github.com/Analytical-CN/DualWifi">
+              <div class="t"><b>GitHub 仓库</b><span>github.com/Analytical-CN/DualWifi</span></div>
+              <span class="go" aria-hidden="true">›</span>
+            </button>
+            <button type="button" class="about-item" data-url="https://github.com/Analytical-CN/DualWifi/issues">
+              <div class="t"><b>问题反馈</b><span>在仓库提交 Issue，附机型与复现步骤</span></div>
+              <span class="go" aria-hidden="true">›</span>
+            </button>
+            <button type="button" class="about-item" data-url="https://github.com/Analytical-CN/DualWifi/blob/main/LICENSE">
+              <div class="t"><b>开源许可</b><span>AGPL-3.0 · 点按查看许可全文</span></div>
+              <span class="go" aria-hidden="true">›</span>
+            </button>
+          </div>
+          <div class="about-group">
+            <div class="ag-t">致谢</div>
+            <div class="about-item">
+              <div class="t"><b>hev-socks5-tunnel</b><span>TUN 转发组件 · MIT</span></div>
+            </div>
+          </div>
+          <p class="about-note">状态与配置只保存在设备本地；面板不访问门户网页，也不收集或上传登录凭据。</p>
         </section>
       </section>
     </main>

@@ -14,7 +14,7 @@
 | `src/main/java/dualwifi/tunnel/` | 服务端协议类（从 `dualwifi-src/tunnel/dualwifi/tunnel/` 同步的 7 个类，`TunnelServer` 增加了可嵌入的 `start()/close()/isRunning()/sessionCount()` 与日志环） |
 | `src/main/java/com/feedbooster/app/TunnelService.java` | 前台服务（`specialUse`），持有 WakeLock / WifiLock，拉起 `TunnelServer`，`START_STICKY`，令牌校验 |
 | `src/main/java/com/feedbooster/app/BootReceiver.java` | `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` 自启（未配置令牌时跳过） |
-| `src/main/java/com/feedbooster/app/MainActivity.java` | 原生 View 状态页：运行状态、本机 IPv4、会话数、端口/令牌配置（令牌不回显）、最近日志、启动/停止 |
+| `src/main/java/com/feedbooster/app/MainActivity.java` | 原生 View 状态页：运行状态、本机 IPv4、会话数、端口/令牌配置（令牌不回显）、最近日志、启动/停止、关于（开发者 / 仓库与许可 / 致谢） |
 | `res/` / `AndroidManifest.xml` | 图标、通知小图标、权限与组件声明（`targetSdk 35`、`minSdk 26`） |
 | `service.sh` | 可选 root 开机兜底脚本，复制到 `/data/adb/service.d/feedbooster.sh`；读可选 `/data/adb/feedbooster/hotspot-cidr` 添加热点回程规则 |
 | `build.sh` | 手工构建 APK（aapt2 + javac + d8 + zipalign + apksigner），不依赖 Gradle/网络 |

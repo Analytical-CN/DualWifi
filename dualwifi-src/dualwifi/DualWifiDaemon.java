@@ -523,6 +523,20 @@ public final class DualWifiDaemon {
     }
     // 回退模式：定期探测所选 SSID 是否回来，回来就释放临时网络，本周期立刻重新选它。
     if (fallbackActive && secondaryFallbackPref) recheckPreferredTarget();
+    // 主网被系统换到与当前副链相同的频段（例如主网从 5G 换到 2.4G 的另一个网络）：
+    // 双 STA 并发要求两条链路分属互补频段，系统接下来必然把副链踢掉。不等它拆，
+    // 自己先让位，下一拍按新主网频段在互补频段重建——不阻止系统自动换主网，只缩短空档。
+    if (secondary.get() != null && primaryBand != 0 && currentBand.get() == primaryBand) {
+      log("primary band now " + bandName(primaryBand)
+          + " equals secondary band → release and repick complementary band");
+      releaseCurrent();
+      lastLostAt = 0;              // 主动让位，不用等系统拆接口的收尾缓冲
+      quickTries = 0;
+      lastTried = null;
+      writeStatus("RECONNECTING", "", 0, "主网频段已变化，正在互补频段重建扩展链路");
+      scheduleCycle(300);
+      return;
+    }
     if (secondary.get() != null) { sampleStatus(); return; }
     ensureTarget();
   }
@@ -1120,6 +1134,22 @@ public final class DualWifiDaemon {
     log("request timeout, release ssid=" + c.ssid + " try=" + (quickTries + 1) + "/" + QUICK_TRIES);
     releaseCurrent();
     requesting.set(false);
+    // 密码错时系统不会向这张单回调"认证失败"，只会把网络记进禁选账本
+    // （Disabled configured networks：WRONG_PASSWORD / AUTHENTICATION_FAILURE）。
+    // 发单前 ensureTarget 已用同一判据挡过（failStreak≥1 时账本里有它就不会发单），
+    // 所以第一次超时后仍命中的凭据失效就是刚才这次尝试造成的：立刻提示重输密码，
+    // 不再陪跑满 QUICK_TRIES 轮（约 30 秒）才告诉用户。
+    if (targetDisabledByCredentials(c.ssid)) {
+      quickTries = 0;
+      markBssidMissed(c.bssid);
+      failStreak++;
+      lastFailAt = android.os.SystemClock.elapsedRealtime();
+      setStage("BLOCKED", "系统判定 " + c.ssid + " 的密码失效");
+      writeStatus("NEED_PASSWORD", c.ssid, c.band,
+          "系统已判定这个网络的密码失效，请在下面重新输入密码");
+      log("credentials disabled by system (first timeout) → ask password: " + c.ssid);
+      return;
+    }
     // 只记一个短冷却（让下一轮能再选），不记"错过"账本：
     // 单轮没扫到是采样问题，不是这台接入点坏了。
     quickMiss(c.bssid);
@@ -1138,15 +1168,6 @@ public final class DualWifiDaemon {
     markBssidMissed(c.bssid);
     failStreak++;
     lastFailAt = android.os.SystemClock.elapsedRealtime();
-    // 一整轮失败后立刻查一次"是不是密码失效"：否则要等下一轮先把接入点冷却熬过去，
-    // 用户会盯着"连接中"干等很久才看到真正原因。这里花一点时间查，把话说到点上。
-    if (targetDisabledByCredentials(c.ssid)) {
-      setStage("BLOCKED", "系统判定 " + c.ssid + " 的密码失效");
-      writeStatus("NEED_PASSWORD", c.ssid, c.band,
-          "系统已判定这个网络的密码失效，请在下面重新输入密码");
-      log("credentials disabled by system → ask password: " + c.ssid);
-      return;
-    }
     // 超时的含义：这几轮系统扫描都没带回这台接入点，请求本身是被受理的。
     // 文案要点明这点，别让用户误以为是信号或网络质量问题。
     setStage("BLOCKED", "请求已被系统受理，但连续 " + QUICK_TRIES + " 轮扫描都没把 "

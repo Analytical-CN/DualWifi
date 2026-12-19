@@ -1460,7 +1460,8 @@ test('快速重试协议：6.5 秒一轮、立刻撤单重发、真实失败才�
   // 快试分支：没到次数就立刻排下一轮，不得在这里记 failStreak / 凭据。
   const block = daemon.slice(daemon.indexOf('request timeout, release'),
     daemon.indexOf('}, REQUEST_TIMEOUT_MS);'));
-  const fast = block.slice(block.indexOf('quickTries++;'), block.indexOf('quickTries = 0;'));
+  const afterInc = block.slice(block.indexOf('quickTries++;'));
+  const fast = afterInc.slice(0, afterInc.indexOf('quickTries = 0;'));
   assert.match(fast, /if \(quickTries < QUICK_TRIES\)/);
   assert.match(fast, /scheduleCycle\(QUICK_RETRY_DELAY_MS\)/,
     '快试未用尽：必须立刻排下一轮，不能等 20 秒 tick');
@@ -2591,4 +2592,81 @@ test('v1.40 许可为 AGPL-3.0：LICENSE/README/面板/FeedBooster 提示/模块
   const fb = fs.readFileSync(path.join(root, 'feedbooster/src/main/java/com/feedbooster/app/MainActivity.java'), 'utf8');
   assert.match(fb, /AGPL-3\.0/);
   assert.match(fb, /github\.com\/Analytical-CN\/DualWifi/);
+});
+
+
+// ---- v1.41 关于卡（面板 + FeedBooster）、密码错快速提示、主网撞频主动让位 ----
+
+test('v1.41 面板关于卡：hero + 分组行框架，链接仅限仓库，版本随状态填充', () => {
+  const html = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/app.js'), 'utf8');
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  const card = html.slice(html.indexOf('id="about-card"'), html.indexOf('</section>', html.indexOf('id="about-card"')));
+  assert.match(card, /class="about-hero"/);
+  assert.match(card, /class="about-logo"/);
+  assert.match(card, /class="about-title">双频并联/);
+  assert.match(card, /id="about-ver"/);
+  assert.match(card, /class="ag-t">开发者/);
+  assert.match(card, /class="ag-t">项目信息/);
+  assert.match(card, /data-url="https:\/\/github\.com\/Analytical-CN\/DualWifi"/);
+  assert.match(card, /class="about-item"/);
+  assert.ok(!/onclick=/.test(card), '交互不写内联处理器（CSP 禁止内联脚本）');
+  assert.match(js, /\$\('about-ver'\)\.textContent = data\.version/);
+  assert.match(js, /function openAboutLink\(/);
+  assert.match(js, /url\.startsWith\('https:\/\/github\.com\/Analytical-CN\/DualWifi'\)/);
+  assert.match(js, /window\.open\(url, '_blank', 'noopener'\)/);
+  assert.match(js, /aboutCard\.addEventListener\('click', openAboutLink\)/);
+  assert.match(css, /\.about-hero \{[^}]*text-align: center/);
+  assert.match(css, /\.about-item \{[^}]*background: var\(--soft\)/);
+  // 换网开关拆成独立卡片，关于卡只放信息
+  assert.match(html, /id="fallback-card"/);
+  assert.ok(html.indexOf('id="fallback-card"') < html.indexOf('id="about-card"'));
+  const fbCard = html.slice(html.indexOf('id="fallback-card"'), html.indexOf('id="about-card"'));
+  assert.match(fbCard, /id="fallback-toggle"/);
+  assert.ok(!/fallback-toggle|fallback-state/.test(card), '关于卡里不再混放换网开关');
+});
+
+test('v1.41 FeedBooster 关于区：hero + 分组行 + 仅仓库链接可点', () => {
+  const java = fs.readFileSync(path.join(root, 'feedbooster/src/main/java/com/feedbooster/app/MainActivity.java'), 'utf8');
+  assert.match(java, /root\.addView\(buildAboutCard\(\)\)/);
+  assert.match(java, /private LinearLayout buildAboutCard\(\)/);
+  assert.match(java, /aboutGroup\(card, "开发者"\)/);
+  assert.match(java, /aboutGroup\(card, "项目信息"\)/);
+  assert.match(java, /private void aboutGroup\(LinearLayout card, String name\)/);
+  assert.match(java, /private LinearLayout aboutItem\(String title, String sub, final String url\)/);
+  assert.match(java, /url\.startsWith\("https:\/\/github\.com\/Analytical-CN\/DualWifi"\)/);
+  assert.match(java, /new Intent\(Intent\.ACTION_VIEW, Uri\.parse\(url\)\)/);
+  assert.match(java, /private String appVersion\(\)/);
+  const man = fs.readFileSync(path.join(root, 'feedbooster/AndroidManifest.xml'), 'utf8');
+  assert.match(man, /android:versionCode="2"/);
+  assert.match(man, /android:versionName="1.1"/);
+});
+
+test('v1.41 密码错第一轮超时即提示重输，不等满 QUICK_TRIES 轮', () => {
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const fn = daemon.slice(daemon.indexOf('private static void failAttempt('),
+      daemon.indexOf('private static void request('));
+  const checkAt = fn.indexOf('targetDisabledByCredentials(c.ssid)');
+  const firstMiss = fn.indexOf('quickMiss(c.bssid)');
+  assert.ok(checkAt > 0 && firstMiss > checkAt, '凭据检查必须在第一轮快试记账之前');
+  const early = fn.slice(checkAt, firstMiss);
+  assert.match(early, /writeStatus\("NEED_PASSWORD"/);
+  assert.match(early, /quickTries = 0;/);
+  assert.match(early, /return;/);
+  // 发单前已有同一判据拦截，早查不会把旧账误当成本次失败
+  assert.match(daemon, /if \(failStreak >= 1 && targetDisabledByCredentials\(best\.ssid\)\)/);
+});
+
+test('v1.41 主网被系统换到与副链同频段时主动让位，下一拍在互补频段重建', () => {
+  const daemon = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/DualWifiDaemon.java'), 'utf8');
+  const cycle = daemon.slice(daemon.indexOf('private static void cycle(boolean changed)'),
+      daemon.indexOf('private static void clearSecondaryState()'));
+  assert.match(cycle, /primaryBand != 0 && currentBand\.get\(\) == primaryBand/);
+  const hit = cycle.indexOf('currentBand.get() == primaryBand');
+  const rel = cycle.indexOf('releaseCurrent();', hit);
+  assert.ok(rel > hit && rel < hit + 500, '撞频时主动释放副链');
+  assert.match(cycle.slice(hit, hit + 700), /writeStatus\("RECONNECTING"/);
+  assert.match(cycle.slice(hit, hit + 500), /scheduleCycle\(300\)/);
+  assert.ok(rel < cycle.indexOf('if (secondary.get() != null) { sampleStatus(); return; }'),
+    '撞频处理必须在「有副链就只采样」之前');
 });

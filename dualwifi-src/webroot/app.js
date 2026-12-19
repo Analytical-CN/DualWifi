@@ -1057,6 +1057,7 @@
     // 版本号来自 status 的 version（守护/CLI 从 module.prop 读），页面不写死版本。
     if (typeof data.version === 'string' && /^v[0-9A-Za-z._-]{1,31}$/.test(data.version)) {
       $('version').textContent = data.version;
+      if ($('about-ver')) $('about-ver').textContent = data.version;
     }
     // A fresh status snapshot supersedes connected/portal flags from an older scan.
     rows.forEach((row) => { row.connected = false; row.portal = false; row.role = ''; });
@@ -1949,6 +1950,48 @@
     closeApps(false);
     closePassword();
   });
+
+  /* ---- 关于卡：外链能开新窗口就开，被 WebView 拦截就复制链接并原地闪一下副标题 ---- */
+  function copyPlainText(text) {
+    let ta = null;
+    try {
+      ta = document.createElement('textarea');
+      ta.value = String(text == null ? '' : text);
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.opacity = '0'; ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      return !!document.execCommand('copy');
+    } catch (_) { return false; }
+    finally { try { if (ta && ta.parentNode) ta.parentNode.removeChild(ta); } catch (_) {} }
+  }
+  let aboutFlashTimer = 0;
+  function flashAboutSub(item, text) {
+    const sub = item ? item.querySelector('.t > span') : null;
+    if (!sub) return;
+    if (sub.dataset.base == null) sub.dataset.base = sub.textContent;
+    sub.textContent = text;
+    clearTimeout(aboutFlashTimer);
+    aboutFlashTimer = setTimeout(() => {
+      if (sub.dataset.base != null) sub.textContent = sub.dataset.base;
+      delete sub.dataset.base;
+    }, 1400);
+  }
+  function openAboutLink(event) {
+    const item = event.target && event.target.closest ? event.target.closest('.about-item[data-url]') : null;
+    if (!item) return;
+    const url = item.getAttribute('data-url') || '';
+    // 只允许仓库链接，防止标记被改后变成任意跳转。
+    if (!url.startsWith('https://github.com/Analytical-CN/DualWifi')) return;
+    let opened = null;
+    try { opened = window.open(url, '_blank', 'noopener'); } catch (_) { opened = null; }
+    if (!opened) {
+      if (copyPlainText(url)) flashAboutSub(item, '链接已复制');
+      else toast('请手动访问 ' + url);
+    }
+  }
+  const aboutCard = $('about-card');
+  if (aboutCard) aboutCard.addEventListener('click', openAboutLink);
 
   if (hasBridge) boot();
   else {
