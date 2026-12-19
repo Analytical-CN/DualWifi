@@ -2,10 +2,13 @@ package com.feedbooster.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -13,10 +16,12 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -149,6 +154,9 @@ public final class MainActivity extends Activity {
     tvAddr.setTypeface(Typeface.MONOSPACE);
     statusCard.addView(tvAddr);
     root.addView(statusCard);
+
+    // 支持开发卡片（醒目，置于状态卡与配置卡之间）
+    root.addView(buildDonateCard());
 
     // 配置卡片
     LinearLayout configCard = card();
@@ -291,6 +299,9 @@ public final class MainActivity extends Activity {
         "https://github.com/Analytical-CN/DualWifi/issues"));
     card.addView(aboutItem("开源许可", "AGPL-3.0 · 点按查看许可全文",
         "https://github.com/Analytical-CN/DualWifi/blob/main/LICENSE"));
+    card.addView(aboutRow("支持开发", "微信扫码支持作者 · 点按查看二维码", new Runnable() {
+      @Override public void run() { showDonateDialog(); }
+    }));
 
     aboutGroup(card, "致谢");
     card.addView(aboutItem("hev-socks5-tunnel", "TUN 转发组件 · MIT（客户端侧）", null));
@@ -319,6 +330,12 @@ public final class MainActivity extends Activity {
   }
 
   private LinearLayout aboutItem(String title, String sub, final String url) {
+    return aboutRow(title, sub, url == null ? null : new Runnable() {
+      @Override public void run() { openUrl(url); }
+    });
+  }
+
+  private LinearLayout aboutRow(String title, String sub, final Runnable action) {
     LinearLayout row = new LinearLayout(this);
     row.setOrientation(LinearLayout.HORIZONTAL);
     row.setGravity(Gravity.CENTER_VERTICAL);
@@ -346,7 +363,7 @@ public final class MainActivity extends Activity {
     text.addView(s);
     row.addView(text, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-    if (url != null) {
+    if (action != null) {
       TextView go = new TextView(this);
       go.setText("›");
       go.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
@@ -355,10 +372,124 @@ public final class MainActivity extends Activity {
       row.setClickable(true);
       row.setFocusable(true);
       row.setOnClickListener(new View.OnClickListener() {
-        @Override public void onClick(View v) { openUrl(url); }
+        @Override public void onClick(View v) { action.run(); }
       });
     }
     return row;
+  }
+
+  /** 支持开发卡片：微信绿渐变底，左侧文字 + 右侧二维码缩略图，点按放大。 */
+  private LinearLayout buildDonateCard() {
+    LinearLayout card = new LinearLayout(this);
+    card.setOrientation(LinearLayout.HORIZONTAL);
+    card.setGravity(Gravity.CENTER_VERTICAL);
+    card.setPadding(dp(16), dp(14), dp(14), dp(14));
+    GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+        new int[]{0xFF07C160, 0xFF059B4C});
+    bg.setCornerRadius(dp(18));
+    card.setBackground(bg);
+    card.setElevation(dp(3));
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    clp.setMargins(0, 0, 0, dp(14));
+    card.setLayoutParams(clp);
+
+    LinearLayout text = new LinearLayout(this);
+    text.setOrientation(LinearLayout.VERTICAL);
+    TextView t = new TextView(this);
+    t.setText("支持开发");
+    t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+    t.setTypeface(Typeface.DEFAULT_BOLD);
+    t.setTextColor(Color.WHITE);
+    text.addView(t);
+    TextView s = new TextView(this);
+    s.setText("如果 FeedBooster 对你有用，\n欢迎扫码请开发者喝杯咖啡");
+    s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+    s.setTextColor(0xEEFFFFFF);
+    s.setPadding(0, dp(4), 0, 0);
+    s.setLineSpacing(dp(2), 1f);
+    text.addView(s);
+    TextView hint = new TextView(this);
+    hint.setText("微信扫码 · 点按放大二维码  ›");
+    hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+    hint.setTextColor(0xCCFFFFFF);
+    hint.setPadding(0, dp(8), 0, 0);
+    text.addView(hint);
+    card.addView(text, new LinearLayout.LayoutParams(
+        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+    ImageView qr = new ImageView(this);
+    qr.setImageResource(R.drawable.donate_qr);
+    qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    qr.setBackground(roundRect(Color.WHITE, 0, 12));
+    int pad = dp(4);
+    qr.setPadding(pad, pad, pad, pad);
+    LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(dp(92), dp(92));
+    qlp.setMargins(dp(12), 0, 0, 0);
+    card.addView(qr, qlp);
+
+    View.OnClickListener open = new View.OnClickListener() {
+      @Override public void onClick(View v) { showDonateDialog(); }
+    };
+    card.setOnClickListener(open);
+    qr.setOnClickListener(open);
+    return card;
+  }
+
+  /** 点击放大收款二维码的弹窗；点任意处关闭。 */
+  private void showDonateDialog() {
+    final Dialog d = new Dialog(this);
+    d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setGravity(Gravity.CENTER_HORIZONTAL);
+    box.setPadding(dp(18), dp(18), dp(18), dp(16));
+    box.setBackground(roundRect(C_CARD, 0, 20));
+
+    TextView t = new TextView(this);
+    t.setText("支持开发");
+    t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+    t.setTypeface(Typeface.DEFAULT_BOLD);
+    t.setTextColor(C_TEXT);
+    box.addView(t);
+
+    TextView s = new TextView(this);
+    s.setText("微信扫码，或截屏后在微信里长按识别");
+    s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+    s.setTextColor(C_SUB);
+    s.setPadding(0, dp(4), 0, dp(10));
+    box.addView(s);
+
+    DisplayMetrics dm = getResources().getDisplayMetrics();
+    int w = (int) (dm.widthPixels * 0.80f);
+    int maxH = (int) (dm.heightPixels * 0.58f);
+    int imgW = w - dp(36);
+    int imgH = Math.min((int) (imgW * 1.3617f), maxH);
+    ImageView qr = new ImageView(this);
+    qr.setImageResource(R.drawable.donate_qr);
+    qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    box.addView(qr, new LinearLayout.LayoutParams(imgW, imgH));
+
+    TextView foot = new TextView(this);
+    foot.setText("感谢支持 · Analytical_CN");
+    foot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+    foot.setTextColor(C_SUB);
+    foot.setPadding(0, dp(8), 0, 0);
+    box.addView(foot);
+
+    box.setOnClickListener(new View.OnClickListener() {
+      @Override public void onClick(View v) { d.dismiss(); }
+    });
+
+    d.setContentView(box);
+    Window dw = d.getWindow();
+    if (dw != null) {
+      dw.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+      WindowManager.LayoutParams lp = dw.getAttributes();
+      lp.width = w;
+      dw.setAttributes(lp);
+    }
+    d.show();
   }
 
   private void openUrl(String url) {
