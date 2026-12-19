@@ -83,6 +83,9 @@ public final class WebUiCli {
     if (args.length <= 2 && "portal-owner".equals(args[0])) {
       return portalOwner(args.length == 2 ? args[1] : null);
     }
+    if (args.length == 2 && "secondary-fallback".equals(args[0])) {
+      return secondaryFallback(args[1]);
+    }
     if (args.length != 1) throw new IllegalArgumentException("expected one action");
     switch (args[0]) {
       // status 的常规路径由 webui.sh 直接读文件返回，不启 JVM；这里只处理
@@ -1003,6 +1006,19 @@ public final class WebUiCli {
         .put("hasToken", token.matches(TUNNEL_TOKEN_RE))
         .put("capture", t.optBoolean("capture", false))
         .put("captureApps", capApps);
+  }
+
+  /** 可选开关：所选第二 WiFi 等不到时临时换网（所选回来自动切回）。只改顶层键，
+   *  不改 primary/secondary 段（避免和用户选择互相覆盖）。 */
+  private static JSONObject secondaryFallback(String value) throws Exception {
+    if (!"on".equals(value) && !"off".equals(value)) {
+      throw new IllegalArgumentException("secondary fallback value must be on or off");
+    }
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    prefs.put("secondaryFallback", "on".equals(value));
+    writeAtomic(PREFS, prefs.toString());
+    return new JSONObject().put("ok", true).put("secondaryFallback", "on".equals(value));
   }
 
   /** 应用选择器数据源：有网络权限、非本模块的已安装应用（按名称排序）。按需调用，不缓存。 */

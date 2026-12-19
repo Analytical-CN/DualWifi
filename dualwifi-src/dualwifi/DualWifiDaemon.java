@@ -140,6 +140,18 @@ public final class DualWifiDaemon {
   private static boolean primaryPortal, primaryValidated;
   private static boolean validated;
   private static Preference secondPref = new Preference("", 0);
+  /** 可选开关（preferences.json 顶层 secondaryFallback，默认 false）：所选第二 WiFi 连续
+   *  FALLBACK_AFTER_MS 扫不到时，先用其它已保存网络顶上（fallbackActive=true）；所选 SSID
+   *  一重新出现在扫描里就释放临时网络、切回所选。关闭时只等所选 SSID（v1.37 行为）。 */
+  private static volatile boolean secondaryFallbackPref = false;
+  private static final long FALLBACK_AFTER_MS = 90000L;
+  private static boolean fallbackActive = false;
+  private static long targetMissingSince = 0L;
+  /** 回退模式下复查所选 SSID 是否回来：本轮探测发 start-scan 的时刻（0=没有待读结果）。 */
+  private static long fallbackProbeAt = 0L;
+  private static final long FALLBACK_PROBE_SETTLE_MS = 3500L;
+  private static final long FALLBACK_RECHECK_EVERY_MS = 18000L;
+  private static long lastFallbackCheckAt = 0L;
   private static String portalResult = "";
   private static long portalTs;
   private static String lastState = "STARTING", lastSsid = "", lastNote = "";
@@ -491,11 +503,26 @@ public final class DualWifiDaemon {
       // 这里不再把模式降到 0：释放回调后已无申请单，降模式纯属多余，
       // 反而会让系统在 0↔1 之间反复重启并发能力，请求必然赶不上就绪。
       // 重复点同一目标时 already-UP 的链路必须原样保留，否则一拆一建就是"开一个关一个"。
+      fallbackActive = false;
+      targetMissingSince = 0;
+      fallbackProbeAt = 0;
       releaseCurrent();
       quickTries = 0;
       lastTried = null;
       log("target changed → release old link");
     }
+    // 关掉“等不到临时换网”时，正在用的临时网络立即撤掉，回到只等所选 SSID。
+    if (fallbackActive && !secondaryFallbackPref) {
+      fallbackActive = false;
+      targetMissingSince = 0;
+      fallbackProbeAt = 0;
+      quickTries = 0;
+      lastTried = null;
+      log("secondary fallback turned off → release fallback link");
+      releaseCurrent();
+    }
+    // 回退模式：定期探测所选 SSID 是否回来，回来就释放临时网络，本周期立刻重新选它。
+    if (fallbackActive && secondaryFallbackPref) recheckPreferredTarget();
     if (secondary.get() != null) { sampleStatus(); return; }
     ensureTarget();
   }
@@ -533,6 +560,45 @@ public final class DualWifiDaemon {
     // 通知栏里那条"已连接"必须跟着改口，否则断链后它还会骗人说两条都在。
     notifyOnce("lost", "双WiFi已断开", "第二条链路已断开，正在自动重连");
     writeStatus("LOST", "", 0, "");
+  }
+
+  /** 回退模式复查：双接口同时在线时系统不做常规扫描（实测缓存 Age 只涨不新），
+   *  所以按间隔主动要一轮 start-scan，几秒后读结果——看到所选 SSID 就释放临时链路切回。 */
+  private static void recheckPreferredTarget() {
+    if (!secondaryFallbackPref || secondPref.ssid.isEmpty()) return;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (fallbackProbeAt == 0L) {
+      if (now - lastFallbackCheckAt < FALLBACK_RECHECK_EVERY_MS) return;
+      lastFallbackCheckAt = now;
+      fallbackProbeAt = now;
+      log("fallback recheck: start-scan looking for " + secondPref.ssid);
+      runCmd("cmd wifi start-scan");
+      handler.postDelayed(new Runnable() {
+        @Override public void run() { scheduleCycle(0); }
+      }, FALLBACK_PROBE_SETTLE_MS);
+      return;
+    }
+    if (now - fallbackProbeAt < FALLBACK_PROBE_SETTLE_MS - 500L) return;
+    fallbackProbeAt = 0L;
+    Map<String, Scan> scan = readScanResults();
+    int wantBand = secondPref.band != 0 ? secondPref.band
+        : (primaryBand == BAND_5G ? BAND_2G : BAND_5G);
+    for (Scan sc : scan.values()) {
+      if (!sc.ssid.equals(secondPref.ssid) || sc.band != wantBand) continue;
+      if (sc.ageMs >= 0 && sc.ageMs > SCAN_TTL_PICK_MS) continue;
+      if (sc.rssi < MIN_RSSI - 10) continue;
+      log("preferred target " + secondPref.ssid + " is back (" + sc.bssid + " " + sc.rssi
+          + ") → release fallback link and switch back");
+      fallbackActive = false;
+      targetMissingSince = 0;
+      fallbackProbeAt = 0;
+      quickTries = 0;
+      lastTried = null;
+      releaseCurrent();
+      scheduleCycle(200);
+      return;
+    }
+    log("fallback recheck: " + secondPref.ssid + " still not seen");
   }
 
   private static void sampleStatus() {
@@ -712,10 +778,20 @@ public final class DualWifiDaemon {
         scheduleCycle(15000);
         return;
       }
-      // 用户明确指定第二 WiFi 时不再“等 90 秒放宽到其它已保存网络”：那会在热点短暂
-      // 消失后悄悄连上同 SSID 的另一频段（看起来成功，实际不是用户选的网络）并且
-      // 一直占着副链不回切。现在只等所选 SSID，扫不到就保持 SEARCHING/NO_CANDIDATE
-      // 重试，等它重新出现自动连上。
+      // 可选“等不到临时换网”：仅当用户开关开启时，所选 SSID 连续 FALLBACK_AFTER_MS 扫不到
+      // 才放宽到其它已保存网络顶上（fallbackActive）；所选 SSID 一回来就切回（recheck）。
+      if (secondaryFallbackPref && !fallbackActive && !secondPref.ssid.isEmpty()) {
+        if (targetMissingSince == 0) targetMissingSince = now;
+        if (now - targetMissingSince >= FALLBACK_AFTER_MS) {
+          log("selected target " + secondPref.ssid + " unavailable " + (now - targetMissingSince)
+              + "ms → fallback to any saved network (will switch back when it returns)");
+          fallbackActive = true;
+          targetMissingSince = 0;
+          lastFallbackCheckAt = 0;
+          scheduleCycle(200);
+          return;
+        }
+      }
       // 本轮扫描里没有候选。分两种情况：池子里最近出现过（采样漏了，再扫还能等到），
       // 或压根没出现过（这个频段现在真的没这个网络）。
       // 扫描与多链路模式无关，这里不降 mode：频繁改模式会让系统内部状态刷新不过来、
@@ -765,6 +841,7 @@ public final class DualWifiDaemon {
     }
     // 有候选了：连续的"没候选"计时归零，下次缺链要重新从零算起。
     noCandidateSince = 0;
+    targetMissingSince = 0;
     // 连续失败时，这一轮扫到的接入点多半只是采样残留。系统发单只认当前扫描缓存
     // （池子里记着的发不出去），所以先重扫一次，让缓存吐出同频段的其它接入点再挑。
     if (failStreak >= 2 && now - lastScanAt > 10000) {
@@ -1596,7 +1673,7 @@ public final class DualWifiDaemon {
     for (Scan s : scan.values()) {
       if (s.band != band || s.ageMs < 0) continue;
       if (!saved.ssids.contains(s.ssid)) continue;
-      if (!secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;
+      if (!fallbackActive && !secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;
       if (newest < 0 || s.ageMs < newest) newest = s.ageMs;
     }
     return newest;
@@ -1692,7 +1769,8 @@ public final class DualWifiDaemon {
       if (!saved.ssids.contains(ssid)) continue;         // 未保存 → 会要求输密码，跳过
       if (s.band != wantBand) continue;                  // 只要与目标频段互补的
       // 回退模式：目标持续不可用时放宽到任意已保存网络（仍按常规 RSSI 门槛，不加点选加权）。
-      if (!secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;  // 用户点选的 SSID 才连，不偷偷换网
+      // 用户点选的 SSID 才连；只有开启“等不到临时换网”且已进入回退模式时才放宽到其它已保存网络。
+      if (!fallbackActive && !secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;
       if (ssid.equals(primarySsid) && primaryBand == s.band) continue;
       // 新鲜度门（判据见 SCAN_TTL_PICK_MS）：系统发单后只认它自己那轮扫描，
       // 缓存里留着、系统已经扫不到的接入点，发出去就是白等超时。
@@ -2569,6 +2647,11 @@ public final class DualWifiDaemon {
       // relay 配置用默认值兜底；解析失败（文件写坏）保持上一份可用配置，不静默改用户设置。
       relayPref = RelayPref.from(json);
       tunnelPref = TunnelPref.from(json);
+      boolean fb = json.optBoolean("secondaryFallback", false);
+      if (fb != secondaryFallbackPref) {
+        secondaryFallbackPref = fb;
+        log("secondary fallback " + (fb ? "on" : "off"));
+      }
       return changed;
     } catch (Exception e) {
       // 读坏了不能把坏状态记进缓存：下一轮必须重读，否则用户改了目标也永远看不见。
@@ -3241,6 +3324,9 @@ public final class DualWifiDaemon {
           .put("splitActive", relaySplitActive).put("splitUidCount", relayAppliedUids)
           .put("error", relayError);
       JSONObject tunnelView = buildTunnelView();
+      JSONObject fallbackView = new JSONObject()
+          .put("enabled", secondaryFallbackPref)
+          .put("active", fallbackActive);
       JSONObject json = new JSONObject()
           .put("schema", SCHEMA)
           .put("writer", android.os.Process.myPid())
@@ -3254,6 +3340,7 @@ public final class DualWifiDaemon {
           .put("portalOwner", portalOwner)
           .put("relay", relayView)
           .put("tunnel", tunnelView)
+          .put("fallback", fallbackView)
           // ---- v1.12 兼容键：只给旧面板/旧 CLI 读，不再承载新语义 ----
           .put("state", lastState).put("ssid", lastSsid).put("band", lastBand)
           .put("primary", primarySsid).put("primaryBand", primaryBand)
@@ -3447,6 +3534,11 @@ public final class DualWifiDaemon {
         final Handler h = handler;
         if (h != null) h.post(new Runnable() {
           @Override public void run() { readPreferences(); syncRelay(); syncTunnel(); }
+        });
+      } else if (argv.get(0).startsWith("secondary-fallback")) {
+        final Handler h = handler;
+        if (h != null) h.post(new Runnable() {
+          @Override public void run() { readPreferences(); scheduleCycle(150); }
         });
       }
     } catch (Throwable t) {

@@ -1810,16 +1810,44 @@ test('等待系统结果期间面板自动刷新，且只在等待态轮询', ()
   assert.ok(renderEnd.startsWith('    controls();\n    syncLoading();\n    syncWatch();'), 'render 结束要同步加载态与等待态');
 });
 
-test('第二 WiFi 只连用户点选的 SSID：扫不到就等它重试，不偷偷回退到其它网络', () => {
-  // 回归：热点短暂消失 90 秒后，旧逻辑会回退并优先连“主网同 SSID 的另一频段”，
-  // 结果副链被 WHUT-DORM 2.4G 占住、用户选的 gtpro 热点再也回不来。
-  assert.ok(!daemon.includes('fallbackActive'), '不再有静默换网的回退开关');
-  assert.ok(!daemon.includes('FALLBACK_AFTER_MS'), '不再有 90 秒放宽计时');
-  assert.ok(daemon.includes('if (!secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;'),
-    'pick 必须只保留用户点选的 SSID');
-  assert.ok(daemon.includes('if (!secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;'),
-    '候选池兜底同样只保留用户点选的 SSID');
-  assert.ok(daemon.includes('不再“等 90 秒放宽到其它已保存网络”'), '注释保留原因，防回退改动');
+test('可选回退开关：默认只等所选 SSID；开启后 90 秒等不到才临时换网，所选回来切回', () => {
+  assert.match(daemon, /FALLBACK_AFTER_MS = 90000L/);
+  assert.match(daemon, /private static volatile boolean secondaryFallbackPref = false;/);
+  // 默认（开关关）只认用户点选 SSID；只有 fallbackActive 才放宽
+  assert.ok(daemon.includes('if (!fallbackActive && !secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;'),
+    'pick：未回退只认点选 SSID，回退时可临时换网');
+  assert.ok(daemon.includes('if (!fallbackActive && !secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;'),
+    '候选池兜底同一规则');
+  assert.match(daemon, /if \(secondaryFallbackPref && !fallbackActive && !secondPref\.ssid\.isEmpty\(\)\) \{/);
+  assert.match(daemon, /fallbackActive = true;[\s\S]{0,120}scheduleCycle\(200\);/);
+  // 所选 SSID 回来 → 释放临时链路切回
+  const rc = daemon.slice(daemon.indexOf('private static void recheckPreferredTarget'),
+    daemon.indexOf('private static void sampleStatus'));
+  assert.match(rc, /sc\.ssid\.equals\(secondPref\.ssid\)/);
+  assert.match(rc, /fallbackActive = false;/);
+  assert.ok(rc.indexOf('releaseCurrent();') > rc.indexOf('fallbackActive = false;'), '先清回退标志再释放临时链路');
+  assert.match(rc, /cmd wifi start-scan/, '双链路下需主动扫描才能发现所选回来');
+  // 关开关立即撤掉临时链路
+  assert.match(daemon, /if \(fallbackActive && !secondaryFallbackPref\) \{/);
+  // 状态发布：fallback {enabled, active}
+  assert.match(daemon, /\.put\("fallback", fallbackView\)/);
+  assert.match(daemon, /\.put\("enabled", secondaryFallbackPref\)\s*\n\s*\.put\("active", fallbackActive\)/);
+  // 偏好读顶层键，面板命令/事件/控件齐全
+  assert.match(daemon, /json\.optBoolean\("secondaryFallback", false\)/);
+  assert.match(cli, /"secondary-fallback"\.equals\(args\[0\]\)/);
+  assert.match(cli, /prefs\.put\("secondaryFallback", "on"\.equals\(value\)\)/);
+  assert.match(cli, /secondary fallback value must be on or off/);
+  assert.match(app, /case 'secondary-fallback':/);
+  assert.match(app, /request\('secondary-fallback', \[next \? 'on' : 'off'\]\)/);
+  assert.match(app, /fallback = readFallback\(raw\.fallback\)/);
+  assert.match(app, /renderFallback\(\);/);
+  assert.match(app, /\$\('fallback-toggle'\)\.addEventListener\('click', toggleFallback\)/);
+  for (const id of ['fallback-toggle', 'fallback-state']) {
+    assert.ok(html.includes('id="' + id + '"'), '缺少 #' + id);
+    assert.ok(app.includes("'" + id + "'"), 'controls 未纳入 #' + id);
+  }
+  // 开关切换后守护通道要立即重排周期（不用等 20 秒 tick）
+  assert.match(daemon, /startsWith\("secondary-fallback"\)[\s\S]{0,200}scheduleCycle\(150\)/);
 });
 
 test('常驻通知由模块浏览器发 ongoing 通知，守护广播更新，不轮询补回', () => {

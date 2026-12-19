@@ -234,6 +234,16 @@
         <section class="card about">
           <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 9.3a13.2 13.2 0 0 1 17.2 0"/><path d="M6.5 12.8a8.8 8.8 0 0 1 11 0"/><circle cx="12" cy="17" r="1.2" fill="currentColor" stroke="none"/></svg></span>双频并联</div>
           <p class="card-desc">主 WLAN 保持不动，在互补频段上并行建立一条扩展链路。面板只调用本机模块接口，不访问门户网页，也不收集或重放登录凭据。</p>
+          <div class="relay-row">
+            <div class="relay-info">
+              <div class="relay-name">等不到所选网络时临时换网</div>
+              <div class="relay-sub" id="fallback-state">已关闭（只等所选网络）</div>
+            </div>
+            <button type="button" class="switch" id="fallback-toggle" role="switch" aria-checked="false" aria-label="等不到所选网络时临时换网" disabled>
+              <span class="switch-track" aria-hidden="true"><span class="switch-knob"></span></span>
+            </button>
+          </div>
+          <p class="hint">开启后：所选的第二 WiFi 连续约 90 秒扫不到，会先用其它已保存网络顶上；所选网络重新出现后自动切回。关闭则一直等所选网络。</p>
           <p class="card-foot">GPL-3.0 · 状态与配置都落在设备本地</p>
         </section>
       </section>

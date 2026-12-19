@@ -197,6 +197,7 @@
     ['tunnel local port must be 1024..65535', '本地代理端口需在 1024–65535 之间。'],
     ['tunnel token required', '请先填写访问令牌并保存。'],
     ['invalid tunnel token', '令牌只能包含字母、数字和 . _ ~ + / = -，最多 128 个字符。'],
+    ['secondary fallback value must be on or off', '开关参数无效，请刷新面板后重试。'],
     ['tunnel capture value must be on or off', '开关参数无效，请刷新面板后重试。']
   ]);
 
@@ -279,6 +280,11 @@
       case 'tunnel-capture-add': case 'tunnel-capture-remove':
         if (args.length === 1 && validPackage(args[0])) {
           return command + ' ' + action + " '" + args[0] + "'";
+        }
+        break;
+      case 'secondary-fallback':
+        if (args.length === 1 && (args[0] === 'on' || args[0] === 'off')) {
+          return command + ' secondary-fallback ' + args[0];
         }
         break;
       case 'portal':
@@ -489,7 +495,7 @@
     }
     for (const id of ['proxy-toggle', 'split-toggle', 'proxy-port', 'proxy-port-save', 'split-add',
       'tunnel-toggle', 'tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port', 'tunnel-save',
-      'capture-toggle', 'capture-add']) {
+      'capture-toggle', 'capture-add', 'fallback-toggle']) {
       const el = $(id);
       if (el) el.disabled = busy || !ready;
     }
@@ -565,6 +571,8 @@
     state: 'off', paths: 0, localRunning: false, error: '',
     captureEnabled: false, captureApps: [], captureActive: false, captureUidCount: 0, captureError: '' };
   let tunnelSig = '';
+  let fallback = { enabled: false, active: false };
+  let fallbackSig = '';
   let captureAppsSig = '';
   let appSheetTarget = 'relay';
   function readTunnel(value) {
@@ -710,6 +718,31 @@
       const reply = await request(next ? 'tunnel-on' : 'tunnel-off');
       applyTunnelReply(reply);
       toast(next ? '多路径隧道已开启' : '多路径隧道已关闭');
+    });
+  }
+
+  function readFallback(value) {
+    const f = value && typeof value === 'object' ? value : {};
+    return { enabled: f.enabled === true, active: f.active === true };
+  }
+  function renderFallback() {
+    const sig = fallback.enabled + '|' + fallback.active;
+    if (sig === fallbackSig) return;
+    fallbackSig = sig;
+    $('fallback-toggle').setAttribute('aria-checked', fallback.enabled ? 'true' : 'false');
+    $('fallback-state').textContent = !fallback.enabled ? '已关闭（只等所选网络）'
+      : fallback.active ? '已开启 · 正在用临时网络顶着，所选回来即切回' : '已开启 · 等不到所选时会临时换网';
+  }
+  function toggleFallback() {
+    if (busy || !hasBridge || !ready) return;
+    const next = !fallback.enabled;
+    operate(next ? '正在开启临时换网…' : '正在关闭临时换网…', async () => {
+      const reply = await request('secondary-fallback', [next ? 'on' : 'off']);
+      fallback = { enabled: reply && reply.secondaryFallback === true, active: next ? fallback.active : false };
+      fallbackSig = '';
+      renderFallback();
+      toast(next ? '已开启：等不到所选网络时先连其它网络' : '已关闭：只等所选网络');
+      scheduleRelayRefresh();
     });
   }
 
@@ -1020,6 +1053,7 @@
     // 副链转发是可选加法字段：旧状态文件没有它时按全部关闭处理，不猜运行态。
     relay = readRelay(raw.relay, data.running === true);
     tunnel = readTunnel(raw.tunnel);
+    fallback = readFallback(raw.fallback);
     // 版本号来自 status 的 version（守护/CLI 从 module.prop 读），页面不写死版本。
     if (typeof data.version === 'string' && /^v[0-9A-Za-z._-]{1,31}$/.test(data.version)) {
       $('version').textContent = data.version;
@@ -1049,6 +1083,7 @@
     renderPortalOwner((raw.portalOwner || status.portalOwner) === 'module' ? 'module' : 'system');
     renderRelay();
     renderTunnel();
+    renderFallback();
     $('service-hint').hidden = !down;
     if (down) {
       badge(data.stale ? '服务无响应' : '服务未运行', 'error');
@@ -1816,6 +1851,7 @@
 
   /* ---- 多路径隧道：开关 / 保存配置 / TUN 接管所选应用 ---- */
   $('tunnel-toggle').addEventListener('click', toggleTunnel);
+  $('fallback-toggle').addEventListener('click', toggleFallback);
   $('tunnel-save').addEventListener('click', saveTunnel);
   $('capture-toggle').addEventListener('click', toggleCapture);
   $('capture-add').addEventListener('click', () => openApps('capture'));
