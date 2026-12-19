@@ -2,6 +2,9 @@ package dualwifi;
 
 import android.content.Context;
 import android.content.pm.ApplicationInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.content.pm.PackageManager;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiConfiguration;
@@ -9,6 +12,11 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Looper;
 import java.io.*;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
@@ -85,6 +93,12 @@ public final class WebUiCli {
     }
     if (args.length == 2 && "secondary-fallback".equals(args[0])) {
       return secondaryFallback(args[1]);
+    }
+    if (args.length == 2 && "primary-policy".equals(args[0])) {
+      return primaryPolicy(args[1]);
+    }
+    if (args.length == 1 && "tunnel-discover".equals(args[0])) {
+      return tunnelDiscover();
     }
     if (args.length != 1) throw new IllegalArgumentException("expected one action");
     switch (args[0]) {
@@ -1048,6 +1062,139 @@ public final class WebUiCli {
     prefs.put("secondaryFallback", "on".equals(value));
     writeAtomic(PREFS, prefs.toString());
     return new JSONObject().put("ok", true).put("secondaryFallback", "on".equals(value));
+  }
+
+  /** 主链路策略：system（跟随系统，默认）/ yield（撞频让位）/ takeover（接管主链）。
+   *  切到 takeover 时把此刻主网身份写进 primaryLock；离开展开时清掉锁，不残留旧目标。 */
+  private static JSONObject primaryPolicy(String value) throws Exception {
+    if (!"system".equals(value) && !"yield".equals(value) && !"takeover".equals(value)) {
+      throw new IllegalArgumentException("primary policy value must be system, yield or takeover");
+    }
+    JSONObject prefs = readJson(PREFS);
+    if (prefs == null) prefs = new JSONObject();
+    prefs.put("primaryPolicy", value);
+    JSONObject lock = null;
+    if ("takeover".equals(value)) {
+      JSONObject stat = readJson(STATUS);
+      JSONObject pl = stat == null ? null : stat.optJSONObject("primaryLink");
+      String ssid = pl == null ? "" : pl.optString("ssid", "");
+      int band = pl == null ? 0 : pl.optInt("band", 0);
+      String bssid = pl == null ? "" : pl.optString("bssid", "");
+      if (pl == null || !pl.optBoolean("present", false) || ssid.isEmpty()
+          || (band != 1 && band != 2)) {
+        throw new IllegalStateException("primary wifi not connected; connect it before takeover");
+      }
+      lock = new JSONObject().put("ssid", ssid).put("band", band).put("bssid", bssid);
+      prefs.put("primaryLock", lock);
+    } else {
+      prefs.remove("primaryLock");
+    }
+    writeAtomic(PREFS, prefs.toString());
+    JSONObject pc = new JSONObject().put("policy", value)
+        .put("lockSsid", lock == null ? "" : lock.optString("ssid", ""))
+        .put("lockBssid", lock == null ? "" : lock.optString("bssid", ""))
+        .put("lockBand", lock == null ? 0 : lock.optInt("band", 0));
+    return new JSONObject().put("ok", true).put("primaryPolicy", value).put("primaryControl", pc);
+  }
+
+  private static final int DISCOVERY_PORT = 18444;
+  private static final String DISCOVERY_MAGIC = "DUALWIFI_FEEDBOOSTER_DISCOVER_V1";
+
+  /** 局域网发现 FeedBooster：在每个 Wi-Fi 网络上发 UDP 广播询问（由系统按该网络选源地址），
+   *  收到回包就返回可达的 host:port（不交换令牌、不改配置）。只读固定端口，1.5 秒上限。 */
+  private static JSONObject tunnelDiscover() throws Exception {
+    ConnectivityManager cm = (ConnectivityManager) systemContext()
+        .getSystemService(Context.CONNECTIVITY_SERVICE);
+    List<Network> targets = new ArrayList<>();
+    Network active = null;
+    if (cm != null) {
+      try { active = cm.getActiveNetwork(); } catch (Throwable ignore) { }
+      try {
+        Network[] all = cm.getAllNetworks();
+        if (all != null) {
+          for (Network n : all) {
+            NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+            if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) targets.add(n);
+          }
+        }
+      } catch (Throwable ignore) { }
+    }
+    List<DatagramSocket> sockets = new ArrayList<>();
+    Map<DatagramSocket, Network> owner = new HashMap<>();
+    byte[] probe = DISCOVERY_MAGIC.getBytes(StandardCharsets.UTF_8);
+    InetSocketAddress broadcast = new InetSocketAddress(
+        InetAddress.getByName("255.255.255.255"), DISCOVERY_PORT);
+    for (Network n : targets) {
+      DatagramSocket s = null;
+      try {
+        s = new DatagramSocket();
+        s.setBroadcast(true);
+        n.bindSocket(s);
+        s.send(new DatagramPacket(probe, probe.length, broadcast));
+        sockets.add(s);
+        owner.put(s, n);
+      } catch (Throwable t) {
+        if (s != null) try { s.close(); } catch (Throwable ignore) { }
+      }
+    }
+    if (sockets.isEmpty()) {
+      DatagramSocket s = null;
+      try {
+        s = new DatagramSocket();
+        s.setBroadcast(true);
+        s.send(new DatagramPacket(probe, probe.length, broadcast));
+        sockets.add(s);
+        owner.put(s, null);
+      } catch (Throwable t) {
+        if (s != null) try { s.close(); } catch (Throwable ignore) { }
+      }
+    }
+    JSONArray found = new JSONArray();
+    Set<String> seen = new HashSet<>();
+    long deadline = System.currentTimeMillis() + 1500L;
+    byte[] buf = new byte[512];
+    while (System.currentTimeMillis() < deadline && !sockets.isEmpty() && found.length() == 0) {
+      for (Iterator<DatagramSocket> it = sockets.iterator(); it.hasNext(); ) {
+        DatagramSocket s = it.next();
+        try {
+          long remain = deadline - System.currentTimeMillis();
+          if (remain <= 0) break;
+          s.setSoTimeout((int) Math.max(50L, Math.min(200L, remain)));
+          DatagramPacket p = new DatagramPacket(buf, buf.length);
+          s.receive(p);
+          JSONObject reply;
+          try {
+            reply = new JSONObject(new String(p.getData(), p.getOffset(), p.getLength(),
+                StandardCharsets.UTF_8));
+          } catch (Exception e) { continue; }
+          if (!"feedbooster".equals(reply.optString("service", ""))) continue;
+          int port = reply.optInt("port", 0);
+          String host = p.getAddress() == null ? "" : p.getAddress().getHostAddress();
+          if (host.isEmpty() || port < 1 || port > 65535) continue;
+          String key = host + ":" + port;
+          if (!seen.add(key)) continue;
+          Network via = owner.get(s);
+          boolean preferred = via != null && via.equals(active);
+          found.put(new JSONObject().put("host", host).put("port", port)
+              .put("preferred", preferred).put("via", via == null ? "" : String.valueOf(via)));
+        } catch (SocketTimeoutException timeout) {
+          // 这一小段没有回包，继续等下一个窗口
+        } catch (Throwable t) {
+          it.remove();
+          try { s.close(); } catch (Throwable ignore) { }
+        }
+      }
+    }
+    for (DatagramSocket s : sockets) try { s.close(); } catch (Throwable ignore) { }
+    if (found.length() == 0) throw new IllegalStateException("discovery_not_found");
+    JSONObject best = found.optJSONObject(0);
+    for (int i = 0; i < found.length(); i++) {
+      JSONObject e = found.optJSONObject(i);
+      if (e != null && e.optBoolean("preferred", false)) { best = e; break; }
+    }
+    return new JSONObject().put("ok", true)
+        .put("host", best.optString("host", "")).put("port", best.optInt("port", 0))
+        .put("found", found);
   }
 
   /** 应用选择器数据源：有网络权限、非本模块的已安装应用（按名称排序）。按需调用，不缓存。 */

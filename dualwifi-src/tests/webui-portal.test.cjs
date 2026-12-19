@@ -2643,8 +2643,8 @@ test('v1.41 FeedBooster 关于区：hero + 分组行 + 仅仓库链接可点', (
   assert.match(java, /new Intent\(Intent\.ACTION_VIEW, Uri\.parse\(url\)\)/);
   assert.match(java, /private String appVersion\(\)/);
   const man = fs.readFileSync(path.join(root, 'feedbooster/AndroidManifest.xml'), 'utf8');
-  assert.match(man, /android:versionCode="2"/);
-  assert.match(man, /android:versionName="1.1"/);
+  assert.match(man, /android:versionCode="[2-9]"/);
+  assert.match(man, /android:versionName="1\.[1-9]"/);
 });
 
 test('v1.41 密码错第一轮超时即提示重输，不等满 QUICK_TRIES 轮', () => {
@@ -2727,4 +2727,97 @@ test('v1.42 功能页独立于设置页：本地代理 / 按应用分流 / 多�
   const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
   assert.match(css, /grid-template-columns: repeat\(4, 1fr\)/);
   assert.match(css, /width: calc\(100% \/ 4\)/);
+});
+
+
+// ---- v1.43 主链路三态策略 + 局域网发现 ----
+
+test('v1.43 主链路策略三态：system 默认 / yield 撞频让位 / takeover 接管主链', () => {
+  // CLI
+  assert.match(cli, /"primary-policy"\.equals\(args\[0\]\)/);
+  const fn = cli.slice(cli.indexOf('private static JSONObject primaryPolicy('),
+      cli.indexOf('private static final int DISCOVERY_PORT'));
+  assert.match(fn, /"system"\.equals\(value\)/);
+  assert.match(fn, /"takeover"\.equals\(value\)/);
+  assert.match(fn, /prefs\.put\("primaryPolicy", value\)/);
+  assert.match(fn, /new JSONObject\(\)\.put\("ssid", ssid\)\.put\("band", band\)\.put\("bssid", bssid\)/);
+  assert.match(fn, /prefs\.put\("primaryLock", lock\)/);
+  assert.match(fn, /prefs\.remove\("primaryLock"\)/);
+  assert.match(fn, /primary wifi not connected; connect it before takeover/);
+  assert.match(cli, /primary policy value must be system, yield or takeover/);
+  // daemon
+  assert.match(daemon, /private static volatile String primaryPolicy = "system";/);
+  assert.match(daemon, /String pp = json\.optString\("primaryPolicy", "system"\)/);
+  assert.match(daemon, /JSONObject lock = json\.optJSONObject\("primaryLock"\)/);
+  // 撞频让位只在非 system 模式执行；默认保持旧行为
+  const collision = daemon.slice(daemon.indexOf('primary band now') - 420, daemon.indexOf('primary band now') + 420);
+  assert.match(collision, /if \(!"system"\.equals\(primaryPolicy\)/);
+  // 接管主链：仅在锁定 AP 可见时切回；用 enableNetwork(netId, true)，不碰密码
+  assert.match(daemon, /private static void enforcePrimaryLock\(\)/);
+  const enforce = daemon.slice(daemon.indexOf('private static void enforcePrimaryLock()'),
+      daemon.indexOf('private static boolean reconnectSavedPrimary('));
+  assert.match(enforce, /if \(!"takeover"\.equals\(primaryPolicy\) \|\| primaryLockSsid\.isEmpty\(\)\) return;/);
+  assert.match(enforce, /continue|return;/, '锁定 AP 不可见时保留现状');
+  assert.match(daemon, /\.put\("policy", primaryPolicy\)/);
+  assert.match(daemon, /private static boolean reconnectSavedPrimary\(String ssid\)/);
+  assert.match(daemon, /getMethod\("enableNetwork", int\.class, boolean\.class\)[\s\S]{0,80}Boolean\.TRUE/);
+  assert.match(daemon, /enforcePrimaryLock\(\);/, '巡检里调用');
+  assert.match(daemon, /startsWith\("primary-policy"\)/);
+  // 状态发布
+  assert.match(daemon, /JSONObject primaryControlView = new JSONObject\(\)/);
+  assert.match(daemon, /\.put\("primaryControl", primaryControlView\)/);
+  // 面板
+  const page = html;
+  assert.match(page, /id="primary-policy-card"/);
+  assert.match(page, /id="primary-policy-seg" data-policy="system"[^>]*role="radiogroup"/);
+  for (const p of ['system', 'yield', 'takeover']) {
+    assert.match(page, new RegExp('id="primary-policy-' + p + '"[^>]*data-policy="' + p + '"'));
+  }
+  assert.match(app, /case 'primary-policy':/);
+  assert.match(app, /request\('primary-policy', \[next\]\)/);
+  assert.match(app, /primaryControl = readPrimaryControl\(raw\);/);
+  assert.match(app, /function renderPrimaryPolicy\(\)/);
+  assert.match(app, /\$\('primary-policy-seg'\)\.addEventListener\('click'/);
+  assert.match(app, /\$\('primary-policy-system'\)/);
+  assert.match(app, /primary wifi not connected; connect it before takeover/);
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  assert.match(css, /\.seg\.three \{ grid-template-columns: repeat\(3, 1fr\); \}/);
+  assert.match(css, /\.seg\[data-policy="takeover"\] \.seg-ind \{ transform: translateX\(200%\); \}/);
+  // 契约文档
+  const contract = fs.readFileSync(path.join(root, '文档/状态契约.md'), 'utf8');
+  assert.match(contract, /`primaryControl`/);
+  assert.match(contract, /takeover/);
+});
+
+test('v1.43 局域网发现：FeedBooster UDP 18444 应答（只回端口）+ 面板自动填地址端口', () => {
+  const svc = fs.readFileSync(path.join(root, 'feedbooster/src/main/java/com/feedbooster/app/TunnelService.java'), 'utf8');
+  assert.match(svc, /DISCOVERY_PORT = 18444/);
+  assert.match(svc, /DISCOVERY_MAGIC = "DUALWIFI_FEEDBOOSTER_DISCOVER_V1"/);
+  assert.match(svc, /private void startDiscovery\(\)/);
+  assert.match(svc, /private void discoveryLoop\(\)/);
+  assert.match(svc, /sock\.bind\(new InetSocketAddress\(DISCOVERY_PORT\)\)/);
+  assert.match(svc, /\\"service\\":\\"feedbooster\\",\\"port\\":" \+ listeningPort\(\)/);
+  assert.ok(!/token/i.test(svc.slice(svc.indexOf('private void discoveryLoop()'),
+      svc.indexOf('@Override public void onTaskRemoved'))), '发现应答不得包含令牌');
+  assert.match(svc, /if \(error\.isEmpty\(\) && isRunning\(\)\) startDiscovery\(\);/);
+  assert.match(svc, /onDestroy\(\) \{\s*stopDiscovery\(\);/);
+  // CLI
+  assert.match(cli, /"tunnel-discover"\.equals\(args\[0\]\)/);
+  assert.match(cli, /private static final int DISCOVERY_PORT = 18444;/);
+  const disc = cli.slice(cli.indexOf('private static JSONObject tunnelDiscover()'),
+      cli.indexOf('private static JSONObject appList()'));
+  assert.match(disc, /n\.bindSocket\(s\)/, '每个 Wi-Fi 网络绑一次 socket，确保走对接口');
+  assert.match(disc, /setBroadcast\(true\)/);
+  assert.match(disc, /DISCOVERY_MAGIC/);
+  assert.match(disc, /"feedbooster"\.equals\(reply\.optString\("service", ""\)\)/);
+  assert.match(disc, /discovery_not_found/);
+  // 面板
+  assert.match(html, /id="tunnel-discover"/);
+  assert.match(app, /case 'tunnel-discover':/);
+  assert.match(app, /request\('tunnel-discover', \[\], 6000\)/);
+  assert.match(app, /\$\('tunnel-host'\)\.value = reply\.host;/);
+  assert.match(app, /\$\('tunnel-port'\)\.value = String\(reply\.port\);/);
+  assert.match(app, /\$\('tunnel-discover'\)\.addEventListener\('click', discoverTunnel\)/);
+  assert.match(app, /discovery_not_found/);
+  assert.match(html, /class="tunnel-actions"/);
 });

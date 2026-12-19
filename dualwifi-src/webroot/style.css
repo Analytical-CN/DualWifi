@@ -578,6 +578,11 @@ button.about-item:active { background: var(--soft-2); transform: scale(.992); }
   pointer-events: none;
 }
 .seg[data-owner="module"] .seg-ind { transform: translateX(100%); }
+/* 三选一（主链路策略）：滑块宽度跟着列数走，位移按列。 */
+.seg.three { grid-template-columns: repeat(3, 1fr); }
+.seg.three .seg-ind { width: calc((100% - 6px) / 3); }
+.seg[data-policy="yield"] .seg-ind { transform: translateX(100%); }
+.seg[data-policy="takeover"] .seg-ind { transform: translateX(200%); }
 .seg-item {
   appearance: none; -webkit-appearance: none; position: relative; z-index: 1;
   border: 0; background: transparent; min-height: 42px; padding: 0 6px;
@@ -639,7 +644,9 @@ button.about-item:active { background: var(--soft-2); transform: scale(.992); }
   width: 100%; min-height: 40px; padding: 8px 10px; font-size: var(--fs-sm); box-sizing: border-box;
 }
 .tunnel-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-#tunnel-save { align-self: flex-start; margin-top: 4px; }
+.tunnel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.tunnel-actions .btn { flex: 0 0 auto; }
+#tunnel-save { align-self: flex-start; }
 #tunnel-error, #capture-error { margin-top: 10px; }
 #capture-add { margin-top: 10px; }
 .tunnel-form input:disabled, .relay-port-edit input:disabled { opacity: .62; }

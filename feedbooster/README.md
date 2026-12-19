@@ -32,7 +32,8 @@ sh feedbooster/build.sh          # 产物：build/feedbooster/feedbooster.apk
 
 1. 安装 APK 到服务端手机（`adb install -r build/feedbooster/feedbooster.apk`）。
 2. 打开 FeedBooster，填写监听端口（默认 18443）与访问令牌，点「保存并启动」；通知栏出现常驻通知即表示在运行。
-3. 在客户端（双 WiFi 模块）的「多路径隧道」里填写：服务器地址 = 服务端手机在两条链路上都可访问到的 IP、端口与令牌一致。
+3. 在客户端（双 WiFi 模块）的「功能 → 多路径隧道」里点「发现局域网服务器」：服务端运行中时会在局域网 UDP 18444 应答，面板自动填入服务器地址与端口；访问令牌仍需按服务端设置手动填写并保存。也可以手动填写服务端手机在两条链路上都可访问到的 IP、端口与令牌。
+   - 局域网发现只回答固定询问串，回包只有服务名与监听端口，不包含令牌；发现线程随服务启停。
 4. 可选：root 设备把 `service.sh` 放到 `/data/adb/service.d/feedbooster.sh`（`chmod 755`），开机自动拉起前台服务。未装该脚本时由 `BootReceiver` 或用户打开应用启动。
 
 ### 调试参数（仅设备，不写入仓库）

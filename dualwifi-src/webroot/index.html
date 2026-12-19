@@ -201,7 +201,10 @@
             </div>
             <label for="tunnel-token">访问令牌</label>
             <input id="tunnel-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" placeholder="首次填写；留空保持不变" disabled>
-            <button type="button" id="tunnel-save" class="btn ghost sm" disabled>保存配置</button>
+            <div class="tunnel-actions">
+              <button type="button" id="tunnel-discover" class="btn ghost sm" disabled>发现局域网服务器</button>
+              <button type="button" id="tunnel-save" class="btn ghost sm" disabled>保存配置</button>
+            </div>
           </div>
           <p class="inline-error" id="tunnel-error" role="status" hidden></p>
           <p class="hint">把下载器、加速器或命令行工具的 SOCKS5 / HTTP 代理指向 127.0.0.1 加本地端口即可（SOCKS5 还支持 UDP ASSOCIATE）；不会自动接管系统流量。服务端程序与用法见仓库 relay-server/。</p>
@@ -234,6 +237,18 @@
           </div>
           <p class="hint" id="portal-owner-hint" hidden></p>
           <p class="hint">系统窗口是 Android 自带的登录页；模块窗口是模块自带浏览器，会从密码保险箱里把账号预先填好，点一下即可登录。系统窗口保留，可随时切回。</p>
+        </section>
+        <section class="card" id="primary-policy-card">
+          <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12h4l2-5 4 10 2-5h5"/><path d="M3.5 19h17"/></svg></span>主链路策略</div>
+          <p class="card-desc">系统默认会自己挑选、切换主 WLAN。选择模块在系统换主网或副链撞频时怎么做。</p>
+          <div class="seg three" id="primary-policy-seg" data-policy="system" role="radiogroup" aria-label="主链路策略">
+            <span class="seg-ind" aria-hidden="true"></span>
+            <button type="button" class="seg-item" id="primary-policy-system" role="radio" data-policy="system" aria-checked="true" disabled>跟随系统</button>
+            <button type="button" class="seg-item" id="primary-policy-yield" role="radio" data-policy="yield" aria-checked="false" disabled>撞频让位</button>
+            <button type="button" class="seg-item" id="primary-policy-takeover" role="radio" data-policy="takeover" aria-checked="false" disabled>接管主链</button>
+          </div>
+          <p class="hint" id="primary-policy-hint" hidden></p>
+          <p class="hint">跟随系统：主网由系统自由切换，副链被拆后自动重建（默认）。撞频让位：主网频段和副链相同时，模块先释放副链并在互补频段重建。接管主链：锁定当前主 WLAN（<span id="primary-lock-name">—</span>），系统若换到别的 Wi-Fi，模块自动切回；锁定的网络暂时扫不到时先保留当前主网，不会把网踢断。</p>
         </section>
         <section class="card" id="fallback-card">
           <div class="card-title"><span class="card-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7.5h11"/><path d="m12 4.5 3 3-3 3"/><path d="M20 16.5H9"/><path d="m12 13.5-3 3 3 3"/></svg></span>自动换网</div>

@@ -10,6 +10,7 @@ import android.os.Looper;
 import android.os.Handler;
 import android.os.PowerManager;
 import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiConfiguration;
 import android.net.wifi.ScanResult;
 import android.net.MacAddress;
 import android.net.wifi.WifiManager;
@@ -144,6 +145,14 @@ public final class DualWifiDaemon {
    *  FALLBACK_AFTER_MS 扫不到时，先用其它已保存网络顶上（fallbackActive=true）；所选 SSID
    *  一重新出现在扫描里就释放临时网络、切回所选。关闭时只等所选 SSID（v1.37 行为）。 */
   private static volatile boolean secondaryFallbackPref = false;
+  /** 主链路策略（preferences.json 顶层 primaryPolicy）：
+   *  system   跟随系统（默认）：主网由系统自由切换，撞频时等系统拆掉再被动重建；
+   *  yield    撞频让位：主网频段与副链相同的时候，模块主动释放副链并在互补频段重建；
+   *  takeover 接管主链：锁定当前主 WLAN（primaryLock），系统换到别的网时切回。 */
+  private static volatile String primaryPolicy = "system";
+  private static String primaryLockSsid = "", primaryLockBssid = "";
+  private static int primaryLockBand = 0;
+  private static long lastLockEnforceAt = 0, lastLockNoteAt = 0;
   private static final long FALLBACK_AFTER_MS = 90000L;
   private static boolean fallbackActive = false;
   private static long targetMissingSince = 0L;
@@ -524,10 +533,12 @@ public final class DualWifiDaemon {
     // 回退模式：定期探测所选 SSID 是否回来，回来就释放临时网络，本周期立刻重新选它。
     if (fallbackActive && secondaryFallbackPref) recheckPreferredTarget();
     // 主网被系统换到与当前副链相同的频段（例如主网从 5G 换到 2.4G 的另一个网络）：
-    // 双 STA 并发要求两条链路分属互补频段，系统接下来必然把副链踢掉。不等它拆，
-    // 自己先让位，下一拍按新主网频段在互补频段重建——不阻止系统自动换主网，只缩短空档。
-    if (secondary.get() != null && primaryBand != 0 && currentBand.get() == primaryBand) {
-      log("primary band now " + bandName(primaryBand)
+    // 双 STA 并发要求两条链路分属互补频段，系统接下来必然把副链踢掉。
+    // 仅「撞频让位」与「接管主链」模式主动先释放再按新互补频段重建；默认（跟随系统）
+    // 保持旧行为：不干预主网，等系统拆掉副链后按原有自愈流程重建。
+    if (!"system".equals(primaryPolicy)
+        && secondary.get() != null && primaryBand != 0 && currentBand.get() == primaryBand) {
+      log("primary policy=" + primaryPolicy + ": primary band now " + bandName(primaryBand)
           + " equals secondary band → release and repick complementary band");
       releaseCurrent();
       lastLostAt = 0;              // 主动让位，不用等系统拆接口的收尾缓冲
@@ -2106,6 +2117,73 @@ public final class DualWifiDaemon {
     catch (ReflectiveOperationException | SecurityException e) { return null; }
   }
 
+  /** 接管主链：系统把主网换到别的 Wi-Fi 时切回锁定的主网。
+   *
+   *  只在锁定的接入点当前扫得到时才动手：锁定网络不在附近时若强行 connect，会把
+   *  正在兜底的主网踢掉、直接失去主网（副链未必承载全部流量），所以先保留现状并记日志。
+   *  切回用系统自己的 enableNetwork(netId, attemptConnect=true)，不自己写配置、不改密码。 */
+  private static void enforcePrimaryLock() {
+    if (!"takeover".equals(primaryPolicy) || primaryLockSsid.isEmpty()) return;
+    if (primarySsid.isEmpty()) return;
+    boolean locked = primaryLockSsid.equals(primarySsid)
+        && (primaryLockBssid.isEmpty() || primaryBssid.isEmpty()
+            || primaryLockBssid.equalsIgnoreCase(primaryBssid));
+    if (locked) return;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastLockEnforceAt < 10000L) return;
+    boolean visible = false, checked = false;
+    try {
+      List<ScanResult> results = wifi.getScanResults();
+      if (results != null) {
+        checked = true;
+        for (ScanResult ap : results) {
+          if (ap == null || ap.SSID == null || !primaryLockSsid.equals(ap.SSID)) continue;
+          if (!primaryLockBssid.isEmpty() && ap.BSSID != null
+              && !primaryLockBssid.equalsIgnoreCase(ap.BSSID)) continue;
+          if (primaryLockBand != 0 && frequencyBand(ap.frequency) != primaryLockBand) continue;
+          visible = true;
+          break;
+        }
+      }
+    } catch (Throwable ignore) { }
+    if (checked && !visible) {
+      if (now - lastLockNoteAt > 60000L) {
+        lastLockNoteAt = now;
+        log("primary lock: primary is " + primarySsid + "/" + primaryBand
+            + " not locked " + primaryLockSsid + "/" + primaryLockBand
+            + " but locked AP not visible → keep current");
+      }
+      return;
+    }
+    lastLockEnforceAt = now;
+    log("primary lock: system changed primary to " + primarySsid + "/" + primaryBand
+        + " → switch back to " + primaryLockSsid + "/" + primaryLockBand);
+    if (!reconnectSavedPrimary(primaryLockSsid)) {
+      log("primary lock: failed to switch back to " + primaryLockSsid);
+    }
+  }
+
+  private static boolean reconnectSavedPrimary(String ssid) {
+    try {
+      List<WifiConfiguration> profiles = wifi.getConfiguredNetworks();
+      if (profiles == null) return false;
+      WifiConfiguration target = null;
+      for (WifiConfiguration c : profiles) {
+        if (c == null || c.networkId < 0) continue;
+        if (!ssid.equals(displaySsid(c.SSID))) continue;
+        target = c;
+        break;
+      }
+      if (target == null) return false;
+      Object ok = WifiManager.class.getMethod("enableNetwork", int.class, boolean.class)
+          .invoke(wifi, target.networkId, Boolean.TRUE);
+      return Boolean.TRUE.equals(ok);
+    } catch (Throwable t) {
+      log("primary lock: enableNetwork failed " + t.getClass().getSimpleName());
+      return false;
+    }
+  }
+
   /**
    * 主网身份只能从"带 isPrimary 标记的 Network"读。
    * 双 STA 下 wifi.getConnectionInfo() 会返回副链信息：照它算 wantBand 会翻频段，
@@ -2233,6 +2311,7 @@ public final class DualWifiDaemon {
         String previousSsid = primarySsid;
         boolean previousPortal = primaryPortal, previousValidated = primaryValidated;
         readPrimary();
+        enforcePrimaryLock();
         if (!previousBssid.equalsIgnoreCase(primaryBssid) || previousPortal != primaryPortal
             || previousValidated != primaryValidated) {
           writeStatus(lastState, lastSsid, lastBand, lastNote);
@@ -2672,6 +2751,24 @@ public final class DualWifiDaemon {
       if (fb != secondaryFallbackPref) {
         secondaryFallbackPref = fb;
         log("secondary fallback " + (fb ? "on" : "off"));
+      }
+      String pp = json.optString("primaryPolicy", "system");
+      if (!"yield".equals(pp) && !"takeover".equals(pp)) pp = "system";
+      if (!pp.equals(primaryPolicy)) {
+        primaryPolicy = pp;
+        log("primary policy " + pp);
+      }
+      JSONObject lock = json.optJSONObject("primaryLock");
+      if ("takeover".equals(primaryPolicy) && lock != null) {
+        String ls = lock.optString("ssid", "");
+        int lb = lock.optInt("band", 0);
+        primaryLockSsid = ls;
+        primaryLockBssid = lock.optString("bssid", "");
+        primaryLockBand = lb == 1 || lb == 2 ? lb : 0;
+      } else if (!"takeover".equals(primaryPolicy)) {
+        primaryLockSsid = "";
+        primaryLockBssid = "";
+        primaryLockBand = 0;
       }
       return changed;
     } catch (Exception e) {
@@ -3348,6 +3445,11 @@ public final class DualWifiDaemon {
       JSONObject fallbackView = new JSONObject()
           .put("enabled", secondaryFallbackPref)
           .put("active", fallbackActive);
+      JSONObject primaryControlView = new JSONObject()
+          .put("policy", primaryPolicy)
+          .put("lockSsid", primaryLockSsid)
+          .put("lockBssid", primaryLockBssid)
+          .put("lockBand", primaryLockBand);
       JSONObject json = new JSONObject()
           .put("schema", SCHEMA)
           .put("writer", android.os.Process.myPid())
@@ -3362,6 +3464,7 @@ public final class DualWifiDaemon {
           .put("relay", relayView)
           .put("tunnel", tunnelView)
           .put("fallback", fallbackView)
+          .put("primaryControl", primaryControlView)
           // ---- v1.12 兼容键：只给旧面板/旧 CLI 读，不再承载新语义 ----
           .put("state", lastState).put("ssid", lastSsid).put("band", lastBand)
           .put("primary", primarySsid).put("primaryBand", primaryBand)
@@ -3556,7 +3659,8 @@ public final class DualWifiDaemon {
         if (h != null) h.post(new Runnable() {
           @Override public void run() { readPreferences(); syncRelay(); syncTunnel(); }
         });
-      } else if (argv.get(0).startsWith("secondary-fallback")) {
+      } else if (argv.get(0).startsWith("secondary-fallback")
+          || argv.get(0).startsWith("primary-policy")) {
         final Handler h = handler;
         if (h != null) h.post(new Runnable() {
           @Override public void run() { readPreferences(); scheduleCycle(150); }

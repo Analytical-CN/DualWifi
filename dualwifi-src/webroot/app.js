@@ -103,6 +103,9 @@
   const panelOf = { link: 'panel-link', diag: 'panel-diag', features: 'panel-features', settings: 'panel-settings' };
   // 显式持有标签/分段按钮引用：元素 id 都在页面里，脚本每个可交互控件都有引用。
   const tabEls = { link: $('tab-link'), diag: $('tab-diag'), features: $('tab-features'), settings: $('tab-settings') };
+  const policyButtons = {
+    system: $('primary-policy-system'), yield: $('primary-policy-yield'), takeover: $('primary-policy-takeover')
+  };
   const ownerButtons = { system: $('portal-owner-system'), module: $('portal-owner-module') };
   let currentTab = 'link';
   const bands = ['1', '2'];
@@ -187,6 +190,9 @@
     ['primary portal login is not currently required', '主 Wi-Fi 当前不在线，请刷新后重试。'],
     ['secondary portal login is not currently required', '副 Wi-Fi 当前不在线，请刷新后重试。'],
     ['relay value must be on or off', '开关参数无效，请刷新面板后重试。'],
+    ['primary policy value must be system, yield or takeover', '主链路策略参数无效，请刷新面板后重试。'],
+    ['primary wifi not connected; connect it before takeover', '尚未连接主 WLAN，先在系统 Wi-Fi 设置里连上主网再选择「接管主链」。'],
+    ['discovery_not_found', '没有发现局域网里的 FeedBooster：请确认服务端已启动，并与本机连在同一局域网。'],
     ['port must be 1024..65535', '端口需在 1024–65535 之间。'],
     ['invalid package name', '应用包名无效。'],
     ['app not installed', '设备上没有这个应用。'],
@@ -291,6 +297,14 @@
         if (args.length === 1 && (args[0] === 'on' || args[0] === 'off')) {
           return command + ' secondary-fallback ' + args[0];
         }
+        break;
+      case 'primary-policy':
+        if (args.length === 1 && ['system', 'yield', 'takeover'].includes(args[0])) {
+          return command + ' primary-policy ' + args[0];
+        }
+        break;
+      case 'tunnel-discover':
+        if (!args.length) return command + ' tunnel-discover';
         break;
       case 'portal':
         if (args.length === 5 && sides.includes(args[0]) && args[1] === 'browser'
@@ -500,7 +514,8 @@
     }
     for (const id of ['proxy-toggle', 'split-toggle', 'proxy-port', 'proxy-port-save', 'split-add',
       'tunnel-toggle', 'tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port', 'tunnel-save',
-      'capture-toggle', 'capture-add', 'fallback-toggle']) {
+      'tunnel-discover', 'capture-toggle', 'capture-add', 'fallback-toggle',
+      'primary-policy-system', 'primary-policy-yield', 'primary-policy-takeover']) {
       const el = $(id);
       if (el) el.disabled = busy || !ready;
     }
@@ -578,6 +593,8 @@
   let tunnelSig = '';
   let fallback = { enabled: false, active: false };
   let fallbackSig = '';
+  let primaryControl = { policy: 'system', lockSsid: '', lockBand: 0 };
+  let primaryControlSig = '';
   let captureAppsSig = '';
   let appSheetTarget = 'relay';
   function readTunnel(value) {
@@ -726,6 +743,20 @@
     });
   }
 
+  function discoverTunnel() {
+    if (busy || !hasBridge || !ready) return;
+    return operate('正在搜索局域网里的 FeedBooster…', async () => {
+      const reply = await request('tunnel-discover', [], 6000);
+      if (!reply || !reply.host || !reply.port) {
+        throw new Error('没有发现局域网里的 FeedBooster：请确认服务端已启动，并与本机连在同一局域网。');
+      }
+      $('tunnel-host').value = reply.host;
+      $('tunnel-port').value = String(reply.port);
+      feedback('已发现 ' + reply.host + ':' + reply.port + '，请填写访问令牌后保存配置。');
+      toast('已发现服务器 ' + reply.host + ':' + reply.port);
+    });
+  }
+
   function readFallback(value) {
     const f = value && typeof value === 'object' ? value : {};
     return { enabled: f.enabled === true, active: f.active === true };
@@ -747,6 +778,59 @@
       fallbackSig = '';
       renderFallback();
       toast(next ? '已开启：等不到所选网络时先连其它网络' : '已关闭：只等所选网络');
+      scheduleRelayRefresh();
+    });
+  }
+
+  const PRIMARY_POLICY_LABEL = { system: '跟随系统', yield: '撞频让位', takeover: '接管主链' };
+  function readPrimaryControl(raw) {
+    const pc = raw && typeof raw.primaryControl === 'object' ? raw.primaryControl : {};
+    const policy = ['system', 'yield', 'takeover'].includes(pc.policy)
+      ? pc.policy : 'system';
+    return {
+      policy,
+      lockSsid: typeof pc.lockSsid === 'string' ? pc.lockSsid : '',
+      lockBand: Number.isSafeInteger(pc.lockBand) ? pc.lockBand : 0
+    };
+  }
+  function renderPrimaryPolicy() {
+    const sig = [primaryControl.policy, primaryControl.lockSsid, primaryControl.lockBand].join('|');
+    if (sig === primaryControlSig) return;
+    primaryControlSig = sig;
+    const seg = $('primary-policy-seg');
+    if (seg) seg.dataset.policy = primaryControl.policy;
+    for (const policy of ['system', 'yield', 'takeover']) {
+      const btn = policyButtons[policy];
+      if (btn) btn.setAttribute('aria-checked', policy === primaryControl.policy ? 'true' : 'false');
+    }
+    const lockName = $('primary-lock-name');
+    if (lockName) {
+      lockName.textContent = primaryControl.lockSsid
+        ? primaryControl.lockSsid + (bandShort[String(primaryControl.lockBand)] ? '（' + bandShort[String(primaryControl.lockBand)] + '）' : '')
+        : '尚未锁定';
+    }
+    const hint = $('primary-policy-hint');
+    if (hint) {
+      const msg = primaryControl.policy === 'takeover'
+        ? (primaryControl.lockSsid
+          ? '已接管主链：固定连接 ' + primaryControl.lockSsid + '；系统换到别的 Wi-Fi 时模块会切回（锁定网络当前扫不到时先保留现状）。'
+          : '尚未锁定主链：请先连上主 WLAN，再切到「接管主链」。')
+        : primaryControl.policy === 'yield'
+          ? '撞频让位：主网换到与副链同频段时，模块先释放副链并在互补频段重建，主网仍由系统自由选择。'
+          : '跟随系统：不主动干预主网，副链被系统拆掉后自动重建（旧行为）。';
+      hint.hidden = false;
+      hint.textContent = msg;
+    }
+  }
+  function setPrimaryPolicy(next) {
+    if (busy || !hasBridge || !ready) return;
+    if (!['system', 'yield', 'takeover'].includes(next) || next === primaryControl.policy) return;
+    return operate('正在切换主链路策略…', async () => {
+      const reply = await request('primary-policy', [next]);
+      primaryControl = readPrimaryControl({ primaryControl: reply.primaryControl });
+      primaryControlSig = '';
+      renderPrimaryPolicy();
+      toast('主链路策略已切换为「' + PRIMARY_POLICY_LABEL[next] + '」');
       scheduleRelayRefresh();
     });
   }
@@ -832,7 +916,8 @@
     if (relayRefreshTimer) return;
     relayRefreshTimer = setTimeout(() => {
       relayRefreshTimer = 0;
-      if (busy || document.visibilityState !== 'visible' || currentTab !== 'features') return;
+      if (busy || document.visibilityState !== 'visible'
+        || (currentTab !== 'features' && currentTab !== 'settings')) return;
       request('status', [], 5000).then((data) => {
         try { renderStatus(data); render(); } catch (_) {}
       }, () => {});
@@ -1059,6 +1144,8 @@
     relay = readRelay(raw.relay, data.running === true);
     tunnel = readTunnel(raw.tunnel);
     fallback = readFallback(raw.fallback);
+    primaryControl = readPrimaryControl(raw);
+    renderPrimaryPolicy();
     // 版本号来自 status 的 version（守护/CLI 从 module.prop 读），页面不写死版本。
     if (typeof data.version === 'string' && /^v[0-9A-Za-z._-]{1,31}$/.test(data.version)) {
       $('version').textContent = data.version;
@@ -1887,6 +1974,12 @@
   $('tunnel-toggle').addEventListener('click', toggleTunnel);
   $('fallback-toggle').addEventListener('click', toggleFallback);
   $('tunnel-save').addEventListener('click', saveTunnel);
+  $('tunnel-discover').addEventListener('click', discoverTunnel);
+  $('primary-policy-seg').addEventListener('click', (event) => {
+    const btn = event.target && event.target.closest ? event.target.closest('[data-policy]') : null;
+    if (!btn || btn.disabled) return;
+    setPrimaryPolicy(btn.dataset.policy);
+  });
   $('capture-toggle').addEventListener('click', toggleCapture);
   $('capture-add').addEventListener('click', () => openApps('capture'));
   $('capture-apps').addEventListener('click', (event) => {

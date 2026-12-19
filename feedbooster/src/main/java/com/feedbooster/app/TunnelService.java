@@ -22,9 +22,12 @@ import android.os.PowerManager;
 import android.util.Log;
 
 import java.io.IOException;
+import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 
 import dualwifi.tunnel.TunnelServer;
 
@@ -48,6 +51,9 @@ public final class TunnelService extends Service {
   static final int NOTIFY_ID = 4102;
   static final String EXTRA_PORT = "port";
   static final String EXTRA_TOKEN = "token";
+  /** 局域网发现：模块在 18444/UDP 广播固定询问串，服务端只回端口，不回令牌。 */
+  static final int DISCOVERY_PORT = 18444;
+  static final String DISCOVERY_MAGIC = "DUALWIFI_FEEDBOOSTER_DISCOVER_V1";
 
   private static volatile TunnelServer server;
   private static volatile String activeSig = "";
@@ -58,6 +64,9 @@ public final class TunnelService extends Service {
   private WifiManager.WifiLock wifiLock;
   private ConnectivityManager cm;
   private ConnectivityManager.NetworkCallback wifiCallback;
+  private volatile boolean discoveryRunning = false;
+  private volatile DatagramSocket discoverySocket;
+  private Thread discoveryThread;
   private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
   private final TunnelServer.TargetBinder binder = new TunnelServer.TargetBinder() {
@@ -369,6 +378,8 @@ public final class TunnelService extends Service {
     else lastError = "";
 
     acquireLocks();
+    if (error.isEmpty() && isRunning()) startDiscovery();
+    else stopDiscovery();
     String text;
     if (!error.isEmpty()) {
       text = "未运行：" + error;
@@ -380,6 +391,7 @@ public final class TunnelService extends Service {
   }
 
   @Override public void onDestroy() {
+    stopDiscovery();
     synchronized (TunnelService.class) {
       if (server != null) {
         try { server.close(); } catch (Throwable ignore) { }
@@ -399,6 +411,64 @@ public final class TunnelService extends Service {
       else stopForeground(true);
     } catch (Throwable ignore) { }
     super.onDestroy();
+  }
+
+  /** 局域网发现响应线程：只回答固定询问串，回包只含服务名与监听端口（无令牌）。 */
+  private void startDiscovery() {
+    Thread old = discoveryThread;
+    if (old != null && old.isAlive()) return;
+    discoveryRunning = true;
+    Thread t = new Thread(new Runnable() {
+      @Override public void run() { discoveryLoop(); }
+    }, "feedbooster-discovery");
+    t.setDaemon(true);
+    discoveryThread = t;
+    t.start();
+  }
+
+  private void stopDiscovery() {
+    discoveryRunning = false;
+    DatagramSocket s = discoverySocket;
+    if (s != null) {
+      try { s.close(); } catch (Throwable ignore) { }
+    }
+    discoverySocket = null;
+  }
+
+  private void discoveryLoop() {
+    DatagramSocket sock = null;
+    try {
+      sock = new DatagramSocket(null);
+      sock.setReuseAddress(true);
+      sock.bind(new InetSocketAddress(DISCOVERY_PORT));
+      sock.setSoTimeout(1000);
+      discoverySocket = sock;
+      byte[] buf = new byte[512];
+      while (discoveryRunning) {
+        DatagramPacket p = new DatagramPacket(buf, buf.length);
+        try {
+          sock.receive(p);
+        } catch (SocketTimeoutException e) {
+          continue;
+        } catch (Throwable t) {
+          if (!discoveryRunning) break;
+          continue;
+        }
+        String msg = new String(p.getData(), p.getOffset(), p.getLength(),
+            java.nio.charset.StandardCharsets.UTF_8).trim();
+        if (!DISCOVERY_MAGIC.equals(msg) || !isRunning()) continue;
+        String reply = "{\"ok\":true,\"service\":\"feedbooster\",\"port\":" + listeningPort() + "}";
+        byte[] out = reply.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try {
+          sock.send(new DatagramPacket(out, out.length, p.getAddress(), p.getPort()));
+        } catch (Throwable ignore) { }
+      }
+    } catch (Throwable t) {
+      Log.w(TAG, "discovery unavailable: " + t.getClass().getSimpleName());
+    } finally {
+      if (sock != null) try { sock.close(); } catch (Throwable ignore) { }
+      if (discoverySocket == sock) discoverySocket = null;
+    }
   }
 
   @Override public void onTaskRemoved(Intent rootIntent) {
