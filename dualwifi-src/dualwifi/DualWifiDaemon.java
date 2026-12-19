@@ -258,11 +258,6 @@ public final class DualWifiDaemon {
   /** 本轮连续几次试探没成。0 = 没有在快速重试；
    *  到 QUICK_TRIES 才算一轮真失败（记失败退避、凭据检查、模式检查）。 */
   private static int quickTries = 0;
-  /** 点选目标连续多久选不出候选后放宽到其它已保存网络（回退模式）。
-   *  只在"连续 90 秒都选不出候选"时生效；用户重新点选（偏好变化）立即退出回退。 */
-  private static final long FALLBACK_AFTER_MS = 90000L;
-  private static boolean fallbackActive = false;
-  private static long targetMissingSince = 0L;
   /** 上一轮读到的已保存网络集合；快试期间复用，省掉每轮一条 cmd wifi list-networks。 */
   private static Saved savedSnapshot = null;
   /** 上一张申请单的目标。快试期间系统的强制扫描会把旧的目标频段结果覆盖掉，此时 pick
@@ -492,9 +487,6 @@ public final class DualWifiDaemon {
     if (changed) {
       // 偏好变了说明 WebUiCli 刚动过已保存配置（输密码/点选），已保存列表的缓存立刻作废。
       invalidateSavedCache();
-      // 用户重新点选 = 重新指定目标，回退模式退出。
-      fallbackActive = false;
-      targetMissingSince = 0;
       // 只有用户换了目标（SSID/频段/接入点）才释放旧链路。
       // 这里不再把模式降到 0：释放回调后已无申请单，降模式纯属多余，
       // 反而会让系统在 0↔1 之间反复重启并发能力，请求必然赶不上就绪。
@@ -720,18 +712,10 @@ public final class DualWifiDaemon {
         scheduleCycle(15000);
         return;
       }
-      // 用户点选的目标持续不可用（扫不到 / 冷却 / 信号一直不达标）→ 90 秒后放宽到其它
-      // 已保存网络（仍按常规 RSSI 门槛），别让一条选错的目标把副链永远卡死。
-      if (!secondPref.ssid.isEmpty() && !fallbackActive) {
-        if (targetMissingSince == 0) targetMissingSince = now;
-        if (now - targetMissingSince >= FALLBACK_AFTER_MS) {
-          log("selected target " + secondPref.ssid + " unavailable "
-              + (now - targetMissingSince) + "ms → fallback to any saved network");
-          fallbackActive = true;
-          scheduleCycle(200);
-          return;
-        }
-      }
+      // 用户明确指定第二 WiFi 时不再“等 90 秒放宽到其它已保存网络”：那会在热点短暂
+      // 消失后悄悄连上同 SSID 的另一频段（看起来成功，实际不是用户选的网络）并且
+      // 一直占着副链不回切。现在只等所选 SSID，扫不到就保持 SEARCHING/NO_CANDIDATE
+      // 重试，等它重新出现自动连上。
       // 本轮扫描里没有候选。分两种情况：池子里最近出现过（采样漏了，再扫还能等到），
       // 或压根没出现过（这个频段现在真的没这个网络）。
       // 扫描与多链路模式无关，这里不降 mode：频繁改模式会让系统内部状态刷新不过来、
@@ -781,7 +765,6 @@ public final class DualWifiDaemon {
     }
     // 有候选了：连续的"没候选"计时归零，下次缺链要重新从零算起。
     noCandidateSince = 0;
-    targetMissingSince = 0;
     // 连续失败时，这一轮扫到的接入点多半只是采样残留。系统发单只认当前扫描缓存
     // （池子里记着的发不出去），所以先重扫一次，让缓存吐出同频段的其它接入点再挑。
     if (failStreak >= 2 && now - lastScanAt > 10000) {
@@ -1709,7 +1692,7 @@ public final class DualWifiDaemon {
       if (!saved.ssids.contains(ssid)) continue;         // 未保存 → 会要求输密码，跳过
       if (s.band != wantBand) continue;                  // 只要与目标频段互补的
       // 回退模式：目标持续不可用时放宽到任意已保存网络（仍按常规 RSSI 门槛，不加点选加权）。
-      if (!fallbackActive && !secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;
+      if (!secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;  // 用户点选的 SSID 才连，不偷偷换网
       if (ssid.equals(primarySsid) && primaryBand == s.band) continue;
       // 新鲜度门（判据见 SCAN_TTL_PICK_MS）：系统发单后只认它自己那轮扫描，
       // 缓存里留着、系统已经扫不到的接入点，发出去就是白等超时。
@@ -1803,7 +1786,7 @@ public final class DualWifiDaemon {
       if (onlyRecent && !feedRecent(s.bssid)) continue;
       if (!saved.ssids.contains(s.ssid)) continue;
       if (s.band != wantBand) continue;
-      if (!fallbackActive && !secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;
+      if (!secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;
       if (s.ssid.equals(primarySsid) && primaryBand == s.band) continue;
       if (bssidHardCooling(s.bssid)) continue;
       boolean pinnedSsid = !secondPref.ssid.isEmpty() && s.ssid.equals(secondPref.ssid);

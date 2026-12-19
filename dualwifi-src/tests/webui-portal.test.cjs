@@ -1810,18 +1810,16 @@ test('等待系统结果期间面板自动刷新，且只在等待态轮询', ()
   assert.ok(renderEnd.startsWith('    controls();\n    syncLoading();\n    syncWatch();'), 'render 结束要同步加载态与等待态');
 });
 
-test('点选目标持续不可用才放宽到其它已保存网络，重新点选即退出回退', () => {
-  assert.match(daemon, /FALLBACK_AFTER_MS = 90000L/);
-  assert.ok(daemon.includes('if (!fallbackActive && !secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;'),
-    'pick 的目标过滤必须受 fallbackActive 放开');
-  assert.ok(daemon.includes('if (!fallbackActive && !secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;'),
-    '候选池兜底同样要放开');
-  assert.match(daemon, /if \(!secondPref\.ssid\.isEmpty\(\) && !fallbackActive\) \{\s*\n\s*if \(targetMissingSince == 0\) targetMissingSince = now;/);
-  assert.match(daemon, /fallbackActive = true;\s*\n\s*scheduleCycle\(200\);/);
-  // 重新点选（偏好变化）必须退出回退
-  assert.match(daemon, /fallbackActive = false;\s*\n\s*targetMissingSince = 0;/);
-  // 选出候选后连续缺失计时归零
-  assert.match(daemon, /noCandidateSince = 0;\s*\n\s*targetMissingSince = 0;/);
+test('第二 WiFi 只连用户点选的 SSID：扫不到就等它重试，不偷偷回退到其它网络', () => {
+  // 回归：热点短暂消失 90 秒后，旧逻辑会回退并优先连“主网同 SSID 的另一频段”，
+  // 结果副链被 WHUT-DORM 2.4G 占住、用户选的 gtpro 热点再也回不来。
+  assert.ok(!daemon.includes('fallbackActive'), '不再有静默换网的回退开关');
+  assert.ok(!daemon.includes('FALLBACK_AFTER_MS'), '不再有 90 秒放宽计时');
+  assert.ok(daemon.includes('if (!secondPref.ssid.isEmpty() && !ssid.equals(secondPref.ssid)) continue;'),
+    'pick 必须只保留用户点选的 SSID');
+  assert.ok(daemon.includes('if (!secondPref.ssid.isEmpty() && !s.ssid.equals(secondPref.ssid)) continue;'),
+    '候选池兜底同样只保留用户点选的 SSID');
+  assert.ok(daemon.includes('不再“等 90 秒放宽到其它已保存网络”'), '注释保留原因，防回退改动');
 });
 
 test('常驻通知由模块浏览器发 ongoing 通知，守护广播更新，不轮询补回', () => {
