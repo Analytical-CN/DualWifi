@@ -523,8 +523,12 @@ body[data-loading="1"] .empty-ico { animation: breathe 1.5s ease-in-out infinite
 .diag-wait { font-size: var(--fs-xs); color: var(--secondary); padding: 16px; text-align: center; display: flex; align-items: center; justify-content: center; gap: 8px; }
 .diag-wait .dot { background: var(--accent); opacity: 1; animation: breathe 1.2s ease-in-out infinite; }
 
-/* ---------------------------------------------------------------- 设置页 */
-#panel-settings > .card { padding: 16px; }
+/* ---------------------------------------------------------------- 设置页 / 功能页
+   两页共用同一种卡片体系：卡片本身只给底色/圆角/描边，内边距统一在这里给。
+   功能页的代理/分流/隧道卡最早挂在设置页下，拆分后必须同样吃这条规则，
+   否则正文、输入框会直接贴到卡片边缘（看起来像色块错位）。 */
+#panel-settings > .card,
+#panel-features > .card { padding: 16px; }
 /* 关于卡：框架同 CurrentFish（hero 居中标题区 + 分组行），颜色 / 圆角 / 字阶
    全部取自本面板令牌，不另造色值——深浅色与高对比模式自动跟随。 */
 .about { padding: 18px 16px 16px; }

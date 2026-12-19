@@ -2834,3 +2834,9 @@ test('v1.44 接管主链框架级配合：关闭已连接时的关联网络选�
   assert.match(daemon, /refreshPortalOwner\(\);[\s\S]{0,160}syncTakeoverAssocSelection\(\);/);
   assert.match(service, /set-network-selection-config enabled enabled -a 0/, '卸载/还原脚本要恢复系统选网默认');
 });
+
+
+test('v1.45 功能页卡片与设置页同内边距（拆页后色块不贴边）', () => {
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  assert.match(css, /#panel-settings > \.card,\n#panel-features > \.card \{ padding: 16px; \}/);
+});
