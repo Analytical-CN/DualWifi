@@ -306,6 +306,10 @@
       case 'tunnel-discover':
         if (!args.length) return command + ' tunnel-discover';
         break;
+      // 支持开发：把随包二维码复制到相册（webui.sh 快路径，不起 JVM、不占守护通道）。
+      case 'donate-save':
+        if (!args.length) return command + ' donate-save';
+        break;
       case 'portal':
         if (args.length === 5 && sides.includes(args[0]) && args[1] === 'browser'
             && validSsid(args[2]) && args[2] !== '' && mac.test(args[3]) && bands.includes(args[4])) {
@@ -514,7 +518,7 @@
     }
     for (const id of ['proxy-toggle', 'split-toggle', 'proxy-port', 'proxy-port-save', 'split-add',
       'tunnel-toggle', 'tunnel-host', 'tunnel-port', 'tunnel-token', 'tunnel-local-port', 'tunnel-save',
-      'tunnel-discover', 'capture-toggle', 'capture-add', 'fallback-toggle',
+      'tunnel-discover', 'capture-toggle', 'capture-add', 'fallback-toggle', 'sup-save',
       'primary-policy-system', 'primary-policy-yield', 'primary-policy-takeover']) {
       const el = $(id);
       if (el) el.disabled = busy || !ready;
@@ -2118,6 +2122,19 @@
   }
   const aboutCard = $('about-card');
   if (aboutCard) aboutCard.addEventListener('click', openAboutLink);
+
+  // 支持开发：收款码已在 webroot/img/donate.png，这里只负责「存到相册」——
+  // 同机微信「扫一扫 → 相册」要认得出来，靠服务端快路径把图拷进 Pictures 并通知媒体库。
+  const supSaveBtn = $('sup-save');
+  if (supSaveBtn) supSaveBtn.addEventListener('click', () => {
+    if (supSaveBtn.disabled || busy || !hasBridge || !ready) return;
+    operate('正在保存收款码…', async () => {
+      const reply = await request('donate-save', []);
+      if (!reply || reply.ok !== true) throw new Error('保存失败：请确认设备有可用的内部存储。');
+      toast('已保存到 ' + (typeof reply.path === 'string' && reply.path
+        ? reply.path : '/sdcard/Pictures/DualWifi-donate.png'));
+    });
+  });
 
   if (hasBridge) boot();
   else {

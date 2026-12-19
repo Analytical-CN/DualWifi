@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#F4F5F7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0B0B0D" media="(prefers-color-scheme: dark)">
@@ -263,6 +263,28 @@
             </button>
           </div>
           <p class="hint">开启后：所选的第二 WiFi 连续约 90 秒扫不到，会先用其它已保存网络顶上；所选网络重新出现后自动切回。关闭则一直等所选网络。</p>
+        </section>
+        <!-- 支持开发：独立高亮卡片，二维码直接展示——不用点开弹层才看得到。
+             图片白底是硬要求（黑码放暗色底会发灰扫不出），所以二维码框用 --qr-bg 固定白。
+             CSP 只放行 img-src 'self'；图片本地随 webroot 分发，不联网。 -->
+        <section class="card support" id="support-card" aria-label="支持开发">
+          <div class="support-head">
+            <span class="support-ico" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.2s-7.4-4.5-7.4-10A4.3 4.3 0 0 1 12 7.4a4.3 4.3 0 0 1 7.4 2.8c0 5.5-7.4 10-7.4 10z"/></svg>
+            </span>
+            <div class="support-head-text">
+              <div class="support-title">支持开发</div>
+              <div class="support-sub">如果双频并联帮到了你，欢迎请作者喝杯咖啡 · 纯自愿，功能不变</div>
+            </div>
+          </div>
+          <div class="support-qr">
+            <img src="img/donate.png" width="480" height="654" loading="lazy" decoding="async" alt="微信收款码：Analytical">
+          </div>
+          <p class="support-cap">微信扫一扫 · 或用另一台手机扫</p>
+          <div class="support-actions">
+            <button type="button" class="btn primary" id="sup-save" disabled>保存收款码到相册</button>
+          </div>
+          <p class="hint">保存后可在本机微信「扫一扫 → 右上角相册」里选它；不影响任何功能、更新与问题解答。</p>
         </section>
         <!-- 关于卡（框架同 CurrentFish：hero + 分组行；色/圆角/字阶全部取本面板令牌）。
              交互行用 button + data-url，脚本里只认 https://github.com/Analytical-CN/DualWifi 前缀。 -->

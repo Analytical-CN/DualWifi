@@ -2892,3 +2892,73 @@ test('v1.46 系统拉起门户也静默：读同步偏好、无账号走可见�
   const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
   assert.match(gradle, /versionName '2\.1[1-9]'/);
 });
+
+
+// ---- v1.48 支持开发：面板醒目收款卡 + 保存相册快路径 + README/资源 ----
+
+test('v1.48 面板支持开发卡：独立高亮卡 + 二维码直接展示 + 保存到相册', () => {
+  const page = html;
+  const css = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/style.css'), 'utf8');
+  // CSP 放行本地图片，二维码本地随包不联网
+  assert.match(page, /img-src 'self'/);
+  // 卡片位于设置页、换网卡之后 / 关于卡之前
+  const iFallback = page.indexOf('id="fallback-card"');
+  const iSupport = page.indexOf('<section class="card support"');
+  const iAbout = page.indexOf('id="about-card"');
+  assert.ok(iFallback > 0 && iSupport > iFallback && iAbout > iSupport, '支持开发卡在换网与关于之间');
+  const card = page.slice(iSupport, iAbout);
+  assert.match(page.slice(iSupport, iSupport + 160), /id="support-card"/);
+  assert.match(card, /支持开发/);
+  assert.match(card, /纯自愿，功能不变/);
+  assert.match(card, /<img src="img\/donate\.png" width="480" height="654"/);
+  assert.match(card, /id="sup-save"/);
+  assert.match(card, /保存收款码到相册/);
+  // 图片资源真实存在且体积合理
+  const png = fs.statSync(path.join(root, 'dualwifi-src/webroot/img/donate.png'));
+  assert.ok(png.size > 10000 && png.size < 120000, '二维码图片存在且已压缩');
+  // 样式：accent 描边高亮 + 二维码固定白底（暗色主题也扫得出）
+  assert.match(css, /--qr-bg: #FFFFFF;/);
+  assert.match(css, /\.support \{\n  border: 1px solid var\(--accent\);/);
+  assert.match(css, /\.support-qr \{[^}]*background: var\(--qr-bg\)/);
+  // 控件禁用状态纳入 controls 清单
+  assert.match(app, /'fallback-toggle', 'sup-save'/);
+  // 点击走 webui.sh 快路径 donate-save，不占守护通道
+  assert.match(app, /case 'donate-save':\n        if \(!args\.length\) return command \+ ' donate-save';/);
+  assert.match(app, /request\('donate-save', \[\]\)/);
+  assert.match(app, /if \(supSaveBtn\) supSaveBtn\.addEventListener\('click'/);
+  const branch = webuiSlice('');
+  function webuiSlice() { return fs.readFileSync(path.join(root, 'webui.sh'), 'utf8'); }
+  const w = branch;
+  const start = w.indexOf('if [ "$1" = donate-save ]; then');
+  assert.ok(start > 0, 'webui.sh 有 donate-save 分支');
+  const seg = w.slice(start, w.indexOf('if [ "$1" = start ]', start));
+  assert.match(seg, /SRC="\$MODDIR\/webroot\/img\/donate\.png"/);
+  assert.match(seg, /DST=\/sdcard\/Pictures\/DualWifi-donate\.png/);
+  assert.match(seg, /cp -f "\$SRC" "\$DST"/);
+  assert.match(seg, /MEDIA_SCANNER_SCAN_FILE/);
+  assert.match(seg, /"ok":true,"path":"%s"/);
+  assert.ok(!seg.includes('via_channel'), '保存收款码不占守护命令通道');
+  // 部署脚本把图片带上并按 webroot/img 落位
+  const dep = fs.readFileSync(path.join(root, 'deploy.sh'), 'utf8');
+  assert.match(dep, /dualwifi-src\/webroot\/img\/donate\.png/);
+  assert.match(dep, /donate\.png\) echo "\$MODDIR\/webroot\/img"/);
+  assert.match(dep, /donate\.png\) d=\$MODDIR\/webroot\/img/);
+});
+
+test('v1.48 支持开发覆盖三端：FeedBooster 1.3 卡片/弹窗、README 收款码、许可', () => {
+  const fb = fs.readFileSync(path.join(root, 'feedbooster/src/main/java/com/feedbooster/app/MainActivity.java'), 'utf8');
+  assert.match(fb, /private LinearLayout buildDonateCard\(\)/);
+  assert.match(fb, /private void showDonateDialog\(\)/);
+  assert.match(fb, /R\.drawable\.donate_qr/);
+  assert.match(fb, /支持开发/);
+  assert.ok(fs.statSync(path.join(root, 'feedbooster/res/drawable-nodpi/donate_qr.png')).size > 10000);
+  const man = fs.readFileSync(path.join(root, 'feedbooster/AndroidManifest.xml'), 'utf8');
+  assert.match(man, /android:versionName="1\.3"/);
+  const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  assert.match(readme, /## 支持开发/);
+  assert.match(readme, /assets\/donate\.png/);
+  assert.ok(fs.statSync(path.join(root, 'assets/donate.png')).size > 10000);
+  const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
+  assert.match(changelog, /## v1\.48（2026-12-20）/);
+  assert.match(changelog, /## FeedBooster 1\.3（2026-12-20）/);
+});

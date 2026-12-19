@@ -45,7 +45,7 @@ done
 # 刻意逐个列出文件而不整目录递归：config.sh 用户可改，一次日常部署不冲掉它。
 # module.prop 必须在清单里：面板/管理器显示的版本号读的就是这份文件，不同步会出现
 # "面板已新、管理器还显示旧版本"的困惑。它覆盖后立即生效（无需重装模块）。
-set -- dualwifi-src/webroot/index.html dualwifi-src/webroot/style.css dualwifi-src/webroot/app.js webui.sh service.sh module.prop files/hev-socks5-tunnel
+set -- dualwifi-src/webroot/index.html dualwifi-src/webroot/style.css dualwifi-src/webroot/app.js dualwifi-src/webroot/img/donate.png webui.sh service.sh module.prop files/hev-socks5-tunnel
 [ "$WITH_DEX" = 1 ] && set -- "$@" files/dualwifi.dex
 
 # 每个文件落到模块里的哪个目录。
@@ -53,6 +53,7 @@ target_of() {
   case $1 in
     webui.sh|service.sh|module.prop) echo "$MODDIR" ;;
     dualwifi.dex|hev-socks5-tunnel) echo "$MODDIR/files" ;;
+    donate.png) echo "$MODDIR/webroot/img" ;;
     *) echo "$MODDIR/webroot" ;;
   esac
 }
@@ -78,8 +79,10 @@ adb_ shell "su -c '
     case \$b in
       webui.sh|service.sh|module.prop) d=$MODDIR ;;
       dualwifi.dex|hev-socks5-tunnel) d=$MODDIR/files ;;
+      donate.png) d=$MODDIR/webroot/img ;;
       *) d=$MODDIR/webroot ;;
     esac
+    mkdir -p \$d
     cp -f \$f \$d/\$b
     chown root:root \$d/\$b
     case \$b in

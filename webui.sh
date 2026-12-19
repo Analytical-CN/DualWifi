@@ -136,6 +136,22 @@ if [ "$1" = scan ]; then
   exec /system/bin/app_process -Djava.class.path="$DEX" /system dualwifi.WebUiCli scan
 fi
 
+# 支持开发：面板「保存收款码到相册」。纯 shell 快路径（不起 JVM、不占守护命令通道）：
+# 把随包 webroot/img/donate.png 复制到 Pictures 并通知媒体库，文件名用 ASCII，
+# 避免个别文件管理器中文转码异常。失败返回 ok=false，面板据此报错。
+if [ "$1" = donate-save ]; then
+  [ "$#" -eq 1 ] || { printf '%s\n' '{"ok":false,"error":"donate-save takes no arguments"}'; exit 1; }
+  SRC="$MODDIR/webroot/img/donate.png"
+  DST=/sdcard/Pictures/DualWifi-donate.png
+  if [ -s "$SRC" ] && mkdir -p /sdcard/Pictures 2>/dev/null && cp -f "$SRC" "$DST" 2>/dev/null && [ -s "$DST" ]; then
+    am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://$DST" >/dev/null 2>&1 || true
+    printf '{"ok":true,"path":"%s"}\n' "$DST"
+  else
+    printf '%s\n' '{"ok":false,"error":"save failed"}'
+  fi
+  exit 0
+fi
+
 # 面板上的「启动服务」。这条存在的理由很实际：面板是用户唯一能碰到模块的地方，
 # 守护被系统杀掉（内存压力、system_server 重启）之后，没有这条路径就只能去开终端，
 # 而绝大多数人不知道该跑什么。它是人工兜底，不是看门狗——模块自己不会反复拉起。

@@ -60,6 +60,8 @@
   --ease-standard: cubic-bezier(.2, 0, 0, 1);
   --ease-emphasized: cubic-bezier(.22, .8, .24, 1);
   --scrim: rgba(8, 10, 16, .42);
+  /* 二维码底板必须白色（暗色主题下黑码放深底扫不出来），不随主题反转。 */
+  --qr-bg: #FFFFFF;
   --sheet-shadow: 0 -8px 40px -12px rgba(0, 0, 0, .35);
   /* v1.35 视觉层：卡片内高光 / 渐变底 / 图标底 / 强调渐变，全部走令牌，主题自动切换。 */
   --card-glow: rgba(255, 255, 255, .58);
@@ -565,6 +567,33 @@ button.about-item:active { background: var(--soft-2); transform: scale(.992); }
   margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--divider);
   font-size: var(--fs-2xs); color: var(--secondary); line-height: 1.65;
 }
+/* 支持开发（v1.48）：独立高亮卡片——accent 描边 + 顶部淡 accent 渐隐，放在设置页
+   换网/关于之间。二维码是图片本身（白底由 --qr-bg 固定），不靠脚本加载；
+   图标底用 --accent + --on-accent（与主按钮同套），深浅色/高对比自动跟随。 */
+.support {
+  border: 1px solid var(--accent);
+  background: linear-gradient(180deg, var(--accent-soft), var(--card) 46%);
+}
+.support-head { display: flex; align-items: center; gap: 11px; }
+.support-ico {
+  flex: none; width: 40px; height: 40px; border-radius: var(--r-md);
+  display: grid; place-items: center; color: var(--on-accent); background: var(--accent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25);
+}
+.support-ico svg { width: 22px; height: 22px; }
+.support-head-text { min-width: 0; }
+.support-title { font-size: var(--fs-lg); font-weight: 700; letter-spacing: .01em; }
+.support-sub { font-size: var(--fs-2xs); color: var(--secondary); line-height: 1.5; margin-top: 2px; }
+.support-qr {
+  width: min(62vw, 184px); margin: 14px auto 0; padding: 8px;
+  border-radius: var(--r-md); background: var(--qr-bg);
+  box-shadow: 0 1px 2px rgba(16, 20, 32, .08), inset 0 0 0 1px rgba(16, 20, 32, .05);
+}
+.support-qr img { display: block; width: 100%; height: auto; border-radius: var(--r-xs); }
+.support-cap { text-align: center; font-size: var(--fs-xs); color: var(--secondary); margin: 9px 0 0; }
+.support-actions { margin-top: 11px; }
+.support-actions .btn { width: 100%; }
+.support .hint { text-align: center; margin-top: 9px; }
 /* 分段控件：滑块由 data-owner 驱动（transform 过渡），选中项只改文字色。
    选中态 = 卡片白底 + 内描边 + 轻投影（滑块本身）+ 文字主色。 */
 .seg {
