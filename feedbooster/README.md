@@ -4,6 +4,7 @@
 
 - 纯 Java 协议实现，无 native 依赖、无需 root 即可运行（root 只用于可选的开机自启脚本）。
 - 网关/电脑版服务端仍在仓库 `relay-server/`（同一协议的纯 Java 独立进程）；本目录是面向手机的 APK 封装。
+- 预编译 APK 在本目录 [`feedbooster.apk`](feedbooster.apk)，也可从仓库 Releases 同页下载。
 - **不内置任何服务器地址或访问令牌**：端口与令牌只保存在设备上的应用私有配置里；仓库只提供空模板与说明。
 
 ## 组成

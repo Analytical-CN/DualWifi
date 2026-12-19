@@ -49,3 +49,10 @@ jobs:
         with:
           zip: ${{ steps.pack.outputs.zip }}
           release-notes-file: ${{ steps.notes.outputs.notes }}
+
+      # 第二个工程（Android 服务端 APK）作为同一 Release 的附件；
+      # 源码已提交在 feedbooster/，里面的 feedbooster.apk 是预编译产物（CI 无 Android SDK）。
+      - name: 附加 FeedBooster APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" feedbooster/feedbooster.apk --clobber
