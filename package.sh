@@ -29,7 +29,7 @@ fi
 REL=build/release
 rm -rf "$REL"
 mkdir -p "$REL/files" "$REL/webroot"
-cp module.prop config.sh service.sh uninstall.sh webui.sh "$REL/"
+cp module.prop config.sh service.sh uninstall.sh webui.sh LICENSE "$REL/"
 cp customize.sh hot-install.sh "$REL/"
 cp files/dualwifi.dex files/portal.apk files/hev-socks5-tunnel files/hev-socks5-tunnel.LICENSE "$REL/files/"
 cp -R dualwifi-src/webroot/. "$REL/webroot/"
@@ -51,7 +51,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 # -0（不压缩）：APK 与 dex 内部已经是压缩格式，再压一遍收益近乎为零却要多花几分钟。
 # 用整个目录压（而不是逐个列文件名）：手写清单容易漏掉新增文件，让页面和脚本版本错开；
 # 列清单还会让人误以为"清单没变=没要改的"，目录递归不会漏。
-(cd "$REL" && zip -qr0 "$tmpdir/module.zip" module.prop config.sh service.sh uninstall.sh webui.sh \
+(cd "$REL" && zip -qr0 "$tmpdir/module.zip" module.prop config.sh service.sh uninstall.sh webui.sh LICENSE \
   customize.sh hot-install.sh files webroot)
 unzip -tq "$tmpdir/module.zip"
 mv -f "$tmpdir/module.zip" "$out"

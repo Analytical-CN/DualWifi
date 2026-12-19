@@ -224,7 +224,9 @@ public final class MainActivity extends Activity {
 
     TextView footer = new TextView(this);
     footer.setText("令牌不会内置在安装包里，仅存在本机配置；把客户端的隧道服务器地址设为上方本机地址、端口与令牌保持一致即可。"
-        + " 服务以常驻通知前台服务运行，系统回收后自动恢复。");
+        + " 服务以常驻通知前台服务运行，系统回收后自动恢复。\n\n"
+        + "许可：AGPL-3.0（GNU Affero General Public License v3.0）。本应用作为网络服务运行时，"
+        + "对应源码见 https://github.com/Analytical-CN/DualWifi （AGPL 第 13 条）。");
     footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
     footer.setTextColor(C_SUB);
     footer.setLineSpacing(dp(2), 1f);

@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -125,13 +126,29 @@ public final class PortalActivity extends Activity {
 
   @Override protected void onCreate(Bundle state) {
     super.onCreate(state);
+    // 静默模式：主题层已经透明、无动画、无预览（styles.xml PortalTheme）。这里在业务之前
+    // 就把窗口设为不可见/不抢焦点，避免系统先画白底启动窗或播放入场动画——“闪一下门户”
+    // 正是那一帧。可视模式把窗口底铺白：主题是透明的，错误页/说明页没自带底色时也
+    // 不能透出下层应用。
+    Window firstWindow = getWindow();
+    boolean quietLaunch = getIntent() != null && getIntent().getBooleanExtra("silent", false);
+    silent = quietLaunch;
+    if (quietLaunch) {
+      firstWindow.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+          | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+      firstWindow.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+      firstWindow.setDimAmount(0f);
+      firstWindow.getDecorView().setAlpha(0f);
+    } else {
+      firstWindow.setBackgroundDrawable(
+          new android.graphics.drawable.ColorDrawable(Color.WHITE));
+    }
     // 常驻状态通知的前台服务：用当前前台身份启动（允许），此后通知由系统持有、滑不掉。
     // 守护从 root 拉起 app 进程会被 ZUI（联想拯救者）自启管理拦（实测 ZuiAutoRunManager），这里由 app
     // 自己在前台启动不受限；失败不影响门户本身。
     try { startForegroundService(new Intent(this, StatusService.class)); }
     catch (Throwable ignore) { }
     vault = new VaultStore(this);
-    silent = getIntent() != null && getIntent().getBooleanExtra("silent", false);
     if (state != null) {
       String saved = state.getString(STATE_URL);
       if (saved != null && validWebUrl(saved)) lastUrl = saved;
@@ -1047,6 +1064,10 @@ public final class PortalActivity extends Activity {
       returnToManager();
     }
     super.finish();
+    if (silent) {
+      // 静默窗口自始至终不可见，退出同样不播放收起动画。
+      try { overridePendingTransition(0, 0); } catch (Throwable ignore) { }
+    }
   }
 
   private void returnToManager() {

@@ -46,13 +46,15 @@ find "$BASE/src/main/java" "$OUT/gen" -name '*.java' | sort > "$OUT/sources.txt"
 find "$OUT/classes" -name '*.class' | sort > "$OUT/classes.txt"
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT" @"$OUT/classes.txt"
 
-python3 - "$OUT/base.apk" "$OUT/classes.dex" "$OUT/unsigned.apk" <<'PY'
+python3 - "$OUT/base.apk" "$OUT/classes.dex" "$OUT/unsigned.apk" "$ROOT/LICENSE" <<'PY'
 import sys, zipfile
-src, dex, dst = sys.argv[1:4]
+src, dex, dst, lic = sys.argv[1:5]
 with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zo:
     for item in zi.infolist():
         zo.writestr(item, zi.read(item.filename))
     zo.write(dex, "classes.dex")
+    # AGPL-3.0 许可全文随包分发（APK 内 assets/LICENSE）
+    zo.write(lic, "assets/LICENSE")
 PY
 
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"

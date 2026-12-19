@@ -1,7 +1,7 @@
 # DualWifi · 双频并联
 
 [![Release](https://img.shields.io/github/v/release/Analytical-CN/DualWifi?style=flat-square&color=2D74FF)](https://github.com/Analytical-CN/DualWifi/releases/latest)
-[![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Android%2013%2B-KernelSU-3ddc84?style=flat-square)](#装之前三条自检)
 [![Server](https://img.shields.io/badge/server-Android%20APK%20%7C%20Java%2017-orange?style=flat-square)](#两个工程一个仓库)
 
@@ -302,6 +302,6 @@ sh feedbooster/build.sh     # 产出 build/feedbooster/feedbooster.apk
 
 ## 许可与致谢
 
-- 本项目代码：[GNU General Public License v3.0](LICENSE)。
+- 本项目代码：[GNU Affero General Public License v3.0（AGPL-3.0）](LICENSE)。注意 AGPL 第 13 条：**把修改后的版本作为网络服务提供给用户时，也须向用户提供对应源码**；仓库地址即源码地址。
 - 随包分发的 `hev-socks5-tunnel`（MIT）及其子模块（hev-socks5-core、hev-task-system、yaml、lwIP）许可证见 [`files/hev-socks5-tunnel.LICENSE`](files/hev-socks5-tunnel.LICENSE)，构建方式见 [`native/README.md`](native/README.md)。
 - 感谢 [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) 提供的用户态 tun2socks 组件。

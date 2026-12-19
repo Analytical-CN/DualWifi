@@ -2555,3 +2555,40 @@ test('v1.36 隧道 path0 显式绑定主网 Network（失败退回默认），pa
   assert.ok(opener.indexOf('if (pathIndex == 0)') < opener.indexOf('if (pathIndex == 1)'));
   assert.ok(opener.indexOf('fall back to default') > 0);
 });
+
+
+// ---- v1.40 静默门户不闪窗 + AGPL-3.0 ----
+
+test('v1.40 静默门户不闪窗：透明无动画无预览主题 + 首帧前隐藏窗口 + 可视模式白底', () => {
+  const styles = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/res/values/styles.xml'), 'utf8');
+  assert.match(styles, /windowIsTranslucent">true/);
+  assert.match(styles, /windowBackground">@android:color\/transparent/);
+  assert.match(styles, /windowDisablePreview">true/);
+  assert.match(styles, /windowAnimationStyle">@null/);
+  const man = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/AndroidManifest.xml'), 'utf8');
+  assert.match(man, /PortalActivity[^>]*android:theme="@style\/PortalTheme"/);
+  const pa = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  assert.match(pa, /import android\.view\.Window;/);
+  assert.match(pa, /if \(quietLaunch\) \{[\s\S]{0,320}FLAG_NOT_TOUCHABLE[\s\S]{0,220}setAlpha\(0f\)/);
+  assert.match(pa, /firstWindow\.setBackgroundDrawable\([\s\S]{0,120}Color\.WHITE\)/);
+  assert.match(pa, /if \(silent\) \{[\s\S]{0,160}overridePendingTransition\(0, 0\)/);
+  const g = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
+  assert.match(g, /res\.srcDirs = \['res'\]/);
+});
+
+test('v1.40 许可为 AGPL-3.0：LICENSE/README/面板/FeedBooster 提示/模块元数据一致', () => {
+  const lic = fs.readFileSync(path.join(root, 'LICENSE'), 'utf8');
+  assert.match(lic, /GNU AFFERO GENERAL PUBLIC LICENSE/);
+  assert.match(lic, /Version 3, 19 November 2007/);
+  const rd = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
+  assert.match(rd, /AGPL-3\.0/);
+  assert.ok(!/(?<!A)GPL-3\.0/.test(rd), 'README 不得残留旧 GPL-3.0 字样');
+  const panel = fs.readFileSync(path.join(root, 'dualwifi-src/webroot/index.html'), 'utf8');
+  assert.match(panel, /AGPL-3\.0/);
+  assert.ok(!/(?<!A)GPL-3\.0/.test(panel), '面板不得残留旧 GPL-3.0 字样');
+  const yml = fs.readFileSync(path.join(root, 'module.yaml'), 'utf8');
+  assert.match(yml, /license: AGPL-3\.0-only/);
+  const fb = fs.readFileSync(path.join(root, 'feedbooster/src/main/java/com/feedbooster/app/MainActivity.java'), 'utf8');
+  assert.match(fb, /AGPL-3\.0/);
+  assert.match(fb, /github\.com\/Analytical-CN\/DualWifi/);
+});

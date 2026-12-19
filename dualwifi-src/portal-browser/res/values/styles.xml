@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- 门户窗口主题：窗口透明 + 不播放入场动画 + 禁用启动预览。
+       静默登录由后台 WebView 填表并提交，不能在系统画布上露出白底启动窗或滑入动画
+       （即用户看到的“闪一下门户”）。可视模式在 PortalActivity.onCreate 里把窗口背景
+       显式铺白，内容与普通不透明窗口一致。 -->
+  <style name="PortalTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+    <item name="android:windowIsTranslucent">true</item>
+    <item name="android:windowBackground">@android:color/transparent</item>
+    <item name="android:windowDisablePreview">true</item>
+    <item name="android:windowAnimationStyle">@null</item>
+    <item name="android:backgroundDimEnabled">false</item>
+  </style>
+</resources>
