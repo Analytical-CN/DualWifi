@@ -99,6 +99,11 @@ public final class PortalActivity extends Activity {
   /** 静默填表脚本已经点了登录（vault.js 通过 JS 桥上报）；此时才允许把提交后的弹窗
    *  折叠进主 WebView，提交前的弹窗一律不替换主页面（防止还没填表就被成功页顶走）。 */
   private volatile boolean silentSubmitSeen;
+  /** 提交后是否已放行过一次主框架导航（首个成功/跳转页）；之后再来的重载与弹窗一律拦掉，
+   *  防止门户页在登录↔成功之间循环、或用空 location 重载把同一提交反复打出去。 */
+  private volatile boolean postSubmitNavSeen;
+  /** 静默拦截弹窗用的空壳 WebView：用完即毁，Activity 退出时兜底销毁，避免 WebView 泄漏。 */
+  private final java.util.List<WebView> helperWebViews = new java.util.ArrayList<>();
   /** 系统每轮验证失败都可能重发 CAPTIVE_PORTAL intent；20 秒内同一链路的重复自动拉起直接吞掉，
    *  否则关掉窗口后会被"反复回弹"。手动的 ACTION_OPEN 不受影响。 */
   private static volatile long lastSystemAutoAt = 0L;
@@ -528,7 +533,17 @@ public final class PortalActivity extends Activity {
         @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
           String target = request.getUrl().toString();
           // 只记主框架导航，作为"提交后有没有跳转"的证据；子资源太多会冲掉日志。
-          if (request.isForMainFrame()) fileLog("nav " + target);
+          if (request.isForMainFrame()) {
+            fileLog("nav " + target);
+            if (silent && silentSubmitSeen) {
+              if (postSubmitNavSeen) {
+                fileLog("silent: block post-submit nav " + target);
+                return true;
+              }
+              postSubmitNavSeen = true;
+              fileLog("silent: allow first post-submit nav " + target);
+            }
+          }
           // 只走 http/https；intent://、market:// 这些交给系统等于跳出绑定网络
           return !validWebUrl(target);
         }
@@ -587,14 +602,19 @@ public final class PortalActivity extends Activity {
         @Override public boolean onCreateWindow(WebView view, boolean isDialog,
             boolean isUserGesture, android.os.Message resultMsg) {
           fileLog("window.open isDialog=" + isDialog + " gesture=" + isUserGesture);
-          if (silent && !silentSubmitSeen) {
-            // 静默填表提交前页面自己弹的窗（旧登录态触发的成功页等）绝不能替换主 WebView：
+          if (silent && (!silentSubmitSeen || postSubmitNavSeen)) {
+            // 静默填表提交前、或提交后已放行过一次导航时，页面自己弹的窗绝不能替换主 WebView：
             // 表单还没填就被跳走时 vault 只能报 no-form。用空壳 WebView 收下请求并拦掉导航。
             fileLog("silent: ignore pre-submit popup");
             final WebView ignored = new WebView(PortalActivity.this);
+            helperWebViews.add(ignored);
             ignored.setWebViewClient(new WebViewClient() {
               @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
                 fileLog("silent: ignored popup nav " + req.getUrl());
+                // 被拦下的弹窗页立刻作废：同一命名窗口下次再弹会重新走 onCreateWindow，
+                // 不会长期挂着一个占资源的隐藏 WebView。
+                helperWebViews.remove(v);
+                v.post(v::destroy);
                 return true;
               }
             });
@@ -603,6 +623,7 @@ public final class PortalActivity extends Activity {
               resultMsg.sendToTarget();
             } catch (Throwable t) {
               fileLog("silent: popup ignore failed " + t.getClass().getSimpleName());
+              helperWebViews.remove(ignored);
               ignored.destroy();
               return false;
             }
@@ -613,6 +634,7 @@ public final class PortalActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
               final String target = req.getUrl().toString();
               fileLog("popup target=" + target);
+              if (silent && silentSubmitSeen) postSubmitNavSeen = true;
               if (validWebUrl(target) && webView != null) webView.loadUrl(target);
               probe.destroy();
               return true;
@@ -918,17 +940,22 @@ public final class PortalActivity extends Activity {
         android.util.Log.w(TAG, "vault.js missing from assets");
         return;
       }
-      if (silent) view.evaluateJavascript("window.__cfPortalSilent=true", null);
-      view.evaluateJavascript(vaultJs, value ->
-          fileLog("vault inject -> " + value));
+      view.evaluateJavascript("window.__cfPortalSilent=" + (silent ? "true" : "false")
+          + ";window.__cfPortalSubmitted=" + (silentSubmitSeen ? "true" : "false") + ";\n" + vaultJs,
+          value -> fileLog("vault inject -> " + value));
       // 延迟读脚本记录的试填结论（no-form / no-vault / user-typed / filled，见 vault.js），
       // 作为"没自动填"的排查入口。
       final WebView probe = view;
       view.postDelayed(() -> {
         if (webView != probe || closed) return;
         try {
-          probe.evaluateJavascript("window.__cfPortalVaultState || 'none'",
-              value -> fileLog("vault state " + value));
+          probe.evaluateJavascript(
+              "(function(){var a=[];var ls=document.querySelectorAll('input[type=password]');"
+              + "for(var i=0;i<ls.length;i++){var e=ls[i],r=e.getBoundingClientRect(),s=getComputedStyle(e);"
+              + "a.push((e.id||e.name||'?')+' '+Math.round(r.width)+'x'+Math.round(r.height)+' '+s.display+'/'+s.visibility);}"
+              + "return JSON.stringify({st:window.__cfPortalVaultState||'none',silent:window.__cfPortalSilent===true,"
+              + "sub:window.__cfPortalSubmitted===true,tok:!!localStorage.getItem('token'),pw:a.join(';')});})()",
+              value -> fileLog("vault probe " + value));
         } catch (Throwable ignored) { }
       }, 1200);
     } catch (Throwable t) {
@@ -970,6 +997,12 @@ public final class PortalActivity extends Activity {
   private final class VaultBridge {
     /** 页面侧排障上报：脚本在用户点登录时调用，把 submit 是否发生、表单属性、是否在 iframe 等
      *  写进文件日志。 */
+    @JavascriptInterface
+    public void submitting() {
+      silentSubmitSeen = true;
+      fileLog("js: submitting");
+    }
+
     @JavascriptInterface
     public void log(String s) {
       if (s == null) return;
@@ -1076,6 +1109,10 @@ public final class PortalActivity extends Activity {
   }
 
   private void shutdown() {
+    for (WebView helper : helperWebViews) {
+      try { helper.stopLoading(); helper.destroy(); } catch (Throwable ignored) { }
+    }
+    helperWebViews.clear();
     if (probeExecutor != null) { probeExecutor.shutdownNow(); probeExecutor = null; }
     if (callback != null && connectivity != null) {
       try { connectivity.unregisterNetworkCallback(callback); } catch (RuntimeException ignored) { }

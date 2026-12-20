@@ -143,12 +143,19 @@
   }
 
   // ---- 静默模式：宿主以 silent 打开时，填完自己点登录，用户不必进浏览器 ----
-  let silentSubmitted = false;
+  // 宿主把"本轮静默是否已经提交过"带进来（页面重载后仍然认得），避免登录↔成功循环
+  // 时每次重载都再 POST 一遍；新开一轮门户登录时宿主会把它重置为 false。
+  let silentSubmitted = window.__cfPortalSubmitted === true;
+  function markSubmitting() {
+    state("submitting");
+    try {
+      if (typeof api.submitting === "function") api.submitting();
+      api.log("silent auto submit");
+    } catch (e) { }
+  }
   function silentClick(pwd) {
     if (silentSubmitted || window.__cfPortalSilent !== true) return;
     silentSubmitted = true;
-    state("submitting");
-    try { api.log("silent auto submit"); } catch (e) { }
     try {
       const form = pwd.form || pwd.closest("form");
       const scope = form || pwd.ownerDocument || document;
@@ -163,12 +170,15 @@
         if (!btn && /^submit$/i.test(el.type || "")) btn = el;
       }
       if (btn && typeof btn.click === "function") {
+        markSubmitting();
         btn.click();
         state("submitted-button");
       } else if (form && typeof form.requestSubmit === "function") {
+        markSubmitting();
         form.requestSubmit();
         state("submitted-form");
       } else if (form) {
+        markSubmitting();
         form.submit();
         state("submitted-native");
       } else {
@@ -261,6 +271,7 @@
   const frames = documents();
   for (let i = 1; i < frames.length; i++) watch(frames[i]);
 
+  setTimeout(fill, 30);
   setTimeout(fill, 150);
   setTimeout(fill, 600);
   setTimeout(fill, 1500);
