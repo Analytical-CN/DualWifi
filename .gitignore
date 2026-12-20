@@ -28,3 +28,8 @@ dualwifi-src/portal-browser/local.properties
 .workbuddy/
 文档/
 酷安发布稿.md
+
+# 其他独立项目与废弃实验目录，不属于本模块（upload-github.sh 的 git add -A 会带上它们）
+LinuxWifiConector-src/
+rust重构-src/
+Tailscaled Next/
