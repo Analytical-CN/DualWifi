@@ -733,10 +733,11 @@ test('判活必须核对 cmdline：PID 号会被复用，只认号码会把系�
   const svc = fs.readFileSync(path.join(root, 'service.sh'), 'utf8');
   const wui = fs.readFileSync(path.join(root, 'webui.sh'), 'utf8');
   const cli = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/WebUiCli.java'), 'utf8');
-  for (const [name, src] of [['service.sh', svc], ['webui.sh', wui]]) {
-    assert.match(src, /grep -q dualwifi\.DualWifiDaemon "\/proc\/\$pid\/cmdline"/,
-      name + ' 判活必须核对 cmdline，不能只看 /proc/<pid> 目录在不在');
-  }
+  assert.match(svc, /grep -q dualwifi\.DualWifiDaemon "\/proc\/\$pid\/cmdline"/,
+    'service.sh 判活必须核对 cmdline，不能只看 /proc/<pid> 目录在不在');
+  // webui.sh 热路径改用内建 read 读 cmdline（不 fork grep），判据仍是类名包含匹配
+  assert.match(wui, /IFS= read -r cmdline < "\/proc\/\$pid\/cmdline"/);
+  assert.match(wui, /\*dualwifi\.DualWifiDaemon\*\)/);
   assert.match(cli, /cmdline/, 'WebUiCli 判活必须读 cmdline');
   assert.match(cli, /contains\("dualwifi\.DualWifiDaemon"\)/, 'WebUiCli 必须核对类名');
 });
@@ -1781,8 +1782,13 @@ test('面板操作走常驻命令通道，守护不在才退回起 JVM', () => {
   // webui.sh：先校验参数再走通道；失败必须回退老路径
   const ch = webui.slice(webui.indexOf('via_channel() {'), webui.indexOf('# scan 分两档'));
   assert.match(ch, /\[ -p "\$STATE\/request\.fifo" \] \|\| return 1/, '通道不在必须返回失败');
-  assert.match(ch, /grep -q dualwifi\.DualWifiDaemon "\/proc\/\$pid\/cmdline"/, '判活必须核对 cmdline');
-  assert.match(ch, /date \+%s/, '心跳新鲜度要判，守护卡死时不走通道');
+  assert.match(ch, /IFS= read -r cmdline < "\/proc\/\$pid\/cmdline"/, '判活必须核对 cmdline（内建 read，不 fork grep）');
+  assert.match(ch, /\*dualwifi\.DualWifiDaemon\*\)/);
+  assert.match(ch, /hb_fresh "\$STATE" "\$hb" \|\| return 1/, '心跳新鲜度要判，守护卡死时不走通道');
+  const hbFn = webui.slice(webui.indexOf('hb_fresh() {'), webui.indexOf('if [ "$1" = status ]'));
+  assert.match(hbFn, /read -r hbup < "\$1\/hb_up"/);
+  assert.match(hbFn, /read -r up _ < \/proc\/uptime/);
+  assert.match(hbFn, /date \+%s/, '旧守护无 hb_up 时必须退回 date 判心跳');
   assert.match(ch, /exec 3<> "\$resp"/, '发请求前必须先自己持有读端，否则响应随写端关闭丢失');
   assert.match(ch, /read -r -t 20 out <&3/, '等响应必须有超时，守护卡住不能把面板一起挂住');
   assert.match(ch, /rm -f "\$req" "\$resp"/, '请求/临时 FIFO 用完必须清理');
@@ -1804,7 +1810,8 @@ test('等待系统结果期间面板自动刷新，且只在等待态轮询', ()
   assert.match(wait, /document\.visibilityState === 'hidden'/, '页面不可见不许轮询');
   assert.match(wait, /link\.pending \|\| link\.portal/, '只有协商中/待登录才自刷新');
   assert.match(wait, /status\.state === 'PORTAL' \|\| status\.state === 'REQUESTING'/);
-  assert.match(src, /setTimeout\(watchTick, 2000\)/);
+  assert.match(src, /const WATCH_POLL_MS = 1000;/);
+  assert.match(src, /setTimeout\(watchTick, WATCH_POLL_MS\)/);
   assert.ok(!/setInterval/.test(src), '必须自调度，不许 setInterval 常驻');
   assert.ok(src.includes("document.addEventListener('visibilitychange'"), '切走页面要停表、回来再续');
   assert.ok(src.includes('clearTimeout(watchTimer)'), '隐藏/离开页面必须清掉定时器');
@@ -2512,9 +2519,9 @@ test('v1.35 面板渲染减负：controls 签名缓存、主网卡签名跳过�
     const body = app.slice(at, at + 700);
     assert.ok(body.includes('controlsEpoch += 1;'), fn + ' 重建列表后必须让 controls 缓存失效');
   }
-  // 不新增常驻轮询；等待态仍只按需 2 秒自调度
+  // 不新增常驻轮询；等待态仍只按需 1 秒自调度
   assert.ok(!/setInterval\(/.test(app), '面板不得引入 setInterval 常驻轮询');
-  assert.match(app, /watchTimer = setTimeout\(watchTick, 2000\);/);
+  assert.match(app, /watchTimer = setTimeout\(watchTick, WATCH_POLL_MS\);/);
 });
 
 test('v1.35 视觉升级：卡片/标签图标、主卡装饰、渐变主按钮与选中态，令牌与可达性不回退', () => {
@@ -3157,5 +3164,55 @@ test('v1.51 日志覆盖门户全链路：自动开窗/静默检查/打开结果
   const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
   assert.match(gradle, /versionName '2\.15'/);
   assert.match(gradle, /versionCode 17/);
-  assert.match(fs.readFileSync(path.join(root, 'module.prop'), 'utf8'), /version=v1\.51/);
+  assert.match(fs.readFileSync(path.join(root, 'module.prop'), 'utf8'), /version=v1\.5[2-9]/);
+});
+
+
+// ---- v1.52 响应优化：状态快路径去 fork、心跳双写、等待态 1s 刷新、connect/apply 立即触发 ----
+
+test('v1.52 状态快路径零 fork：心跳用 hb_up + /proc/uptime，cmdline 内建 read', () => {
+  assert.match(daemon, /Files\.write\(new File\(dir, "hb_up"\)\.toPath\(\)/);
+  assert.match(daemon, /android\.os\.SystemClock\.elapsedRealtime\(\) \/ 1000L/);
+  assert.match(daemon, /Files\.write\(new File\(dir, "hb"\)\.toPath\(\)/);
+  const fast = webui.slice(webui.indexOf('if [ "$1" = status ]'), webui.indexOf('if [ "$1" = scan ]'));
+  // 快路径内不再有 grep / date 子进程
+  assert.ok(!/grep -q/.test(fast), 'status/boot 快路径不得再 fork grep');
+  assert.ok(!/\$\(date /.test(fast), 'status/boot 快路径不得再 fork date');
+  assert.match(fast, /hb_fresh "\$STATE" "\$hb" \|\| fresh=false/);
+  assert.match(fast, /IFS= read -r cmdline < "\/proc\/\$pid\/cmdline"/);
+  assert.match(fast, /\*dualwifi\.DualWifiDaemon\*\) alive=true/);
+  // 守卫：缺 hb_up 的过渡窗口（旧守护/升级瞬间）仍走 date 回退
+  const hbFn = webui.slice(webui.indexOf('hb_fresh() {'), webui.indexOf('if [ "$1" = status ]'));
+  assert.match(hbFn, /\[ "\$up" -ge "\$hbup" \] && \[ \$\(\(up - hbup\)\) -lt 90 \] && return 0/);
+  assert.match(hbFn, /\[ \$\(\(now - \$2\)\) -lt 90 \]/);
+  // via_channel 同样不 fork grep/date（date 只在回退 helper 里）
+  const ch = webui.slice(webui.indexOf('via_channel() {'), webui.indexOf('# scan 分两档'));
+  assert.ok(!/grep -q/.test(ch), '命令通道不得 fork grep');
+  assert.ok(!/\$\(date /.test(ch), '命令通道不得 fork date');
+  assert.match(ch, /hb_fresh "\$STATE" "\$hb" \|\| return 1/);
+});
+
+test('v1.52 connect/apply 写入偏好后立即唤醒守护周期，不等 2 秒巡检', () => {
+  const handler = daemon.slice(daemon.indexOf('private static void handleChannelRequest'),
+    daemon.indexOf('private static void clearChannelDir'));
+  assert.match(handler, /"connect"\.equals\(argv\.get\(0\)\) \|\| "apply"\.equals\(argv\.get\(0\)\)/);
+  const branch = handler.slice(handler.indexOf('"connect".equals(argv.get(0))'),
+    handler.indexOf('startsWith("secondary-fallback")'));
+  assert.match(branch, /if \(readPreferences\(\)\) cycle\(true\);/,
+    '先读偏好再走 cycle(true) 才会释放旧链路');
+  assert.match(branch, /else scheduleCycle\(80\);/);
+  assert.ok(!branch.includes('scheduleCycle(150)'), 'connect/apply 不等 150ms 定时路径');
+  // 分支仍在 relay/tunnel 即时同步之后、secondary-fallback 之前
+  assert.ok(handler.indexOf('startsWith("relay-")') < handler.indexOf('"connect".equals(argv.get(0))'));
+  assert.ok(handler.indexOf('"connect".equals(argv.get(0))') < handler.indexOf('startsWith("secondary-fallback")'));
+});
+
+test('v1.52 等待态刷新降到 1 秒且只在等待态；隐藏立即停表', () => {
+  assert.match(app, /const WATCH_POLL_MS = 1000;/);
+  assert.match(app, /watchTimer = setTimeout\(watchTick, WATCH_POLL_MS\);/);
+  const wait = app.slice(app.indexOf('function waitingForSystem()'), app.indexOf('function syncWatch()'));
+  assert.match(wait, /document\.visibilityState === 'hidden'/);
+  assert.match(wait, /link\.pending \|\| link\.portal/);
+  assert.match(app, /clearTimeout\(watchTimer\); watchTimer = 0;/);
+  assert.ok(!/setInterval\(/.test(app), '仍不得引入常驻 setInterval');
 });
