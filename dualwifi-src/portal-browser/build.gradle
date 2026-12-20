@@ -8,8 +8,8 @@ android {
         applicationId 'dualwifi.portal'
         minSdk 26
         targetSdk 35
-        versionCode 15
-        versionName '2.13'
+        versionCode 16
+        versionName '2.14'
     }
     // 不打包引擎：渲染交给设备自带的系统 WebView（Chromium 137）。
     // 早先带 GeckoView，一个 libxul.so 就 148 MB、模块包 195 MB；换掉之后

@@ -972,7 +972,7 @@ test('回填链路：不许设填表时限、不许按打字节奏存半截密�
   assert.match(vault, /__cfPortalVaultState/, '必须记录最后一次判断的状态');
   const activity = fs.readFileSync(
     path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
-  assert.match(activity, /vault state /, '宿主必须把状态打进日志');
+  assert.match(activity, /vault probe /, '宿主必须把状态打进日志');
   // 保险箱空时用户看到的是一个空表单，不说明就会以为功能没生效。
   assert.match(activity, /首次使用这个门户/, '保险箱空时必须说明首次要手输');
 });
@@ -1916,7 +1916,7 @@ test('门户浏览器：静默模式自动提交、无凭据即退、关窗回�
     '保险箱为空时不进静默、直接开可见窗口让用户首次登录');
   assert.match(pa, /duplicate system captive portal intent suppressed/);
   assert.match(pa, /nowM - lastSystemAutoAt < 20000L/);
-  assert.match(pa, /if \(silent\) view\.evaluateJavascript\("window\.__cfPortalSilent=true", null\);/);
+  assert.match(pa, /window\.__cfPortalSilent=" \+ \(silent \? "true" : "false"\)/);
   assert.match(pa, /if \(silent\) \{[\s\S]{0,400}FLAG_NOT_TOUCHABLE/);
   assert.match(pa, /silent timeout 18s/);
   assert.match(pa, /selfFallback \? 15000L : 18000L/);
@@ -3006,7 +3006,7 @@ test('v1.49 门户静默前清旧站点数据、提交前弹窗不顶替主页�
   // 静默填表上报提交，提交前的弹窗进空壳 WebView 拦掉
   assert.match(pa, /private volatile boolean silentSubmitSeen;/);
   assert.match(pa, /if \(s\.contains\("silent auto submit"\)\) silentSubmitSeen = true;/);
-  assert.match(pa, /if \(silent && !silentSubmitSeen\) \{[\s\S]{0,700}silent: ignore pre-submit popup/);
+  assert.match(pa, /if \(silent && \(!silentSubmitSeen \|\| postSubmitNavSeen\)\) \{[\s\S]{0,700}silent: ignore pre-submit popup/);
   assert.match(pa, /silent: ignored popup nav /);
   // 返回/侧滑直接关窗，不再 webView.goBack()
   const back = pa.slice(pa.indexOf('@Override public void onBackPressed()'),
@@ -3015,8 +3015,45 @@ test('v1.49 门户静默前清旧站点数据、提交前弹窗不顶替主页�
   assert.ok(!back.includes('goBack'), '返回不许在 WebView 历史里来回翻');
   assert.match(pa, /getOnBackInvokedDispatcher\(\)\.registerOnBackInvokedCallback/);
   const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
-  assert.match(gradle, /versionName '2\.13'/);
-  assert.match(gradle, /versionCode 15/);
+  assert.match(gradle, /versionName '2\.1[3-9]'/);
+  assert.match(gradle, /versionCode 1[5-9]/);
   const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
   assert.match(changelog, /## v1\.49（2026-12-21）/);
+});
+
+
+// ---- v1.50 稳定性：静默自动提交真正生效（标志同脚本注入 + 提交桥 + 提交后冻结导航） ----
+
+test('v1.50 静默提交可靠性：标志与脚本同注入、提交桥、提交后只放行首个导航、弹窗回收', () => {
+  const pa = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  const vj = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/assets/vault.js'), 'utf8');
+  // 标志与脚本在同一次 evaluateJavascript 里先写后跑，避免分开注入的时序竞态
+  assert.match(pa, /window\.__cfPortalSilent=" \+ \(silent \? "true" : "false"\)/);
+  assert.match(pa, /;window\.__cfPortalSubmitted=" \+ \(silentSubmitSeen \? "true" : "false"\) \+ ";\\n" \+ vaultJs/);
+  assert.ok(pa.indexOf('window.__cfPortalSilent=') < pa.indexOf('+ vaultJs'), '静默标志必须先于脚本写入');
+  // 提交用独立桥方法（不再只靠解析日志字符串）
+  assert.match(pa, /@JavascriptInterface\n    public void submitting\(\) \{/);
+  assert.match(pa, /silentSubmitSeen = true;\n      fileLog\("js: submitting"\);/);
+  assert.match(vj, /if \(typeof api\.submitting === "function"\) api\.submitting\(\);/);
+  assert.match(vj, /let silentSubmitted = window\.__cfPortalSubmitted === true;/);
+  assert.match(vj, /setTimeout\(fill, 30\);/);
+  // 提交后：首个主框架导航放行，之后的循环重载/弹窗拦截
+  assert.match(pa, /if \(request\.isForMainFrame\(\)\) \{\n            fileLog\("nav " \+ target\);\n            if \(silent && silentSubmitSeen\) \{/);
+  assert.match(pa, /silent: block post-submit nav /);
+  assert.match(pa, /silent: allow first post-submit nav /);
+  assert.match(pa, /if \(silent && silentSubmitSeen\) postSubmitNavSeen = true;/);
+  // 提交后弹窗若被拦，空壳 WebView 用后销毁并在退出时兜底清空
+  assert.match(pa, /private final java\.util\.List<WebView> helperWebViews = new java\.util\.ArrayList<>\(\);/);
+  assert.match(pa, /v\.post\(v::destroy\)/);
+  assert.ok(pa.indexOf('helperWebViews.clear()') > 0 && pa.indexOf('helperWebViews.clear()') < pa.indexOf('webView.destroy()'),
+    'shutdown 要先清空壳 WebView');
+  // 延迟重试的 portal 触发前先确认链路仍未被验证
+  assert.match(daemon, /auto portal skip \(" \+ role \+ "\): link validated or gone/);
+  assert.match(daemon, /ncNow\.hasCapability\(NetworkCapabilities\.NET_CAPABILITY_VALIDATED\)\) \{/);
+  assert.match(daemon, /ncNow\.hasTransport\(NetworkCapabilities\.TRANSPORT_WIFI\)/);
+  // 探针日志带表单结构/标志位（不打印令牌值）
+  assert.match(pa, /sub:window\.__cfPortalSubmitted===true,tok:!!localStorage\.getItem\('token'\),pw:/);
+  const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
+  assert.match(gradle, /versionName '2\.14'/);
+  assert.match(gradle, /versionCode 16/);
 });

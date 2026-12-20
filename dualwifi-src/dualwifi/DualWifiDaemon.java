@@ -2542,6 +2542,14 @@ public final class DualWifiDaemon {
    *  息屏时不抢前台——登录本来就要人操作，等亮屏后那次回调再说。 */
   private static void autoOpenPortal(final String role, final Network network) {
     if (!"module".equals(portalOwner) || network == null) return;
+    // 延迟/排队重试的这次触发可能已经过时：链路恢复验证或已断开时不要再开窗（否则静默
+    // 脚本会白跑一趟、还占一条 60 秒窗口）。判定只信系统能力，不猜页面。
+    NetworkCapabilities ncNow = cm.getNetworkCapabilities(network);
+    if (ncNow == null || !ncNow.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        || ncNow.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+      log("auto portal skip (" + role + "): link validated or gone");
+      return;
+    }
     if (power != null && !power.isInteractive()) {
       // 息屏不抢前台，但也不能把这次过期信号扔掉：稍后再试，否则亮屏后再无跳变就永不自动开。
       handler.postDelayed(new Runnable() {
