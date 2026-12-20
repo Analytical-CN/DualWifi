@@ -30,6 +30,9 @@
     if (s === lastState) return;
     lastState = s;
     try { window.__cfPortalVaultState = s; } catch (e) { }
+    // 状态跳变写进宿主文件日志：no-form / user-typed / no-vault / filled / submitting
+    // 逐步留痕，排查"为什么没自动化"时不用只靠 1.2 秒后的单次探针快照。
+    try { if (api && typeof api.log === "function") api.log("vault state " + s); } catch (e) { }
   }
 
   const api = window.CFPortalVault;

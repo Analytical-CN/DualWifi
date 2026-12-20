@@ -127,6 +127,8 @@ public final class PortalActivity extends Activity {
   /** 注册回调时链路是否已 VALIDATED。回调注册即回放一次当前状态，若为 true 说明网络早通、
    *  并非用户刚登录成功；据此关窗会让窗口刚开即关。只有从 false 翻为 true 才算成功。 */
   private boolean baselineValidated;
+  private volatile boolean capValidatedSeen;
+  private boolean finishLogged;
   private boolean closing;
   /** 验证通过后延迟片刻再收窗，让网关的成功页渲染出来（系统登录窗是立刻关的）。 */
   private static final long VALIDATED_HOLD_MS = 2000L;
@@ -209,6 +211,8 @@ public final class PortalActivity extends Activity {
       return;
     }
     shutdown();
+    fileLog("other network intent handle=" + requested + " (current=" + requestedHandle
+        + ") → replace old portal");
     showError("已有其他网络的门户页面，请先关闭此窗口再打开。");
     finish();
   }
@@ -241,6 +245,9 @@ public final class PortalActivity extends Activity {
     if (!ACTION_OPEN.equals(intent.getAction()) && !fromSystem) { finish(); return; }
     long handle = handleOf(intent);
     String probeUrl = probeUrlOf(intent);
+    fileLog("open request action=" + intent.getAction() + " handle=" + handle
+        + " silent=" + silent + " selfFallback=" + selfFallback
+        + " vaultEmpty=" + vault.hostNames().isEmpty());
     if (fromSystem) {
       fileLog("system captive portal intent url=" + probeUrl + " handle=" + handle);
       long nowM = SystemClock.elapsedRealtime();
@@ -280,6 +287,7 @@ public final class PortalActivity extends Activity {
     if (!connectivity.bindProcessToNetwork(network)) { showError("无法绑定到请求的 Wi-Fi 网络"); return; }
     // 进门基线：回调一注册即回放当前能力，须区分"本来就通"与"刚变通"，否则窗口开即自关。
     baselineValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    capValidatedSeen = baselineValidated;
 
     callback = new ConnectivityManager.NetworkCallback() {
       @Override public void onLost(Network lost) {
@@ -289,6 +297,10 @@ public final class PortalActivity extends Activity {
       @Override public void onCapabilitiesChanged(Network n, NetworkCapabilities nc) {
         if (!network.equals(n)) return;
         final boolean now = nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        if (now != capValidatedSeen) {
+          capValidatedSeen = now;
+          fileLog("callback: validated=" + now + " baseline=" + baselineValidated);
+        }
         if (!now) {
           // 掉回"未验证"就清基线：之后再变 true 是真的刚通，不是回放。
           baselineValidated = false;
@@ -328,6 +340,8 @@ public final class PortalActivity extends Activity {
       String destination = probePortal(probeUrl);
       runOnUiThread(() -> {
         if (closed || isFinishing()) return;
+        fileLog("initial probe destination=" + (destination == null ? "-" : destination)
+            + " saysOpen=" + probeSaysOpen + " validated=" + validated);
         // 探测期间系统已判可用（如上次登录刚生效），无需再开浏览器。
         if (validated) { finishSoon(0L, "validated during probe"); return; }
         if (destination == null) {
@@ -409,6 +423,7 @@ public final class PortalActivity extends Activity {
         }
         return null;
       } catch (Exception e) {
+        fileLog("probe hop" + hop + " failed: " + e.getClass().getSimpleName());
         android.util.Log.w(TAG, "probe failed: " + e.getClass().getSimpleName());
         return null;
       } finally { if (connection != null) connection.disconnect(); }
@@ -666,7 +681,9 @@ public final class PortalActivity extends Activity {
 
       showVisibleChrome(hint);
       webView.loadUrl(url);
+      fileLog("visible browser start url=" + url);
     } catch (Throwable t) {
+      fileLog("webview start failed: " + t.getClass().getSimpleName());
       android.util.Log.e(TAG, "webview start failed", t);
       shutdown(); showError("无法启动门户浏览器");
     }
@@ -869,6 +886,7 @@ public final class PortalActivity extends Activity {
       }
       return PROBE_UNKNOWN;
     } catch (Exception e) {
+      fileLog("probeOnce failed target=" + target + ": " + e.getClass().getSimpleName());
       return PROBE_UNKNOWN;
     } finally {
       if (connection != null) connection.disconnect();
@@ -937,6 +955,7 @@ public final class PortalActivity extends Activity {
       if (vaultJs == null) vaultJs = readAsset("vault.js");
       if (vaultJs == null || vaultJs.isEmpty()) {
         // 脚本未打进 APK 会让自动填写静默失效，须留痕。
+        fileLog("vault.js missing from assets");
         android.util.Log.w(TAG, "vault.js missing from assets");
         return;
       }
@@ -959,6 +978,7 @@ public final class PortalActivity extends Activity {
         } catch (Throwable ignored) { }
       }, 1200);
     } catch (Throwable t) {
+      fileLog("vault inject failed: " + t.getClass().getSimpleName());
       android.util.Log.w(TAG, "vault inject failed: " + t);
     }
   }
@@ -1024,6 +1044,7 @@ public final class PortalActivity extends Activity {
           return out.toString();
         }
       } catch (Throwable t) {
+        fileLog("vault pull failed: " + t.getClass().getSimpleName());
         android.util.Log.w(TAG, "vault pull failed", t);
         return "";
       }
@@ -1035,6 +1056,7 @@ public final class PortalActivity extends Activity {
         if (pass == null || pass.length() < 4 || pass.length() > 128) return;
         String host = currentHost();
         if (host.isEmpty()) {
+          fileLog("vault save skipped: no page host");
           android.util.Log.w(TAG, "vault save skipped: no page host");
           return;
         }
@@ -1051,6 +1073,7 @@ public final class PortalActivity extends Activity {
         if (changed) runOnUiThread(() -> Toast.makeText(PortalActivity.this,
             "已记住这个门户的账号，下次自动填入", Toast.LENGTH_SHORT).show());
       } catch (Throwable t) {
+        fileLog("vault save failed: " + t.getClass().getSimpleName());
         android.util.Log.w(TAG, "vault save failed", t);
       }
     }
@@ -1103,6 +1126,7 @@ public final class PortalActivity extends Activity {
 
   private void shutdownForLostNetwork() {
     if (closed) return;
+    fileLog("network lost → close portal window");
     closed = true;
     shutdown();
     showError("请求的 Wi-Fi 网络已断开");
@@ -1134,6 +1158,7 @@ public final class PortalActivity extends Activity {
    *  关窗信息量最低，用户无从判断是成功、失败还是点错，这里给出判断依据和下一步。 */
   private void showAlreadyOpen(final String startUrl) {
     if (silent) { validated = true; finishSoon(0L, "silent already open"); return; }
+    fileLog("show already-open status page");
     LinearLayout box = new LinearLayout(this);
     box.setOrientation(LinearLayout.VERTICAL);
     box.setPadding(56, 120, 56, 48);
@@ -1195,6 +1220,7 @@ public final class PortalActivity extends Activity {
    *  并留"仍然打开起点页面"出口。 */
   private void showNoPortalStart(final String probeUrl) {
     if (silent) { finish(); return; }
+    fileLog("show no-portal-start status page url=" + probeUrl);
     LinearLayout box = new LinearLayout(this);
     box.setOrientation(LinearLayout.VERTICAL);
     box.setPadding(56, 120, 56, 48);
@@ -1228,6 +1254,7 @@ public final class PortalActivity extends Activity {
   }
 
   private void showError(String message) {
+    fileLog("show portal error: " + message);
     if (silent) {
       if (selfFallback) {
         silent = false;
@@ -1245,6 +1272,11 @@ public final class PortalActivity extends Activity {
   /** 可视窗口关闭后把管理器（模块面板所在处）拉回前台，别让用户滑回桌面再找面板。
    *  静默模式不抢前台。只认已知管理器包名，找不到就保持系统默认。 */
   @Override public void finish() {
+    if (!finishLogged) {
+      finishLogged = true;
+      fileLog("finish portal silent=" + silent + " validated=" + validated
+          + " selfFallback=" + selfFallback);
+    }
     if (!silent && !returnedToManager) {
       returnedToManager = true;
       returnToManager();

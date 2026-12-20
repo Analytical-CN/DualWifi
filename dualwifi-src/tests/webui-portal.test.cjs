@@ -3054,6 +3054,108 @@ test('v1.50 静默提交可靠性：标志与脚本同注入、提交桥、提�
   // 探针日志带表单结构/标志位（不打印令牌值）
   assert.match(pa, /sub:window\.__cfPortalSubmitted===true,tok:!!localStorage\.getItem\('token'\),pw:/);
   const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
-  assert.match(gradle, /versionName '2\.14'/);
-  assert.match(gradle, /versionCode 16/);
+  assert.match(gradle, /versionName '2\.1[5-9]'/);
+  assert.match(gradle, /versionCode 1[7-9]/);
+});
+
+
+// ---- v1.51 日志优化：覆盖所有 WiFi 自愈与门户易错分支、状态跳变去重、轮转与日期 ----
+
+test('v1.51 守护日志：带日期、状态跳变去重、服务启动轮转 2MB', () => {
+  assert.match(daemon, /new java\.text\.SimpleDateFormat\("MM-dd HH:mm:ss", java\.util\.Locale\.US\)/);
+  assert.match(daemon, /private static final java\.util\.Map<String, String> logTransitions/);
+  assert.match(daemon, /private static void logTransition\(String key, String state, String message\)/);
+  assert.match(daemon, /if \(prev == null \? !value\.isEmpty\(\) : !prev\.equals\(value\)\)/);
+  // service.sh：时间戳带日期，启动前 >2MB 轮转 .1
+  assert.match(service, /\[dualwifi\]\[\$\(date '\+%m-%d %H:%M:%S'\)\]/);
+  assert.match(service, /local dlog=\/data\/local\/tmp\/dualwifi-daemon\.log/);
+  assert.match(service, /wc -c < "\$dlog"/);
+  assert.match(service, /\[ "\$sz" -gt 2097152 \]; then mv -f "\$dlog" "\$dlog\.1"/);
+  assert.match(service, />> "\$dlog" 2>&1 &/);
+});
+
+test('v1.51 日志覆盖 WiFi 自愈全链路：主网读取/候选/等待/释放/回调/接管', () => {
+  // 主网读取失败与恢复、身份与能力位变化
+  for (const m of ['primary read: no primary Wi-Fi network resolved', 'primary read: primary network capabilities unavailable',
+    'primary read: no usable primary WifiInfo', 'primary read: primary SSID unavailable',
+    'primary read ok:', '[wifi] primary link changed:', '[wifi] primary caps changed:']) {
+    assert.ok(daemon.includes(m), m);
+  }
+  assert.match(daemon, /logTransition\("primary\.read", "ok\|" \+ primarySsid \+ "\|" \+ primaryBssid \+ "\|" \+ primaryBand/);
+  // 周期等待/保护/丢链宽限/扫描回填
+  for (const key of ['ensure.grace', 'ensure.protected', 'ensure.scanWait', 'ensure.fallbackWait',
+    'ensure.nocand', 'ensure.target', 'ensure.backoff']) {
+    assert.ok(daemon.includes('logTransition("' + key + '"'), key);
+  }
+  assert.match(daemon, /candidate chosen via " \+ pickVia/);
+  assert.match(daemon, /String pickVia = "scan-cache";/);
+  assert.match(daemon, /pickVia = "fresh-feed";/);
+  assert.match(daemon, /pickVia = "pool";/);
+  assert.match(daemon, /pickVia = "quick-last";/);
+  assert.match(daemon, /request skipped after settle: /);
+  assert.match(daemon, /link lost grace: waiting for system to finish old teardown/);
+  assert.match(daemon, /no candidate for " \+ bandName\(wantBand\) \+ " \(auto=/);
+  assert.match(daemon, /backoff after " \+ failStreak \+ " failures: /);
+  assert.match(daemon, /waiting for scan cache refill/);
+  // 副链状态变化/回调/释放
+  assert.match(daemon, /secondary caps unavailable within startup grace/);
+  assert.match(daemon, /\[wifi\] secondary validated " \+ wasSecondaryValidated/);
+  assert.match(daemon, /\[wifi\] secondary caps changed: " \+ c\.ssid/);
+  assert.match(daemon, /\[portal\] secondary marked captive: /);
+  assert.match(daemon, /\[portal\] secondary portal flag cleared: /);
+  assert.match(daemon, /\[portal\] secondary portal cleared: /);
+  assert.match(daemon, /onUnavailable ignored: secondary already established target=/);
+  assert.match(daemon, /\[wifi\] release current link: ssid=/);
+  // 主链路策略与接管
+  assert.match(daemon, /takeover: re-applied associated network selection off \(periodic 5min\)/);
+  assert.match(daemon, /\[wifi\] primary lock: switch-back requested/);
+  assert.match(daemon, /primary lock: configured networks unavailable/);
+  assert.match(daemon, /primary lock: saved profile not found for/);
+  assert.match(daemon, /primary lock: enableNetwork returned false for/);
+});
+
+test('v1.51 日志覆盖门户全链路：自动开窗/静默检查/打开结果/归属与配置同步', () => {
+  assert.match(daemon, /\[portal\] auto portal skipped \(" \+ role \+ "\): owner=/);
+  assert.match(daemon, /auto portal deferred: screen off/);
+  assert.match(daemon, /\[portal\] auto portal " \+ role \+ " deferred: 60s window/);
+  assert.match(daemon, /\[portal\] auto portal " \+ role \+ " scheduled: silent=/);
+  assert.match(daemon, /\[portal\] silent check \(" \+ role \+ "\) after 15s: validated=false portal=/);
+  assert.match(daemon, /\[portal\] silent portal target gone \(" \+ role \+ "\) handle=/);
+  assert.match(daemon, /\[portal\] primary captive portal detected/);
+  assert.match(daemon, /\[portal\] manual request role=" \+ role \+ " mode=" \+ mode \+ " → " \+ portalResult/);
+  assert.match(daemon, /\[portal\] marker processing failed role=/);
+  assert.match(daemon, /\[portal\] browser skipped: network is null/);
+  assert.match(daemon, /\[portal\] browser skipped: link capabilities gone\/not wifi handle=/);
+  assert.match(daemon, /\[portal\] browser launch silent=" \+ silent \+ " handle=/);
+  assert.match(daemon, /\[portal\] browser launched silent=" \+ silent/);
+  assert.match(daemon, /\[portal\] browser launched after apk reinstall silent=/);
+  assert.match(daemon, /\[portal\] browser launch failed permanently silent=/);
+  assert.match(daemon, /\[portal\] system portal skipped: link does not flag captive portal/);
+  assert.match(daemon, /\[portal\] system portal app started handle=/);
+  assert.match(daemon, /\[portal\] system portal open failed:/);
+  assert.match(daemon, /\[portal\] portal owner file read failed:/);
+  assert.match(daemon, /\[portal\] silent config sync pending: portal app files dir not present yet/);
+  assert.match(daemon, /recheck\." \+ link\.getNetworkHandle\(\), "closed"/);
+  assert.match(daemon, /re-evaluate skipped: gateway probe still intercepted/);
+  // 门户 Activity：错误/收尾/失联/可见启动/初始探测/回调/探针/保险箱异常
+  const pa = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  for (const m of ['open request action=', 'initial probe destination=', 'show portal error: ',
+    'visible browser start url=', 'show already-open status page', 'show no-portal-start status page',
+    'network lost → close portal window', 'other network intent handle=', 'callback: validated=',
+    'probeOnce failed target=', 'probe hop" + hop + " failed', 'webview start failed: ',
+    'vault.js missing from assets', 'vault inject failed: ', 'vault pull failed: ',
+    'vault save skipped: no page host', 'vault save failed: ', 'finish portal silent=']) {
+    assert.ok(pa.includes(m), m);
+  }
+  // 日志不泄露密码/令牌
+  assert.ok(!/api\.log\([^)]*pass\)/.test(pa));
+  assert.match(pa, /fileLog\("finish portal silent=" \+ silent \+ " validated=" \+ validated/);
+  // 填表状态跳变写入宿主文件日志
+  const vj = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/assets/vault.js'), 'utf8');
+  assert.match(vj, /api\.log\("vault state " \+ s\)/);
+  // 门户版本
+  const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
+  assert.match(gradle, /versionName '2\.15'/);
+  assert.match(gradle, /versionCode 17/);
+  assert.match(fs.readFileSync(path.join(root, 'module.prop'), 'utf8'), /version=v1\.51/);
 });
