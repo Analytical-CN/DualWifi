@@ -96,6 +96,9 @@ public final class PortalActivity extends Activity {
   private boolean silent;
   /** 系统门户 intent 拉起的静默：失败/超时不能直接 finish 把用户晾着，要自己转成可见窗口。 */
   private boolean selfFallback;
+  /** 静默填表脚本已经点了登录（vault.js 通过 JS 桥上报）；此时才允许把提交后的弹窗
+   *  折叠进主 WebView，提交前的弹窗一律不替换主页面（防止还没填表就被成功页顶走）。 */
+  private volatile boolean silentSubmitSeen;
   /** 系统每轮验证失败都可能重发 CAPTIVE_PORTAL intent；20 秒内同一链路的重复自动拉起直接吞掉，
    *  否则关掉窗口后会被"反复回弹"。手动的 ACTION_OPEN 不受影响。 */
   private static volatile long lastSystemAutoAt = 0L;
@@ -168,6 +171,14 @@ public final class PortalActivity extends Activity {
       if (saved != null && validWebUrl(saved)) lastUrl = saved;
     }
     openRequest(getIntent());
+    // 返回手势/侧滑返回一律关窗：旧实现先 webView.goBack()，门户页有「登录↔成功」跳转历史时
+    // 会在历史里来回翻，用户滑返回永远退不出去。注册预测返回回调覆盖手势导航。
+    if (android.os.Build.VERSION.SDK_INT >= 33) {
+      try {
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+            android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::finish);
+      } catch (Throwable ignore) { }
+    }
   }
 
   /** 重建前保存当前地址、onCreate 还原；View 层级（历史、表单）系统不恢复，只能救回地址。 */
@@ -481,6 +492,12 @@ public final class PortalActivity extends Activity {
   private void startBrowser(String url, String hint) {
     try {
       cookieManager().setAcceptCookie(true);
+      // 门户过期时 WebView 私有存储里常留着上一轮 localStorage token 与会话 cookie：登录页
+      // 据此以为“已在线”，自己 window.open 成功页把主 WebView 顶走（实测 WHUT：login.html ↔
+      // success.html 无限循环，vault 永远 no-form，静默登录只能超时弹可见窗）。
+      // 门户浏览器只服务登录页：每次新开清掉旧站点数据，强制页面重新要求登录。
+      try { android.webkit.WebStorage.getInstance().deleteAllData(); } catch (Throwable ignore) { }
+      try { cookieManager().removeAllCookies(null); cookieManager().flush(); } catch (Throwable ignore) { }
 
       webView = new WebView(this);
       // 门户页多不设缓存头，不清缓存会拿到旧登录页（"登录完还是门户界面"）；
@@ -570,6 +587,27 @@ public final class PortalActivity extends Activity {
         @Override public boolean onCreateWindow(WebView view, boolean isDialog,
             boolean isUserGesture, android.os.Message resultMsg) {
           fileLog("window.open isDialog=" + isDialog + " gesture=" + isUserGesture);
+          if (silent && !silentSubmitSeen) {
+            // 静默填表提交前页面自己弹的窗（旧登录态触发的成功页等）绝不能替换主 WebView：
+            // 表单还没填就被跳走时 vault 只能报 no-form。用空壳 WebView 收下请求并拦掉导航。
+            fileLog("silent: ignore pre-submit popup");
+            final WebView ignored = new WebView(PortalActivity.this);
+            ignored.setWebViewClient(new WebViewClient() {
+              @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                fileLog("silent: ignored popup nav " + req.getUrl());
+                return true;
+              }
+            });
+            try {
+              ((WebView.WebViewTransport) resultMsg.obj).setWebView(ignored);
+              resultMsg.sendToTarget();
+            } catch (Throwable t) {
+              fileLog("silent: popup ignore failed " + t.getClass().getSimpleName());
+              ignored.destroy();
+              return false;
+            }
+            return true;
+          }
           final WebView probe = new WebView(PortalActivity.this);
           probe.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
@@ -935,6 +973,7 @@ public final class PortalActivity extends Activity {
     @JavascriptInterface
     public void log(String s) {
       if (s == null) return;
+      if (s.contains("silent auto submit")) silentSubmitSeen = true;
       fileLog("js: " + (s.length() > 300 ? s.substring(0, 300) : s));
     }
 
@@ -1198,7 +1237,7 @@ public final class PortalActivity extends Activity {
   }
 
   @Override public void onBackPressed() {
-    if (webView != null && webView.canGoBack()) { webView.goBack(); return; }
+    // 门户窗口是单任务工具页：返回/侧滑一律关窗，不在门户页跳转历史里来回翻。
     finish();
   }
 

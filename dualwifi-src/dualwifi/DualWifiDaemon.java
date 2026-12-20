@@ -2303,6 +2303,7 @@ public final class DualWifiDaemon {
     primaryBand = frequencyBand(info.getFrequency());
     primaryFreq = info.getFrequency();
     boolean wasPortal = primaryPortal;
+    boolean wasValidated = primaryValidated;
     primaryNetwork = resolved;
     primaryPortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
     primaryValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
@@ -2313,9 +2314,17 @@ public final class DualWifiDaemon {
     // 只有它才代表主网那半边信息还新鲜，文件整体的 ts 不能代替。
     primarySeenAt = System.currentTimeMillis();
     detectPrimarySpill();
-    // 主网刚进入"要登录"：owner=module 时自动开自家登录页，只在 false→true 这一下动手。
+    // 主网刚进入"要登录"：owner=module 时自动开自家登录页。两种入口都算过期的同一件事：
+    //  ① CAPTIVE_PORTAL 能力位 false→true；
+    //  ② 已连上时 VALIDATED 从 true 掉回 false（本机"Wi-Fi 图标变!"常常只有这一位变化，
+    //     系统不会给 CAPTIVE_PORTAL；只认①的话模块永远等不到触发，不会静默重登）。
     // epoch 每次跳变加一：主网 Network 句柄长期不变，按句柄去重会让第二次掉认证不再弹。
-    if (!wasPortal && primaryPortal) {
+    boolean enteredPortal = !wasPortal && primaryPortal;
+    boolean lostValidated = wasValidated && !primaryValidated;
+    if (enteredPortal || lostValidated) {
+      if (lostValidated && !enteredPortal) {
+        log("primary valid lost " + primarySsid + "/" + primaryBand + " → auto portal");
+      }
       primaryPortalEpoch++;
       autoOpenPortal("primary", resolved);
     }
@@ -2533,14 +2542,27 @@ public final class DualWifiDaemon {
    *  息屏时不抢前台——登录本来就要人操作，等亮屏后那次回调再说。 */
   private static void autoOpenPortal(final String role, final Network network) {
     if (!"module".equals(portalOwner) || network == null) return;
-    if (power != null && !power.isInteractive()) return;
+    if (power != null && !power.isInteractive()) {
+      // 息屏不抢前台，但也不能把这次过期信号扔掉：稍后再试，否则亮屏后再无跳变就永不自动开。
+      handler.postDelayed(new Runnable() {
+        @Override public void run() { autoOpenPortal(role, network); }
+      }, 30000L);
+      return;
+    }
     final String key = "primary".equals(role)
         ? "primary:" + primaryPortalEpoch
         : role + ":" + network.getNetworkHandle();
     if (key.equals(autoPortalDoneFor)) return;
     long now = System.currentTimeMillis();
-    // 两条链路同时要登录时，开一个就够了；另一个等用户处理完再说。
-    if (now - lastAutoPortalAt < 60_000L) return;
+    // 两条链路同时要登录时，开一个就够了；另一个不能直接丢弃（会被 60 秒窗口吞掉、之后
+    // 又没有新跳变），排到窗口结束后再尝试。
+    long since = now - lastAutoPortalAt;
+    if (since < 60_000L) {
+      handler.postDelayed(new Runnable() {
+        @Override public void run() { autoOpenPortal(role, network); }
+      }, 60_000L - since);
+      return;
+    }
     autoPortalDoneFor = key;
     lastAutoPortalAt = now;
     handler.postDelayed(new Runnable() {
@@ -2549,6 +2571,7 @@ public final class DualWifiDaemon {
           // 有保存的门户账号时先走静默登录（后台 WebView 自动填表+提交，不弹窗）；15 秒未验证
           // 再回退打开可视化窗口。DUALWIFI_SILENT_PORTAL=0 可关掉静默先试。
           boolean silent = "1".equals(readConf("DUALWIFI_SILENT_PORTAL", "1"));
+          final long targetHandle = network.getNetworkHandle();
           String result = openPortalBrowser(network, silent);
           portalResult = result;
           portalTs = System.currentTimeMillis();
@@ -2558,19 +2581,26 @@ public final class DualWifiDaemon {
             handler.postDelayed(new Runnable() {
               @Override public void run() {
                 try {
-                  Network ns = secondary.get();
-                  if (ns == null) return;
+                  // 必须查这次发起登录的那条链路，不能固定查副链：主链静默登录失败时
+                  // 副链若已验证就会误判成"已成功"，可见回退窗口永远不弹。
+                  Network ns = null;
+                  try { ns = Network.fromNetworkHandle(targetHandle); } catch (Throwable ignore) { }
+                  if (ns == null) ns = network;
                   NetworkCapabilities nc = cm.getNetworkCapabilities(ns);
                   if (nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    log("silent portal validated");
+                    log("silent portal validated (" + role + ")");
                     return;
                   }
-                  log("silent portal not validated in 15s → open visible window");
-                  String r = openPortalBrowser(network, false);
+                  if (nc == null) {
+                    log("silent portal target gone (" + role + ")");
+                    return;
+                  }
+                  log("silent portal not validated in 15s (" + role + ") → open visible window");
+                  String r = openPortalBrowser(ns, false);
                   portalResult = r;
                   portalTs = System.currentTimeMillis();
                   writeStatus(lastState, lastSsid, lastBand, lastNote);
-                  log("silent fallback → " + r);
+                  log("silent fallback (" + role + ") → " + r);
                 } catch (Throwable t) { log("silent check err " + t.getClass().getSimpleName()); }
               }
             }, 15000L);

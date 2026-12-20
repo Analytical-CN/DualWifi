@@ -2968,3 +2968,55 @@ test('v1.48 支持开发覆盖三端：FeedBooster 1.3 卡片/弹窗、README �
   assert.match(head, /欢迎支持开发/);
   assert.match(head, /请作者喝杯咖啡/);
 });
+
+
+// ---- v1.49 主链过期触发静默重登、静默回退查对链路、门户旧状态/返回/弹窗修复 ----
+
+test('v1.49 主链丢失 VALIDATED 也触发自动静默登录，且息屏/节流不丢触发', () => {
+  const d = daemon;
+  assert.match(d, /boolean wasValidated = primaryValidated;/);
+  assert.match(d, /boolean enteredPortal = !wasPortal && primaryPortal;/);
+  assert.match(d, /boolean lostValidated = wasValidated && !primaryValidated;/);
+  assert.match(d, /if \(enteredPortal \|\| lostValidated\) \{/);
+  assert.match(d, /primary valid lost .*auto portal/);
+  const auto = d.slice(d.indexOf('private static void autoOpenPortal'),
+      d.indexOf('private static String openPortalBrowser'));
+  // 息屏不丢弃，30 秒后重试
+  assert.match(auto, /if \(power != null && !power\.isInteractive\(\)\) \{[\s\S]{0,300}30000L\);/);
+  // 60 秒窗口不丢弃，按剩余时间顺延
+  assert.match(auto, /long since = now - lastAutoPortalAt;/);
+  assert.match(auto, /60_000L - since\)/);
+  // 15 秒验证查发起登录的目标链路，不能固定 secondary
+  assert.ok(!auto.includes('secondary.get()'), '静默回退不能固定查副链');
+  assert.match(auto, /final long targetHandle = network\.getNetworkHandle\(\);/);
+  assert.match(auto, /Network\.fromNetworkHandle\(targetHandle\)/);
+  assert.match(auto, /silent portal validated \(" \+ role \+ "\)/);
+  assert.match(auto, /silent portal not validated in 15s \(" \+ role \+ "\) → open visible window/);
+  assert.ok(!/silent portal validated"\)/.test(auto), '不再有无角色归属的旧日志');
+});
+
+test('v1.49 门户静默前清旧站点数据、提交前弹窗不顶替主页面、返回直接关窗', () => {
+  const pa = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  // 新开 WebView 前清理 localStorage/cookie（残留 token 会让登录页误以为已在线）
+  const sb = pa.slice(pa.indexOf('private void startBrowser(String url, String hint)'),
+      pa.indexOf('private void showVisibleChrome'));
+  assert.match(sb, /WebStorage\.getInstance\(\)\.deleteAllData\(\)/);
+  assert.match(sb, /cookieManager\(\)\.removeAllCookies\(null\)/);
+  assert.ok(sb.indexOf('deleteAllData') < sb.indexOf('webView = new WebView(this)'), '清理要在加载前完成');
+  // 静默填表上报提交，提交前的弹窗进空壳 WebView 拦掉
+  assert.match(pa, /private volatile boolean silentSubmitSeen;/);
+  assert.match(pa, /if \(s\.contains\("silent auto submit"\)\) silentSubmitSeen = true;/);
+  assert.match(pa, /if \(silent && !silentSubmitSeen\) \{[\s\S]{0,700}silent: ignore pre-submit popup/);
+  assert.match(pa, /silent: ignored popup nav /);
+  // 返回/侧滑直接关窗，不再 webView.goBack()
+  const back = pa.slice(pa.indexOf('@Override public void onBackPressed()'),
+      pa.indexOf('@Override protected void onDestroy()'));
+  assert.match(back, /\{\s*\/\/[^\n]*\n\s*finish\(\);\s*\}/);
+  assert.ok(!back.includes('goBack'), '返回不许在 WebView 历史里来回翻');
+  assert.match(pa, /getOnBackInvokedDispatcher\(\)\.registerOnBackInvokedCallback/);
+  const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
+  assert.match(gradle, /versionName '2\.13'/);
+  assert.match(gradle, /versionCode 15/);
+  const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
+  assert.match(changelog, /## v1\.49（2026-12-21）/);
+});
