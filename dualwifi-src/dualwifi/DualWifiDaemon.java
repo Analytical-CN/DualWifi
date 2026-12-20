@@ -156,6 +156,16 @@ public final class DualWifiDaemon {
   /** 上次同步给门户 APK 的静默开关值（null=还没同步过）。 */
   private static String portalSilentSynced = null;
   private static long lastPortalSilentTryAt = 0;
+  /** ZUI 自启白名单：加过一次（或确认非 ZUI）后不再重复调用 binder。 */
+  private static boolean zuiAutorunDone = false;
+  private static long lastZuiAutorunAt = 0;
+  /** 通知看护：最近一次通知内容（看护重发用）与 60 秒节流。 */
+  private static long lastNotifyWatchAt = 0;
+  private static volatile String lastNotifyTitle = "双频并联";
+  private static volatile String lastNotifyText = "正在工作";
+  private static volatile boolean fallbackPosted = false;
+  private static final java.util.concurrent.atomic.AtomicBoolean notifyWatching =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
   /** 接管模式配合的框架开关：已连接时关闭「关联网络选择」，系统不会因扫描到别的网络而换主网。
    *  只在内存里生效，重启/Wi-Fi 开关可能复位，所以接管期间定期补设；退出时恢复为默认。 */
   private static boolean assocSelectionOff = false;
@@ -390,6 +400,9 @@ public final class DualWifiDaemon {
         }
       }, "dualwifi-relay-cleanup"));
       startCommandChannel();
+      // 通知看护从 60 秒后开始算：启动瞬间门户 APK 可能还没装好（ensure_portal_app 在守护之后），
+      // 先让 notifyOnce("init") 自己走完拉起/降级，避免同一秒两次并发拉服务。
+      lastNotifyWatchAt = android.os.SystemClock.elapsedRealtime();
       handler.post(checkPortal);
       log("daemon start uid=" + android.os.Process.myUid()
           + " minRssi=" + MIN_RSSI + " scanMs=" + SCAN_MS + " notify=" + NOTIFY
@@ -2519,6 +2532,8 @@ public final class DualWifiDaemon {
         boolean preferencesChanged = readPreferences();
         syncPortalSilentConfig();
         syncTakeoverAssocSelection();
+        ensureZuiAutorunWhitelist();
+        watchStatusNotification();
         if (preferencesChanged) cycle(true);
         String previousBssid = primaryBssid;
         String previousSsid = primarySsid;
@@ -3781,6 +3796,127 @@ public final class DualWifiDaemon {
     } catch (Exception e) { log("publish failed: " + e.getClass().getSimpleName()); }
   }
 
+  /** 把门户应用加入 ZUI 自启白名单（仅 ZUI 存在 zuisecurity 服务时生效）。
+   *  ZuiAmAutoRunManager 会拦 am start-foreground-service 拉起的双频并联门户；
+   *  白名单包含该包后放行。开机后门户 APK 由 ensure_portal_app 装好（目录出现）才写，
+   *  避免给不存在的包留条目；失败 30 秒后重试，成功/非 ZUI 后本进程不再调用。 */
+  private static void ensureZuiAutorunWhitelist() {
+    if (zuiAutorunDone || !NOTIFY) return;
+    if (!new java.io.File("/data/data/dualwifi.portal").isDirectory()) return;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastZuiAutorunAt < 30000L) return;
+    lastZuiAutorunAt = now;
+    String r = ZuiAutorun.ensure();
+    if (r.startsWith("err:")) {
+      logTransition("zui.autorun", r, "[zui] autorun whitelist failed: " + r + " (retry in 30s)");
+      return;
+    }
+    zuiAutorunDone = true;
+    if (!"non-zui".equals(r)) {
+      logTransition("zui.autorun", r, "[zui] autorun whitelist → " + r);
+    }
+  }
+
+  /** 门户应用主进程还在不在：/proc/<pid>/cmdline 里以包名开头。
+   *  不看通知本身——通知在进程死后仍可能挂着旧内容，看进程才是真实状态。 */
+  private static boolean portalProcessAlive() {
+    String[] names = new File("/proc").list();
+    if (names == null) return false;
+    for (String n : names) {
+      if (n.isEmpty() || n.charAt(0) < '0' || n.charAt(0) > '9') continue;
+      java.io.FileInputStream in = null;
+      try {
+        in = new java.io.FileInputStream("/proc/" + n + "/cmdline");
+        byte[] buf = new byte[128];
+        int len = in.read(buf);
+        if (len <= 0) continue;
+        String cmd = new String(buf, 0, len, "UTF-8");
+        if (cmd.startsWith("dualwifi.portal")) return true;
+      } catch (Throwable ignore) {
+      } finally {
+        if (in != null) try { in.close(); } catch (Throwable ignore) { }
+      }
+    }
+    return false;
+  }
+
+  /** 降级通知（com.android.shell 发的可划掉通知）此刻还在不在。snooze 过的不会出现在列表里。 */
+  private static boolean shellNotificationPresent() {
+    try {
+      String out = runArgs("su", "2000", "-c", "cmd notification list");
+      for (String raw : out.split("\n")) {
+        String[] f = raw.trim().split("\\|");
+        if (f.length >= 5 && "com.android.shell".equals(f[1]) && NOTIFY_TAG.equals(f[3])) return true;
+      }
+    } catch (Throwable ignore) { }
+    return false;
+  }
+
+  /** 收起不驻留进程的降级通知（cmd notification 没有 cancel，snooze 推到很远的将来）。
+   *  前台服务通知恢复后旧壳包同 tag 的那条还挂着会变两条，必然要收。 */
+  private static void snoozeShellFallback() {
+    try {
+      String out = runArgs("su", "2000", "-c", "cmd notification list");
+      for (String raw : out.split("\n")) {
+        String[] f = raw.trim().split("\\|");
+        if (f.length >= 5 && "com.android.shell".equals(f[1]) && NOTIFY_TAG.equals(f[3])) {
+          runArgsResult("su", "2000", "-c",
+              "cmd notification snooze --for 315360000000 " + shellQuote(raw.trim()));
+          log("snoozed shell fallback notification");
+        }
+      }
+    } catch (Throwable ignore) { }
+  }
+
+  /** 常驻通知看护：每 60 秒确认门户进程还在（每 2 秒巡检调用，内部节流）。
+   *  被系统清理 / 覆盖安装杀掉后重新尝试拉起前台服务（ZUI 依赖自启白名单放行，
+   *  普通 ROM 直接成功）；拉不起至少保证降级通知没丢——用户清过通知栏也能补回当前状态。 */
+  private static void watchStatusNotification() {
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (now - lastNotifyWatchAt < 60000L) return;
+    lastNotifyWatchAt = now;
+    if (!NOTIFY) return;
+    if (portalProcessAlive()) {
+      logTransition("notify.watch", "portal", "");
+      return;
+    }
+    if (!notifyWatching.compareAndSet(false, true)) return;
+    Thread worker = new Thread(new Runnable() {
+      @Override public void run() {
+        try {
+          String title = lastNotifyTitle;
+          String text = lastNotifyText;
+          CommandResult viaApp = runArgsResult("/system/bin/am", "start-foreground-service",
+              "--user", "0", "-n", "dualwifi.portal/.StatusService",
+              "--es", "title", title, "--es", "text", text);
+          if (viaApp.exitCode == 0 && !viaApp.output.contains("Error")
+              && !viaApp.output.contains("Exception")) {
+            if (fallbackPosted) { fallbackPosted = false; snoozeShellFallback(); }
+            logTransition("notify.watch", "restarted",
+                "[notify] portal process gone → StatusService restarted");
+            return;
+          }
+          if (!shellNotificationPresent()) {
+            CommandResult fb = runArgsResult("su", "2000", "-c",
+                "cmd notification post -t " + shellQuote(title) + " " + NOTIFY_TAG + " " + shellQuote(text));
+            if (fb.exitCode == 0) fallbackPosted = true;
+            logTransition("notify.watch", "shell",
+                "[notify] portal restart blocked; fallback notification re-posted");
+          } else {
+            logTransition("notify.watch", "blocked",
+                "[notify] portal restart blocked; fallback notification still present");
+          }
+        } catch (Throwable t) {
+          log("notify watch err " + t.getClass().getSimpleName());
+        } finally {
+          notifyWatching.set(false);
+        }
+      }
+    }, "dualwifi-notify-watch");
+    worker.setDaemon(true);
+    worker.start();
+  }
+
   /** 通知栏永远只有一条模块通知，所有状态共用一个 tag。
    *  cmd notification post 的通知 id 固定，唯一键是 (pkg, id, tag)——tag 不同就是不同通知、
    *  互不覆盖。且本机 cmd notification 没有 cancel 子命令，发出去撤不回来，
@@ -3792,6 +3928,8 @@ public final class DualWifiDaemon {
    *  label 只用于日志区分来源，真正写进通知栏的 tag 一律是 NOTIFY_TAG。 */
   private static void notifyOnce(final String label, final String title, final String text) {
     if (!NOTIFY) return;
+    lastNotifyTitle = title;
+    lastNotifyText = text;
     // 通知必须异步：它要走 su 降权（root 直发会被系统丢弃），而 su 可能不返回，
     // 同步发会把主循环一起卡死。但异步不能乱序或丢最新：只保留最新一条待发，
     // 正在发的照发、发完接着发最新的，中间旧状态被覆盖——不积压、不丢最终状态。
@@ -3804,13 +3942,15 @@ public final class DualWifiDaemon {
           if (job != null) {
             try {
               // 常驻通知由模块自己的 portal APK 前台服务持有（ongoing + FGS：滑不掉、清除全部也留，
-              // 像常驻应用那样；进程被回收 START_STICKY 自动拉起）。这里只负责启动/就地更新，
-              // 不轮询补回。ZUI（联想拯救者）自启管理会拦"后台广播拉进程"，所以用 start-foreground-service。
+              // 像常驻应用那样；进程被回收 START_STICKY 自动拉起）。这里负责启动/就地更新；
+              // 进程被杀后由 watchStatusNotification 定时看护补拉（ZUI 需 ZuiAutorun 白名单放行，
+              // 直接广播会被自启管理拦，所以统一用 start-foreground-service）。
               CommandResult viaApp = runArgsResult("/system/bin/am", "start-foreground-service",
                   "--user", "0", "-n", "dualwifi.portal/.StatusService",
                   "--es", "title", job[1], "--es", "text", job[2]);
               if (viaApp.exitCode == 0 && !viaApp.output.contains("Error")
                   && !viaApp.output.contains("Exception")) {
+                if (fallbackPosted) { fallbackPosted = false; snoozeShellFallback(); }
                 log("notify " + job[0] + " via app");
                 continue;
               }
@@ -3819,8 +3959,13 @@ public final class DualWifiDaemon {
               CommandResult viaShell = runArgsResult("su", "2000", "-c",
                   "cmd notification post -t " + shellQuote(job[1]) + " "
                       + NOTIFY_TAG + " " + shellQuote(job[2]));
-              if (viaShell.exitCode == 0) { log("notify " + job[0] + " via shell fallback"); continue; }
+              if (viaShell.exitCode == 0) {
+                fallbackPosted = true;
+                log("notify " + job[0] + " via shell fallback");
+                continue;
+              }
               CommandResult viaRoot = runArgsResult("cmd", "notification", "post", "-t", job[1], NOTIFY_TAG, job[2]);
+              if (viaRoot.exitCode == 0) fallbackPosted = true;
               log("notify " + job[0] + " fallback exit=" + viaRoot.exitCode);
             } catch (Throwable t) { log("notify " + job[0] + " err " + t.getClass().getSimpleName()); }
             continue;

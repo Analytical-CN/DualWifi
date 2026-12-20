@@ -1860,9 +1860,9 @@ test('可选回退开关：默认只等所选 SSID；开启后 90 秒等不到�
   assert.match(daemon, /startsWith\("secondary-fallback"\)[\s\S]{0,200}scheduleCycle\(150\)/);
 });
 
-test('常驻通知由模块浏览器发 ongoing 通知，守护广播更新，不轮询补回', () => {
-  assert.ok(!daemon.includes('ensureNotificationPresent'), '不得再轮询补回通知（额外稳态开销）');
-  assert.ok(!/now - lastNotifyCheckAt/.test(daemon), '没有 30 秒核对通知列表的轮询');
+test('常驻通知由模块浏览器发 ongoing 通知，守护启动/更新并有 60 秒看护', () => {
+  assert.ok(daemon.includes('private static void watchStatusNotification()'), '必须有常驻通知看护（进程被杀后补拉）');
+  assert.match(daemon, /now - lastNotifyWatchAt < 60000L/, '看护按 60 秒节流，不做 30 秒轮询');
   const notify = daemon.slice(daemon.indexOf('private static void notifyOnce'),
     daemon.indexOf('private static void retireLegacyNotifications'));
   assert.match(notify, /\/system\/bin\/am", "start-foreground-service"/, '用前台服务启动/更新常驻通知（ZUI 拦后台广播拉进程）');
@@ -3215,4 +3215,65 @@ test('v1.52 等待态刷新降到 1 秒且只在等待态；隐藏立即停表',
   assert.match(wait, /link\.pending \|\| link\.portal/);
   assert.match(app, /clearTimeout\(watchTimer\); watchTimer = 0;/);
   assert.ok(!/setInterval\(/.test(app), '仍不得引入常驻 setInterval');
+});
+
+
+// ---- v1.53 常驻通知掉线修复：ZUI 自启白名单 + 60 秒看护补拉 ----
+
+test('v1.53 ZUI 自启白名单适配：反射 zuisecurity 添加/移出 dualwifi.portal，非 ZUI 跳过', () => {
+  const z = fs.readFileSync(path.join(root, 'dualwifi-src/dualwifi/ZuiAutorun.java'), 'utf8');
+  assert.ok(z.includes('private static final String SERVICE = "zuisecurity";'));
+  assert.ok(z.includes('sm.getMethod("getService", String.class).invoke(null, SERVICE)'));
+  assert.ok(z.includes('if (binder == null) return "non-zui";'));
+  assert.ok(z.includes('android.app.IZuiSecurityService$Stub'));
+  assert.ok(z.includes('getMethod("getAutorunWhiteList")'));
+  assert.ok(z.includes('getMethod("setAutorunWhiteList", List.class)'));
+  assert.ok(z.includes('public static String ensure()'));
+  assert.ok(z.includes('public static String remove()'));
+  assert.ok(z.includes('public static void main(String[] args)'));
+  assert.ok(z.includes('setHiddenApiExemptions'));
+  assert.ok(z.includes('while (next.remove(PORTAL)) { }'));
+  // 守护：门户目录出现后（装好 APK）才写，30 秒失败重试，成功后本进程不再调
+  const ensure = daemon.slice(daemon.indexOf('private static void ensureZuiAutorunWhitelist()'),
+    daemon.indexOf('private static boolean portalProcessAlive()'));
+  assert.ok(ensure.includes('new java.io.File("/data/data/dualwifi.portal").isDirectory()'));
+  assert.ok(ensure.includes('lastZuiAutorunAt < 30000L'));
+  assert.ok(ensure.includes('String r = ZuiAutorun.ensure();'));
+  assert.ok(ensure.includes('zuiAutorunDone = true;'));
+  assert.ok(ensure.includes('non-zui'));
+  assert.ok(daemon.includes('ensureZuiAutorunWhitelist();\n        watchStatusNotification();'));
+  // 还原脚本移除白名单条目
+  assert.ok(service.includes('dualwifi.ZuiAutorun remove'));
+});
+
+test('v1.53 常驻通知 60 秒看护：进程不在就补拉前台服务，拉不起补降级通知', () => {
+  assert.ok(daemon.includes('private static boolean portalProcessAlive()'));
+  assert.ok(daemon.includes('cmd.startsWith("dualwifi.portal")'));
+  assert.ok(daemon.includes('private static boolean shellNotificationPresent()'));
+  assert.ok(daemon.includes('private static void snoozeShellFallback()'));
+  const watch = daemon.slice(daemon.indexOf('private static void watchStatusNotification()'),
+    daemon.indexOf('private static final String NOTIFY_TAG'));
+  assert.ok(watch.includes('now - lastNotifyWatchAt < 60000L'));
+  assert.ok(watch.includes('if (!NOTIFY) return;'));
+  assert.ok(watch.includes('if (portalProcessAlive()) {'));
+  assert.ok(watch.includes('notifyWatching.compareAndSet(false, true)'));
+  assert.ok(watch.includes('new Thread('));
+  assert.ok(watch.includes('start-foreground-service'));
+  assert.ok(watch.includes('dualwifi.portal/.StatusService'));
+  assert.ok(watch.includes('portal process gone → StatusService restarted'));
+  assert.ok(watch.includes('if (!shellNotificationPresent())'));
+  assert.ok(watch.includes('cmd notification post -t '));
+  assert.ok(watch.includes('portal restart blocked; fallback notification re-posted'));
+  assert.ok(watch.includes('if (fallbackPosted) { fallbackPosted = false; snoozeShellFallback(); }'));
+  // 通知内容随最新状态走
+  assert.ok(daemon.includes('lastNotifyTitle = title;\n    lastNotifyText = text;'));
+  // 前台服务恢复后收起壳包降级通知，避免两条并存
+  const notify = daemon.slice(daemon.indexOf('private static void notifyOnce'),
+    daemon.indexOf('private static void retireLegacyNotifications'));
+  assert.ok(notify.includes('snoozeShellFallback()'));
+  assert.ok(notify.includes('fallbackPosted = true;'));
+  const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
+  assert.ok(changelog.includes('## v1.53（2026-12-21）'));
+  const prop = fs.readFileSync(path.join(root, 'module.prop'), 'utf8');
+  assert.ok(prop.includes('version=v1.53'));
 });

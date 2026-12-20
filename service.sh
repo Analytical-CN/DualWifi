@@ -120,6 +120,9 @@ restore() {
   # 要核对就从 dumpsys 读运行时那位。
   log "restore: multi-internet-mode → 0"
   stop_daemon
+  # 解除 ZUI 自启白名单里给模块门户加的条目（只有带 zuisecurity 的 ROM 会动作，失败忽略）。
+  [ -s "$MODDIR/files/dualwifi.dex" ] && CLASSPATH="$MODDIR/files/dualwifi.dex" \
+    /system/bin/app_process /system/bin dualwifi.ZuiAutorun remove >> /data/local/tmp/dualwifi-service.log 2>&1
   # 只有卸载/还原才清 PID 文件：模块都不要了，别在状态目录里留凭据。
   rm -f /data/adb/dualwifi/pid
   # 门户归属不动系统包（靠入口别名 + 首选 Activity 切换），这里收起模块写入的首选并停用别名。
