@@ -11,7 +11,7 @@ MODDIR=$(cd "$MODDIR" && pwd)
 [ -f "$MODDIR/config.sh" ] && . "$MODDIR/config.sh"
 DUALWIFI_ENABLE=${DUALWIFI_ENABLE:-1}
 
-log() { echo "[dualwifi][$(date '+%H:%M:%S')] $*" >> /data/local/tmp/dualwifi-service.log; }
+log() { echo "[dualwifi][$(date '+%m-%d %H:%M:%S')] $*" >> /data/local/tmp/dualwifi-service.log; }
 
 # 判"守护在不在"：以 PID 文件为准（守护启动时写），/proc 确认它还活着；
 # 没有 PID 文件（老版本守护）才退回 pgrep 兜底。
@@ -200,9 +200,16 @@ start_daemon() {
   fi
   local dex="$MODDIR/files/dualwifi.dex"
   if [ ! -s "$dex" ]; then log "dex missing/empty: $dex"; return 1; fi
+  local dlog=/data/local/tmp/dualwifi-daemon.log
+  # 启动前轮转超过 2MB 的旧日志，只留一份备份，避免无限增长。
+  if [ -f "$dlog" ]; then
+    sz=$(wc -c < "$dlog" 2>/dev/null | tr -d ' ')
+    case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+    if [ "$sz" -gt 2097152 ]; then mv -f "$dlog" "$dlog.1"; fi
+  fi
   # 推任何文件前先验非空（已在上面 -s 校验）；app_process 常驻持有 NetworkCallback
   nohup /system/bin/app_process -Djava.class.path="$dex" /system dualwifi.DualWifiDaemon \
-    >> /data/local/tmp/dualwifi-daemon.log 2>&1 &
+    >> "$dlog" 2>&1 &
   log "daemon started pid=$!"
 }
 

@@ -647,7 +647,11 @@ public final class DualWifiDaemon {
       // 句柄还在、系统已经不认它了 —— 这正是"回调没来、链路其实早就没了"的样子。
       // 必须当作丢失处理并留日志：否则状态永远停在 UP，"断了但谁都不知道"最危险。
       if (secondaryUpAt > 0
-          && android.os.SystemClock.elapsedRealtime() - secondaryUpAt < CAPS_GRACE_MS) return;
+          && android.os.SystemClock.elapsedRealtime() - secondaryUpAt < CAPS_GRACE_MS) {
+        logTransition("secondary.caps", "startup-grace",
+            "secondary caps unavailable within startup grace (ssid=" + currentSsid.get() + ")");
+        return;
+      }
       if (++capsGoneRounds < CAPS_GONE_ROUNDS) {
         log("secondary capabilities empty (round " + capsGoneRounds + ") → watch one more");
         return;
@@ -656,12 +660,21 @@ public final class DualWifiDaemon {
       return;
     }
     capsGoneRounds = 0;
+    logTransition("secondary.caps", "ok", "");
+    boolean wasSecondaryValidated = validated;
     validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    if (wasSecondaryValidated != validated) {
+      log("[wifi] secondary validated " + wasSecondaryValidated + "→" + validated
+          + " ssid=" + currentSsid.get() + "/" + bandName(currentBand.get()));
+    }
     // 还没通过验证：看网关是不是其实已经放行，是的话请系统立刻重测一次。
     // 否则要等 NetworkMonitor 的长退避周期，那段时间面板只能说"需要登录"，用户反复点登录。
     if (!validated) askSystemToRecheck(link);
     if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
-      portalNeeded.set(true);
+      if (!portalNeeded.getAndSet(true)) {
+        log("[portal] secondary marked captive: " + currentSsid.get() + "/"
+            + bandName(currentBand.get()) + " validated=" + validated);
+      }
       setStage("PORTAL", currentSsid.get() + " 的网关要求网页登录");
       writeStatus("PORTAL", currentSsid.get(), currentBand.get(), "second link needs portal login");
     } else if (portalNeeded.get() && !validated) {
@@ -669,7 +682,10 @@ public final class DualWifiDaemon {
       setStage("PORTAL", currentSsid.get() + " 的网关要求网页登录");
       writeStatus("PORTAL", currentSsid.get(), currentBand.get(), "second link needs portal login");
     } else {
-      portalNeeded.set(false);
+      if (portalNeeded.getAndSet(false)) {
+        log("[portal] secondary portal flag cleared: " + currentSsid.get()
+            + " validated=" + validated);
+      }
       writeStatus(validated ? "UP" : "CHECKING", currentSsid.get(), currentBand.get(), "");
       setStage(validated ? "ONLINE" : "CONNECTED",
           validated ? "" : currentSsid.get() + " 已连上，系统还没验证通过");
@@ -678,6 +694,9 @@ public final class DualWifiDaemon {
       // autoOpenPortal 自带三道闸（每条链路一次/60 秒窗口/非模块接管不动），不会反复弹窗。
       if (!validated && secondaryUpAt > 0
           && android.os.SystemClock.elapsedRealtime() - secondaryUpAt > PORTAL_GUESS_MS) {
+        logTransition("secondary.portalGuess", currentSsid.get() + "|" + secondaryUpAt,
+            "secondary up " + ((android.os.SystemClock.elapsedRealtime() - secondaryUpAt) / 1000)
+                + "s without validation → try auto portal");
         autoOpenPortal("secondary", link);
       }
     }
@@ -690,6 +709,9 @@ public final class DualWifiDaemon {
     long guardNow = android.os.SystemClock.elapsedRealtime();
     // 刚断链时系统还在拆旧接口，此刻发单最容易被普通工厂接走、顺手把主网也换了。
     if (lastLostAt > 0 && guardNow - lastLostAt < LOST_GRACE_MS) {
+      logTransition("ensure.grace", "wait|" + lastLostAt,
+          "link lost grace: waiting for system to finish old teardown ("
+              + ((guardNow - lastLostAt) / 1000) + "s/" + (LOST_GRACE_MS / 1000) + "s)");
       writeStatus("RECONNECTING", "", 0, "链路刚断开，等系统收尾后再重连");
       scheduleCycle(LOST_GRACE_MS);
       return;
@@ -697,6 +719,8 @@ public final class DualWifiDaemon {
     // 上一次发单把主网带走了：这段时间一条单都不发，宁可不建副链。
     if (protectUntil > guardNow) {
       long minutes = (protectUntil - guardNow) / 60000L + 1;
+      logTransition("ensure.protected", String.valueOf(protectUntil),
+          "primary protect window active (~" + minutes + " min left): no new request");
       writeStatus("PROTECTED", "", 0, "为保护主网络，已暂停建链约 " + minutes + " 分钟");
       scheduleCycle(30000);
       return;
@@ -737,6 +761,8 @@ public final class DualWifiDaemon {
     // 刚触发过扫描：等结果回填缓存再判。等够后要自己把 cycle 排回来——
     // 只 return 不重排会被拖到常规定时器下一拍。
     if (lastScanAt > 0 && now - lastScanAt < SCAN_REFRESH_WAIT_MS) {
+      logTransition("ensure.scanWait", String.valueOf(lastScanAt),
+          "waiting for scan cache refill (" + (SCAN_REFRESH_WAIT_MS - (now - lastScanAt)) + "ms)");
       scheduleCycle(SCAN_REFRESH_WAIT_MS - (now - lastScanAt) + 100);
       return;
     }
@@ -773,6 +799,7 @@ public final class DualWifiDaemon {
     setStage("SEARCHING", "在 " + bandName(wantBand) + " 里找 "
         + (secondPref.ssid.isEmpty() ? "已保存网络" : secondPref.ssid) + " 的接入点");
     Candidate picked = pick(saved, scan, wantBand, pinnedBssid);
+    String pickVia = "scan-cache";
     // 刚在定向扫描结果里出现过的接入点比缓存旧候选可靠（缓存可能是几十秒前的采样）。
     // 当前 pick 到的不在 feedSeen 里时，改用最近扫到的那台做 pin。
     if (picked == null || !feedRecent(picked.bssid)) {
@@ -781,6 +808,7 @@ public final class DualWifiDaemon {
         log("prefer freshly scanned " + fresh.bssid + " (" + fresh.rssi + ") over "
             + (picked == null ? "null" : picked.bssid));
         picked = fresh;
+        pickVia = "fresh-feed";
       }
     }
     if (picked == null) {
@@ -790,6 +818,7 @@ public final class DualWifiDaemon {
       Candidate fromPool = pickFromPool(saved, wantBand, pinnedBssid, false);
       if (fromPool != null) {
         picked = fromPool;
+        pickVia = "pool";
         log("pick from pool (scan cache has no band " + wantBand + " result) bssid="
             + picked.bssid + " rssi=" + picked.rssi);
       }
@@ -799,12 +828,15 @@ public final class DualWifiDaemon {
       // 快试期间系统那轮扫描会把旧结果覆盖掉。重发这张单本身就会触发新一轮扫描，
       // 所以用回上一张单的目标，不等缓存再"长出"它来。
       picked = lastTried;
+      pickVia = "quick-last";
       log("quick retry use last candidate " + picked.bssid + " band " + wantBand);
     }
     final Candidate best = picked;
     if (best == null) {
       if (pickBlockedByCooldown) {
         // 这一轮没得连（唯一候选刚失败），等冷却快过去再试，不必频繁读缓存。
+        logTransition("ensure.nocand", "cooldown|" + wantBand,
+            "no candidate for " + bandName(wantBand) + ": only APs in cooldown, wait 15s");
         setStage("SEARCHING", bandName(wantBand) + " 的候选刚失败过，正在等它冷却");
         writeStatus("BACKOFF", "", 0, "接入点刚失败，冷却后再试");
         scheduleCycle(15000);
@@ -823,6 +855,10 @@ public final class DualWifiDaemon {
           scheduleCycle(200);
           return;
         }
+        logTransition("ensure.fallbackWait", secondPref.ssid + "|" + targetMissingSince,
+            "selected " + secondPref.ssid + " missing "
+                + ((now - targetMissingSince) / 1000) + "s/"
+                + (FALLBACK_AFTER_MS / 1000) + "s before temporary fallback");
       }
       // 本轮扫描里没有候选。分两种情况：池子里最近出现过（采样漏了，再扫还能等到），
       // 或压根没出现过（这个频段现在真的没这个网络）。
@@ -845,6 +881,10 @@ public final class DualWifiDaemon {
       String pinnedNote = rep.wantRssi != -127 && rep.wantRssi < MIN_RSSI - 10
           ? "所选接入点信号 " + rep.wantRssi + "dBm 低于下限（" + (MIN_RSSI - 10) + "），靠近路由器再试"
           : "所选接入点这一轮没能发单，稍后自动重试";
+      logTransition("ensure.nocand", note + "|auto=" + autoMode + "|seen=" + seenRecently
+              + "|band=" + wantBand,
+          "no candidate for " + bandName(wantBand) + " (auto=" + autoMode
+              + ", seenRecently=" + seenRecently + ", failStreak=" + failStreak + "): " + note);
       // 扫描节流：双接口同时在线时全信道扫描抢不到射频、必被驱动掐断，扫得越勤
       // 越容易让主网连接跟着抖。只扫目标频段，绝不用全信道 start-scan：后者会扫出主网
       // 所在频段上更强的已保存网络，系统普通选网会借机把主网换走。
@@ -874,6 +914,12 @@ public final class DualWifiDaemon {
     // 有候选了：连续的"没候选"计时归零，下次缺链要重新从零算起。
     noCandidateSince = 0;
     targetMissingSince = 0;
+    logTransition("ensure.nocand", "ok", "");
+    logTransition("ensure.target", best.ssid + "|" + best.bssid + "|" + best.band + "|" + best.rssi,
+        "candidate chosen via " + pickVia + ": " + best.ssid + "/" + bandName(best.band)
+            + " bssid=" + best.bssid + " rssi=" + best.rssi
+            + " age=" + (best.ageMs >= 0 ? (best.ageMs / 1000) + "s" : "?")
+            + " quickTries=" + quickTries + " failStreak=" + failStreak);
     // 连续失败时，这一轮扫到的接入点多半只是采样残留。系统发单只认当前扫描缓存
     // （池子里记着的发不出去），所以先重扫一次，让缓存吐出同频段的其它接入点再挑。
     if (failStreak >= 2 && now - lastScanAt > 10000) {
@@ -888,6 +934,9 @@ public final class DualWifiDaemon {
     // 有候选了，但上一轮刚失败：按退避等一会，避免弱信号下反复发单超时。
     // 放在选网之后，退避期不会耽误扫描，亮屏后也能第一时间看到新候选。
     if (failStreak > 0 && now - lastFailAt < backoffMs()) {
+      logTransition("ensure.backoff", failStreak + "|" + lastFailAt,
+          "backoff after " + failStreak + " failures: "
+              + (backoffMs() - (now - lastFailAt)) + "ms left (target=" + best.bssid + ")");
       writeStatus("BACKOFF", "", 0, "第 " + failStreak + " 次未建成，稍后自动重试");
       // 退避到点就回来，别干等 20 秒的常规 tick。
       scheduleCycle(Math.max(500L, backoffMs() - (now - lastFailAt)));
@@ -936,6 +985,9 @@ public final class DualWifiDaemon {
     handler.postDelayed(new Runnable() {
       @Override public void run() {
         if (secondary.get() == null && !requesting.get()) request(best, TARGET_MODE);
+        else log("request skipped after settle: "
+            + (secondary.get() != null ? "secondary already present" : "request already in flight")
+            + " target=" + best.bssid);
       }
     }, STA_READY_MS);
   }
@@ -1270,7 +1322,10 @@ public final class DualWifiDaemon {
           heldCb.set(null);
           requesting.set(false);
           targetBssid = "";
-          if (secondary.get() != null) return;   // 副链已在，别把这次当成失败
+          if (secondary.get() != null) {
+            log("onUnavailable ignored: secondary already established target=" + c.bssid);
+            return;
+          }   // 副链已在，别把这次当成失败
           quickTries = 0;
           markBssidFailed(c.bssid);
           failStreak++;
@@ -1379,9 +1434,16 @@ public final class DualWifiDaemon {
                   + " (same ssid/band, system picked another AP)");
             }
           }
+          boolean prevValidated = validated;
+          boolean prevPortalNeeded = portalNeeded.get();
           validated = nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
           boolean needLogin = nc != null
               && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+          if (prevValidated != validated || prevPortalNeeded != needLogin) {
+            log("[wifi] secondary caps changed: " + c.ssid + "/" + bandName(currentBand.get())
+                + " validated " + prevValidated + "→" + validated
+                + " portal " + prevPortalNeeded + "→" + needLogin);
+          }
           if (needLogin) {
             setStage("PORTAL", c.ssid + " 的网关要求网页登录");
             if (portalNeeded.compareAndSet(false, true)) {
@@ -1397,7 +1459,9 @@ public final class DualWifiDaemon {
             writeStatus("PORTAL", currentSsid.get(), currentBand.get(), "second link needs portal login");
           } else {
             // 登录完成后 capability 会回落；清掉标志，下次过期才能再提醒。
-            portalNeeded.set(false);
+            if (portalNeeded.getAndSet(false)) {
+              log("[portal] secondary portal cleared: " + c.ssid + " validated=" + validated);
+            }
             writeStatus(validated ? "UP" : "CHECKING", currentSsid.get(), currentBand.get(), "");
             setStage(validated ? "ONLINE" : "CONNECTED",
                 validated ? "" : c.ssid + " 已连上，系统还没验证通过");
@@ -1642,6 +1706,12 @@ public final class DualWifiDaemon {
 
   private static void releaseCurrent() {
     ConnectivityManager.NetworkCallback cb = heldCb.getAndSet(null);
+    if (cb != null || secondary.get() != null || requesting.get()) {
+      log("[wifi] release current link: ssid="
+          + (currentSsid.get().isEmpty() ? "-" : currentSsid.get() + "/" + bandName(currentBand.get()))
+          + " bssid=" + (secondaryBssid.isEmpty() ? "-" : secondaryBssid)
+          + " callback=" + (cb != null) + " pending=" + requesting.get());
+    }
     if (cb != null) {
       try { cm.unregisterNetworkCallback(cb); } catch (Throwable ignore) {}
     }
@@ -2135,7 +2205,12 @@ public final class DualWifiDaemon {
     String value = "1".equals(readConf("DUALWIFI_SILENT_PORTAL", "1")) ? "1" : "0";
     if (value.equals(portalSilentSynced)) return;
     java.io.File dir = new java.io.File("/data/data/dualwifi.portal/files");
-    if (!dir.isDirectory()) return;   // 门户 APK 还没装好，装好后的下一轮再同步
+    if (!dir.isDirectory()) {
+      logTransition("portal.silent.dir", "pending",
+          "[portal] silent config sync pending: portal app files dir not present yet");
+      return;   // 门户 APK 还没装好，装好后的下一轮再同步
+    }
+    logTransition("portal.silent.dir", "ok", "");
     long now = android.os.SystemClock.elapsedRealtime();
     if (now - lastPortalSilentTryAt < 30000L) return;
     lastPortalSilentTryAt = now;
@@ -2178,9 +2253,11 @@ public final class DualWifiDaemon {
     long now = android.os.SystemClock.elapsedRealtime();
     if (want) {
       if (assocSelectionOff && now - assocSelectionAppliedAt < 300000L) return;
+      boolean periodic = assocSelectionOff;
       assocSelectionAppliedAt = now;
       runCmd("cmd wifi set-network-selection-config enabled enabled -a 2");
       if (!assocSelectionOff) log("takeover: associated network selection disabled (-a 2)");
+      else if (periodic) log("takeover: re-applied associated network selection off (periodic 5min)");
       assocSelectionOff = true;
     } else if (assocSelectionOff) {
       assocSelectionOff = false;
@@ -2233,13 +2310,19 @@ public final class DualWifiDaemon {
         + " → switch back to " + primaryLockSsid + "/" + primaryLockBand);
     if (!reconnectSavedPrimary(primaryLockSsid)) {
       log("primary lock: failed to switch back to " + primaryLockSsid);
+    } else {
+      log("[wifi] primary lock: switch-back requested → " + primaryLockSsid
+          + "/" + bandName(primaryLockBand));
     }
   }
 
   private static boolean reconnectSavedPrimary(String ssid) {
     try {
       List<WifiConfiguration> profiles = wifi.getConfiguredNetworks();
-      if (profiles == null) return false;
+      if (profiles == null) {
+        log("primary lock: configured networks unavailable");
+        return false;
+      }
       WifiConfiguration target = null;
       for (WifiConfiguration c : profiles) {
         if (c == null || c.networkId < 0) continue;
@@ -2247,10 +2330,15 @@ public final class DualWifiDaemon {
         target = c;
         break;
       }
-      if (target == null) return false;
+      if (target == null) {
+        log("primary lock: saved profile not found for " + ssid);
+        return false;
+      }
       Object ok = WifiManager.class.getMethod("enableNetwork", int.class, boolean.class)
           .invoke(wifi, target.networkId, Boolean.TRUE);
-      return Boolean.TRUE.equals(ok);
+      boolean enabled = Boolean.TRUE.equals(ok);
+      if (!enabled) log("primary lock: enableNetwork returned false for " + ssid);
+      return enabled;
     } catch (Throwable t) {
       log("primary lock: enableNetwork failed " + t.getClass().getSimpleName());
       return false;
@@ -2280,12 +2368,20 @@ public final class DualWifiDaemon {
     }
     // isPrimary 标记优先于 getCurrentNetwork()：后者在双 STA 下也可能返回副链。
     Network resolved = markedCount == 1 ? marked : preferredNetwork;
-    if (resolved == null) return;
+    if (resolved == null) {
+      logTransition("primary.read", "missing-resolve",
+          "primary read: no primary Wi-Fi network resolved");
+      return;
+    }
 
     // 先从 resolved 的 TransportInfo 取身份；脱敏时退回 getConnectionInfo，但必须 isPrimary。
     WifiInfo info = null;
     NetworkCapabilities caps = cm.getNetworkCapabilities(resolved);
-    if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return;
+    if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+      logTransition("primary.read", "missing-caps",
+          "primary read: primary network capabilities unavailable (not Wi-Fi)");
+      return;
+    }
     if (caps.getTransportInfo() instanceof WifiInfo) {
       WifiInfo actual = (WifiInfo) caps.getTransportInfo();
       if (!"<unknown ssid>".equals(actual.getSSID())) info = actual;
@@ -2294,10 +2390,22 @@ public final class DualWifiDaemon {
       WifiInfo raw = wifi == null ? null : wifi.getConnectionInfo();
       if (raw != null && !Boolean.FALSE.equals(tryInvoke(raw, "isPrimary"))) info = raw;
     }
-    if (info == null || info.getNetworkId() < 0) return;
+    if (info == null || info.getNetworkId() < 0) {
+      logTransition("primary.read", "missing-info",
+          "primary read: no usable primary WifiInfo (networkId="
+              + (info == null ? "null" : String.valueOf(info.getNetworkId())) + ")");
+      return;
+    }
 
     String ssid = displaySsid(info.getSSID());
-    if (ssid.isEmpty() || "<unknown ssid>".equals(ssid)) return;
+    if (ssid.isEmpty() || "<unknown ssid>".equals(ssid)) {
+      logTransition("primary.read", "missing-ssid",
+          "primary read: primary SSID unavailable (masked/unknown)");
+      return;
+    }
+    String wasSsid = primarySsid;
+    String wasBssid = primaryBssid;
+    int wasBand = primaryBand;
     primarySsid = ssid;
     primaryBssid = actualBssid(info);
     primaryBand = frequencyBand(info.getFrequency());
@@ -2307,6 +2415,24 @@ public final class DualWifiDaemon {
     primaryNetwork = resolved;
     primaryPortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
     primaryValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    if (!wasSsid.equals(primarySsid) || !wasBssid.equalsIgnoreCase(primaryBssid)
+        || wasBand != primaryBand) {
+      log("[wifi] primary link changed: "
+          + (wasSsid.isEmpty() ? "-" : wasSsid + "/" + bandName(wasBand))
+          + " bssid=" + (wasBssid.isEmpty() ? "-" : wasBssid) + " → "
+          + primarySsid + "/" + bandName(primaryBand)
+          + " bssid=" + (primaryBssid.isEmpty() ? "-" : primaryBssid));
+    }
+    if (wasPortal != primaryPortal || wasValidated != primaryValidated) {
+      log("[wifi] primary caps changed: " + primarySsid + "/" + bandName(primaryBand)
+          + " validated " + wasValidated + "→" + primaryValidated
+          + " portal " + wasPortal + "→" + primaryPortal);
+    }
+    logTransition("primary.read", "ok|" + primarySsid + "|" + primaryBssid + "|" + primaryBand,
+        "primary read ok: " + primarySsid + "/" + bandName(primaryBand)
+            + " bssid=" + (primaryBssid.isEmpty() ? "-" : primaryBssid)
+            + " validated=" + primaryValidated + " portal=" + primaryPortal
+            + " owner=" + portalOwner + " policy=" + primaryPolicy);
     // 主网也会卡在旧的 CAPTIVE_PORTAL 上：登录成功但系统未重验，面板一直显示"门户认证中"。
     // 主网未验证时同样请系统重测（只在探针判"已放行"时发，不替系统下结论）。
     if (!primaryValidated) askSystemToRecheck(resolved);
@@ -2324,6 +2450,9 @@ public final class DualWifiDaemon {
     if (enteredPortal || lostValidated) {
       if (lostValidated && !enteredPortal) {
         log("primary valid lost " + primarySsid + "/" + primaryBand + " → auto portal");
+      } else if (enteredPortal) {
+        log("[portal] primary captive portal detected " + primarySsid + "/"
+            + bandName(primaryBand) + " → auto portal");
       }
       primaryPortalEpoch++;
       autoOpenPortal("primary", resolved);
@@ -2424,9 +2553,14 @@ public final class DualWifiDaemon {
               } else {
                 portalResult = "browser".equals(mode) ? openPortalBrowser(network, false) : openPortal(network);
               }
-            } catch (Exception e) { portalResult = "未能处理门户登录请求，请重试"; }
+            } catch (Exception e) {
+              log("[portal] marker processing failed role=" + role + " mode=" + mode
+                  + ": " + e.getClass().getSimpleName());
+              portalResult = "未能处理门户登录请求，请重试";
+            }
             finally { claimed.delete(); }
             portalTs = System.currentTimeMillis();
+            log("[portal] manual request role=" + role + " mode=" + mode + " → " + portalResult);
             writeStatus(lastState, lastSsid, lastBand, lastNote);
           }
         }
@@ -2495,12 +2629,16 @@ public final class DualWifiDaemon {
       String owner = "module".equals(s) ? "module" : "system";
       if (!owner.equals(portalOwner)) log("portal owner → " + owner);
       portalOwner = owner;
+      logTransition("portal.owner.read", "ok", "");
     } catch (Exception e) {
       // 读坏了把缓存清掉，下一轮重试；不能把"读失败"缓存成"没变"。
       portalOwnerSeen = false;
       portalOwnerLen = -1L;
       portalOwnerMtime = -1L;
       portalOwner = "system";
+      logTransition("portal.owner.read", "error:" + e.getClass().getSimpleName(),
+          "[portal] portal owner file read failed: " + e.getClass().getSimpleName()
+              + " → fallback system");
     }
   }
 
@@ -2541,7 +2679,13 @@ public final class DualWifiDaemon {
    *  每条链路只自动开一次：用户把窗口关掉，就说明他想自己处理，再弹就是骚扰。
    *  息屏时不抢前台——登录本来就要人操作，等亮屏后那次回调再说。 */
   private static void autoOpenPortal(final String role, final Network network) {
-    if (!"module".equals(portalOwner) || network == null) return;
+    if (!"module".equals(portalOwner) || network == null) {
+      logTransition("auto.portal.owner", portalOwner + "|" + (network == null),
+          "[portal] auto portal skipped (" + role + "): owner=" + portalOwner
+              + " network=" + (network == null ? "null" : "ok"));
+      return;
+    }
+    logTransition("auto.portal.owner", "", "");
     // 延迟/排队重试的这次触发可能已经过时：链路恢复验证或已断开时不要再开窗（否则静默
     // 脚本会白跑一趟、还占一条 60 秒窗口）。判定只信系统能力，不猜页面。
     NetworkCapabilities ncNow = cm.getNetworkCapabilities(network);
@@ -2550,8 +2694,10 @@ public final class DualWifiDaemon {
       log("auto portal skip (" + role + "): link validated or gone");
       return;
     }
+    // 息屏不抢前台，但也不能把这次过期信号扔掉：稍后再试，否则亮屏后再无跳变就永不自动开。
     if (power != null && !power.isInteractive()) {
-      // 息屏不抢前台，但也不能把这次过期信号扔掉：稍后再试，否则亮屏后再无跳变就永不自动开。
+      logTransition("auto.portal.screen", role + "|" + lastAutoPortalAt,
+          "auto portal deferred: screen off");
       handler.postDelayed(new Runnable() {
         @Override public void run() { autoOpenPortal(role, network); }
       }, 30000L);
@@ -2566,6 +2712,9 @@ public final class DualWifiDaemon {
     // 又没有新跳变），排到窗口结束后再尝试。
     long since = now - lastAutoPortalAt;
     if (since < 60_000L) {
+      logTransition("auto.portal.throttle", role + "|" + lastAutoPortalAt,
+          "[portal] auto portal " + role + " deferred: 60s window, retry in "
+              + ((60_000L - since + 999L) / 1000L) + "s");
       handler.postDelayed(new Runnable() {
         @Override public void run() { autoOpenPortal(role, network); }
       }, 60_000L - since);
@@ -2573,6 +2722,10 @@ public final class DualWifiDaemon {
     }
     autoPortalDoneFor = key;
     lastAutoPortalAt = now;
+    log("[portal] auto portal " + role + " scheduled: silent="
+        + "1".equals(readConf("DUALWIFI_SILENT_PORTAL", "1"))
+        + " handle=" + network.getNetworkHandle()
+        + " ssid=" + ("primary".equals(role) ? primarySsid : currentSsid.get()));
     handler.postDelayed(new Runnable() {
       @Override public void run() {
         try {
@@ -2596,13 +2749,16 @@ public final class DualWifiDaemon {
                   if (ns == null) ns = network;
                   NetworkCapabilities nc = cm.getNetworkCapabilities(ns);
                   if (nc != null && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    log("silent portal validated (" + role + ")");
+                    log("[portal] silent portal validated (" + role + ") ssid=" + currentSsid.get());
                     return;
                   }
                   if (nc == null) {
-                    log("silent portal target gone (" + role + ")");
+                    log("[portal] silent portal target gone (" + role + ") handle=" + targetHandle);
                     return;
                   }
+                  log("[portal] silent check (" + role + ") after 15s: validated=false portal="
+                      + nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                      + " handle=" + targetHandle);
                   log("silent portal not validated in 15s (" + role + ") → open visible window");
                   String r = openPortalBrowser(ns, false);
                   portalResult = r;
@@ -2639,7 +2795,12 @@ public final class DualWifiDaemon {
     new Thread(new Runnable() {
       @Override public void run() {
         try {
-          if (!probeSaysOpen(link)) return;
+          if (!probeSaysOpen(link)) {
+            logTransition("recheck." + link.getNetworkHandle(), "closed",
+                "re-evaluate skipped: gateway probe still intercepted " + link);
+            return;
+          }
+          logTransition("recheck." + link.getNetworkHandle(), "open", "");
           Method m = ConnectivityManager.class.getMethod(
               "reportNetworkConnectivity", Network.class, boolean.class);
           m.invoke(cm, link, Boolean.TRUE);
@@ -2755,9 +2916,14 @@ public final class DualWifiDaemon {
     // 不用 CAPTIVE_PORTAL 能力位当开门条件：那只是验证结果的瞬时快照，用户点进来时
     // 经常已经变空，按它拦人就是"点了没反应"，而网关其实还在拦。
     // 判据只留"这条网络还在"，门户到底有没有交给浏览器里的探测回答。
-    if (network == null) return "该链路已断开，请刷新后重试";
+    if (network == null) {
+      log("[portal] browser skipped: network is null (silent=" + silent + ")");
+      return "该链路已断开，请刷新后重试";
+    }
     NetworkCapabilities nc = cm.getNetworkCapabilities(network);
     if (nc == null || !nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+      log("[portal] browser skipped: link capabilities gone/not wifi handle="
+          + network.getNetworkHandle());
       return "该链路已断开，请刷新后重试";
     }
     // 系统已验证通过：这条路能上网，没有可登录的东西。不判这条窗口也会开，
@@ -2787,14 +2953,20 @@ public final class DualWifiDaemon {
     if (silent) { am.add("--ez"); am.add("silent"); am.add("true"); }
     String[] amArgs = am.toArray(new String[0]);
     String okText = silent ? "已尝试静默登录门户" : "已请求打开内置门户浏览器";
+    log("[portal] browser launch silent=" + silent + " handle=" + network.getNetworkHandle());
     String result = runArgs(amArgs);
-    if (launched(result)) return okText;
+    if (launched(result)) {
+      log("[portal] browser launched silent=" + silent + " handle=" + network.getNetworkHandle());
+      return okText;
+    }
     // 打不开最常见的原因不是没装，而是升级后旧包占着包名 / 开机时装包失败。
     // 补一次覆盖安装再重试，别让用户对着安装提示无从下手。
     log("portal activity launch failed: " + result.trim());
     if (installPortalApk() && launched(result = runArgs(amArgs))) {
+      log("[portal] browser launched after apk reinstall silent=" + silent);
       return silent ? "已尝试静默登录门户" : "已更新门户浏览器并打开";
     }
+    log("[portal] browser launch failed permanently silent=" + silent);
     return "未能打开门户浏览器，请重启模块后再试，或改用系统登录";
   }
 
@@ -2825,13 +2997,16 @@ public final class DualWifiDaemon {
     if (network == null || !needsPortal(network)) {
       // 系统登录页只认"系统自己也认为需要登录"，能力位一没就调不起来。
       // 这不该说成"已不需要登录"——绝大多数时候是系统还没验到，换成内置浏览器才对。
+      log("[portal] system portal skipped: link does not flag captive portal");
       return "系统此时没有把这条链路标为待登录，请改用网页登录（内置浏览器）";
     }
     try {
       Method m = ConnectivityManager.class.getMethod("startCaptivePortalApp", Network.class);
       m.invoke(cm, network);
+      log("[portal] system portal app started handle=" + network.getNetworkHandle());
       return "已请求打开系统登录页";
     } catch (ReflectiveOperationException | SecurityException e) {
+      log("[portal] system portal open failed: " + e.getClass().getSimpleName());
       return "系统未能打开登录页，请在 Android Wi-Fi 设置中尝试";
     }
   }
@@ -3877,8 +4052,24 @@ public final class DualWifiDaemon {
 
   private static String bandName(int band) { return band == BAND_2G ? "2.4G" : band == BAND_5G ? "5G" : "?"; }
 
+  /** 状态跳变去重表：自愈/门户巡检每 2 秒一轮，分支日志若每轮都打会淹没真正的事件；
+   *  同一个 key 只在状态值变化时记一行（恢复也记），稳态零输出。 */
+  private static final java.util.Map<String, String> logTransitions =
+      new java.util.concurrent.ConcurrentHashMap<String, String>();
+
+  /** 记录一次状态变化：state 与上次相同则不输出；message 传空串表示只更新状态、不写日志。 */
+  private static void logTransition(String key, String state, String message) {
+    String value = state == null ? "" : state;
+    String prev = logTransitions.put(key, value);
+    if (prev == null ? !value.isEmpty() : !prev.equals(value)) {
+      if (message != null && !message.isEmpty()) log(message);
+    }
+  }
+
   private static void log(String s) {
-    String ts = new java.text.SimpleDateFormat("HH:mm:ss").format(new java.util.Date());
+    // 带月日的时间戳：跨天排查时只有 HH:mm:ss 分不清是哪一天；格式与门户文件日志对齐。
+    String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+        .format(new java.util.Date());
     System.out.println("[" + TAG + "][" + ts + "] " + s);
     // stdout 重定向到文件时是块缓冲：不 flush 日志会迟迟不落盘，排查时误判成"守护卡住了"。
     // 日志必须行行可见。
