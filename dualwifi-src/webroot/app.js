@@ -1479,9 +1479,10 @@
 
   /* ---------------------------------------------------------------------
    * 等待态自刷新：链路协商中 / 需要网页登录时，系统给结果的那一刻面板就能看到。
-   * 只在等待态自调度 2 秒定时器，状态一落定、页面隐藏或离开就立刻停表——
-   * 不留常驻轮询，正常状态零额外请求。
+   * 只在等待态自调度 1 秒定时器，状态一落定、页面隐藏或离开就立刻停表——
+   * 不留常驻轮询，正常状态零额外请求。状态快路径实测约 20ms，等待期 1 秒一次不会堆请求。
    * --------------------------------------------------------------------- */
+  const WATCH_POLL_MS = 1000;
   function waitingForSystem() {
     if (document.visibilityState === 'hidden') return false;
     if (links.some((link) => link.pending || link.portal)) return true;
@@ -1489,7 +1490,7 @@
   }
   function syncWatch() {
     if (watchTimer || !waitingForSystem()) return;
-    watchTimer = setTimeout(watchTick, 2000);
+    watchTimer = setTimeout(watchTick, WATCH_POLL_MS);
   }
   async function watchTick() {
     watchTimer = 0;

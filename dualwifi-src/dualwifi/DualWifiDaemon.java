@@ -3662,6 +3662,11 @@ public final class DualWifiDaemon {
       if (!dir.exists()) dir.mkdirs();
       Files.write(new File(dir, "hb").toPath(),
           String.valueOf(System.currentTimeMillis() / 1000).getBytes(StandardCharsets.UTF_8));
+      // 面板 shell 判心跳新鲜度时读 /proc/uptime 与这里比对（内建 read，不 fork date）；
+      // 额外写一份开机经过秒数，旧读者继续读 hb（epoch 秒）。
+      Files.write(new File(dir, "hb_up").toPath(),
+          String.valueOf(android.os.SystemClock.elapsedRealtime() / 1000L)
+              .getBytes(StandardCharsets.UTF_8));
     } catch (Throwable ignore) {}
   }
 
@@ -3946,6 +3951,16 @@ public final class DualWifiDaemon {
         final Handler h = handler;
         if (h != null) h.post(new Runnable() {
           @Override public void run() { readPreferences(); syncRelay(); syncTunnel(); }
+        });
+      } else if ("connect".equals(argv.get(0)) || "apply".equals(argv.get(0))) {
+        // 用户点选网络：WebUiCli 已写好 preferences.json，立刻触发周期，不等 2 秒巡检。
+        // 目标变了必须先 readPreferences 再 cycle(true) 释放旧链路（cycle() 内再读已是旧值，changed=false）。
+        final Handler h = handler;
+        if (h != null) h.post(new Runnable() {
+          @Override public void run() {
+            if (readPreferences()) cycle(true);
+            else scheduleCycle(80);
+          }
         });
       } else if (argv.get(0).startsWith("secondary-fallback")
           || argv.get(0).startsWith("primary-policy")) {

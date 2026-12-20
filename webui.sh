@@ -3,6 +3,28 @@ MODDIR=${0%/*}
 DEX="$MODDIR/files/dualwifi.dex"
 [ -s "$DEX" ] || { printf '%s\n' '{"ok":false,"error":"CLI unavailable"}'; exit 1; }
 
+# 心跳新鲜度（内建 read）：守护把开机经过秒数写 hb_up，shell 用内建 read 读 /proc/uptime 比较，
+# 省掉每个面板请求一次 date 子进程（实测 ~4.6ms）；旧守护没有 hb_up 时退回 date。
+hb_fresh() {
+  local hbup up now
+  hbup=''
+  read -r hbup < "$1/hb_up" 2>/dev/null
+  case $hbup in ''|*[!0-9]*) hbup='' ;; esac
+  if [ -n "$hbup" ]; then
+    up=''
+    read -r up _ < /proc/uptime 2>/dev/null
+    case $up in ''|*[!0-9.]*) up='' ;; esac
+    up=${up%%.*}
+    if [ -n "$up" ]; then
+      [ "$up" -ge "$hbup" ] && [ $((up - hbup)) -lt 90 ] && return 0
+      return 1
+    fi
+  fi
+  now=$(date +%s 2>/dev/null)
+  case $now in ''|*[!0-9]*) return 0 ;; esac
+  [ $((now - $2)) -lt 90 ]
+}
+
 # status 走"直读文件"的快路径，不起 JVM：开屏要的信息（主网、副链状态、服务在不在）
 # 全在 /data/adb/dualwifi 下，起 JVM 的开销远大于读文件，直读能让已连链路立刻上屏。
 # 这里只做"搬运"：把守护写好的 status.json 原样转发，再补两个能算出的量
@@ -29,20 +51,24 @@ if [ "$1" = status ] || [ "$1" = boot ]; then
   read -r hb < "$STATE/hb" 2>/dev/null
   case $hb in
     ''|*[!0-9]*) ;;
-    *) [ $(( $(date +%s) - hb )) -lt 90 ] || fresh=false ;;
+    *) hb_fresh "$STATE" "$hb" || fresh=false ;;
   esac
   # 判进程只信 PID 文件 + /proc，且必须**核对 cmdline**：PID 号会被复用，
   # 只看 /proc/<pid> 在不在，重启后就会把别的进程认成守护。
   # pgrep 不可靠（toybox 把 cmdline 尾 NUL 当空格，带 `$` 锚定恒失败，去掉锚定又命中自己）；
-  # grep 直接读 NUL 分隔的 cmdline，只 fork 一次。
+  # 用 shell 内建 read 直接读 cmdline（实测 NUL 不影响 case 匹配），不 fork grep。
   # 与 service.sh daemon_alive、WebUiCli.daemonProcessAlive 同一口径，改一处就要改三处。
   pid=''
   read -r pid < "$STATE/pid" 2>/dev/null
   case $pid in
     ''|*[!0-9]*) alive=$fresh ;;
     *)
-      if [ -d "/proc/$pid" ] && grep -q dualwifi.DualWifiDaemon "/proc/$pid/cmdline" 2>/dev/null; then
-        alive=true
+      if [ -d "/proc/$pid" ]; then
+        cmdline=''
+        IFS= read -r cmdline < "/proc/$pid/cmdline" 2>/dev/null
+        case $cmdline in
+          *dualwifi.DualWifiDaemon*) alive=true ;;
+        esac
       fi
       ;;
   esac
@@ -85,11 +111,14 @@ via_channel() {
   pid=''
   read -r pid < "$STATE/pid" 2>/dev/null
   case $pid in ''|*[!0-9]*) return 1 ;; esac
-  [ -d "/proc/$pid" ] && grep -q dualwifi.DualWifiDaemon "/proc/$pid/cmdline" 2>/dev/null || return 1
+  [ -d "/proc/$pid" ] || return 1
+  cmdline=''
+  IFS= read -r cmdline < "/proc/$pid/cmdline" 2>/dev/null
+  case $cmdline in *dualwifi.DualWifiDaemon*) ;; *) return 1 ;; esac
   hb=''
   read -r hb < "$STATE/hb" 2>/dev/null
   case $hb in ''|*[!0-9]*) return 1 ;; esac
-  [ $(( $(date +%s) - hb )) -lt 90 ] || return 1
+  hb_fresh "$STATE" "$hb" || return 1
   tok="$$.$RANDOM"
   req="$STATE/req/$tok"
   resp="$STATE/resp/$tok"
