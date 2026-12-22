@@ -3275,5 +3275,87 @@ test('v1.53 常驻通知 60 秒看护：进程不在就补拉前台服务，拉�
   const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
   assert.ok(changelog.includes('## v1.53（2026-12-21）'));
   const prop = fs.readFileSync(path.join(root, 'module.prop'), 'utf8');
-  assert.ok(prop.includes('version=v1.53'));
+  assert.ok(prop.includes('version=v1.54'));
+});
+
+
+// ---- v1.54 主网自愈：缺失清空 + 系统重连 + 稳态门户兜底 ----
+
+test('v1.54 主网缺失按两轮判定清空，不再保留旧身份参与发单与状态', () => {
+  assert.match(daemon, /private static final int PRIMARY_MISS_ROUNDS = 2;/);
+  assert.match(daemon, /private static void primaryUnavailable\(String state, String message\)/);
+  const unavail = daemon.slice(daemon.indexOf('private static void primaryUnavailable('),
+      daemon.indexOf('/** 连续读不到主网后清空主网状态'));
+  assert.ok(unavail.includes('if (primaryMissRounds < PRIMARY_MISS_ROUNDS) primaryMissRounds++;'));
+  assert.ok(unavail.includes('if (primaryMissRounds < PRIMARY_MISS_ROUNDS) return;'));
+  assert.ok(unavail.includes('clearPrimaryState();'));
+  assert.ok(unavail.includes('maybeReconnectPrimary(state);'));
+  const clear = daemon.slice(daemon.indexOf('private static void clearPrimaryState()'),
+      daemon.indexOf('private static void maybeReconnectPrimary'));
+  assert.ok(clear.includes('primaryNetwork = null;'));
+  assert.ok(clear.includes('primaryValidated = false;'));
+  assert.ok(clear.includes('primaryPortal = false;'));
+  assert.ok(clear.includes('primarySsid = "";'));
+  assert.ok(clear.includes('primarySeenAt = 0;'));
+  assert.ok(clear.includes('primaryUnvalidatedSince = 0;'));
+  // 四种读不到主网的路径都走统一入口，不允许某条还只 return 留着旧状态
+  ['missing-resolve', 'missing-caps', 'missing-info', 'missing-ssid'].forEach((s) => {
+    assert.ok(daemon.includes('primaryUnavailable("' + s + '",'), s + ' 必须走 primaryUnavailable');
+  });
+  // 读成功才归零并记住主网 SSID（下次断网请系统重连它）
+  assert.ok(daemon.includes('primaryMissRounds = 0;\n    lastKnownPrimarySsid = ssid;'));
+  // 主网消失不算发单溅出，否则清理会误触发 5 分钟保护把副链停掉
+  assert.match(daemon, /boolean swapped = !reqPrimarySsid\.isEmpty\(\) && !primarySsid\.isEmpty\(\)/);
+});
+
+test('v1.54 主网缺失自愈：WLAN 开着且无主网时请系统重连上次确认的校园网', () => {
+  const rc = daemon.slice(daemon.indexOf('private static void maybeReconnectPrimary'),
+      daemon.indexOf('private static void readPrimary()'));
+  assert.ok(rc.includes('if (primaryNetwork != null) return;'));
+  assert.ok(rc.includes('if (wifi == null || !wifi.isWifiEnabled()) return;'));
+  assert.ok(rc.includes('if (power != null && !power.isInteractive()) return;'));
+  assert.ok(rc.includes('if (lastKnownPrimarySsid.isEmpty()) return;'));
+  assert.ok(rc.includes('PRIMARY_RECONNECT_GAP_MS'));
+  assert.ok(rc.includes('reconnectSavedPrimary(lastKnownPrimarySsid)'));
+  assert.ok(rc.includes('asked system to reconnect'));
+  assert.ok(daemon.includes('private static final long PRIMARY_RECONNECT_GAP_MS = 60000L;'));
+});
+
+test('v1.54 主网门户过期稳态兜底：不依赖能力位跳变，10 秒未验证就尝试自动登录', () => {
+  assert.ok(daemon.includes('private static final long PRIMARY_PORTAL_GUESS_MS = 10000L;'));
+  assert.ok(daemon.includes('if (primaryValidated) primaryUnvalidatedSince = 0;'));
+  assert.ok(daemon.includes('else if (primaryUnvalidatedSince == 0) primaryUnvalidatedSince = monoNow;'));
+  const at = daemon.indexOf('if (!primaryValidated && primaryUnvalidatedSince > 0');
+  assert.ok(at > 0, '必须有"主网持续未验证"的稳态兜底判据');
+  const guess = daemon.slice(at, daemon.indexOf('private static void detectPrimarySpill()', at));
+  assert.ok(guess.includes('PRIMARY_PORTAL_GUESS_MS'));
+  assert.ok(guess.includes('primary.portalGuess'));
+  assert.ok(guess.includes('autoOpenPortal("primary", resolved);'));
+  // 原有跳变触发不能丢
+  assert.ok(daemon.includes('boolean enteredPortal = !wasPortal && primaryPortal;'));
+  assert.ok(daemon.includes('boolean lostValidated = wasValidated && !primaryValidated;'));
+});
+
+test('v1.54 自动开窗不堆延迟任务、不误清主链去重键、重测配额按链路分开', () => {
+  const auto = daemon.slice(daemon.indexOf('private static void autoOpenPortal'),
+      daemon.indexOf('private static void retryAutoPortal'));
+  assert.ok(auto.includes('key.equals(autoPortalDoneFor) || key.equals(autoPortalPendingFor)'));
+  assert.ok(auto.includes('autoPortalPendingFor = key;'));
+  assert.ok(auto.includes('autoPortalPendingFor = "";'));
+  assert.ok(auto.includes('retryAutoPortal(role, network, key, 30000L);'));
+  assert.ok(auto.includes('retryAutoPortal(role, network, key, 60_000L - since);'));
+  const retry = daemon.slice(daemon.indexOf('private static void retryAutoPortal'),
+      daemon.indexOf('private static void askSystemToRecheck'));
+  assert.ok(retry.includes('if (key.equals(autoPortalPendingFor)) autoPortalPendingFor = "";'));
+  assert.ok(retry.includes('autoOpenPortal(role, network);'));
+  // 副链释放只清自己的去重键，主链静默登录不被打断
+  assert.ok(daemon.includes('if (autoPortalDoneFor.startsWith("secondary:")) autoPortalDoneFor = "";'));
+  // 请系统重测的 15 秒节流按链路句柄分开：主/副链不再互相饿死
+  const re = daemon.slice(daemon.indexOf('private static void askSystemToRecheck'),
+      daemon.indexOf('private static boolean probeSaysOpen'));
+  assert.ok(!re.includes('lastRecheckAt'));
+  assert.ok(re.includes('recheckAtByLink.get'));
+  assert.ok(re.includes('recheckAtByLink.put'));
+  const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
+  assert.ok(changelog.includes('## v1.54（2026-12-23）'));
 });

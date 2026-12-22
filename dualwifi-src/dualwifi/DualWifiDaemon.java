@@ -78,6 +78,21 @@ public final class DualWifiDaemon {
    *  直到这条链路断开重连。 */
   private static volatile String autoPortalDoneFor = "";
   private static volatile long lastAutoPortalAt = 0;
+  /** 已排定等重试（息屏/60 秒窗口）的 autoOpenPortal 键：稳态兜底每 2 秒会再调一次，
+   *  不去重就会每次再排一个延迟任务，几十秒后同时醒来互相开窗。 */
+  private static volatile String autoPortalPendingFor = "";
+  /** 连续多少轮读不到主网才判定断开：单轮可能只是系统在刷新网络列表。 */
+  private static int primaryMissRounds = 0;
+  private static final int PRIMARY_MISS_ROUNDS = 2;
+  /** 主网最近一次被确认的 SSID（进程内记忆）：主网断开且 WLAN 仍开着时请系统重连它。 */
+  private static String lastKnownPrimarySsid = "";
+  private static long lastPrimaryReconnectAt = 0;
+  private static final long PRIMARY_RECONNECT_GAP_MS = 60000L;
+  /** 主网连上后多久仍未通过验证就尝试自动打开门户。只认能力位跳变（enteredPortal /
+   *  lostValidated）会漏掉守护重启、开机、本机不派发 CAPTIVE_PORTAL 的场景：那几种情况
+   *  从第一轮起就是"未验证"，没有跳变，自动登录永远不会触发。与副链 PORTAL_GUESS_MS 同口径。 */
+  private static long primaryUnvalidatedSince = 0;
+  private static final long PRIMARY_PORTAL_GUESS_MS = 10000L;
 
   // 内置规则（不对外开放，避免两份真源）：频段 1=2.4G、2=5G；
   // RSSI 门槛从 config 读取，读不到用默认值。
@@ -207,8 +222,10 @@ public final class DualWifiDaemon {
   // 门户登录会过期：过期时链路对象还在，只是 capability 从 VALIDATED 变成 CAPTIVE_PORTAL。
   private static final AtomicBoolean portalNeeded = new AtomicBoolean(false);
   private static final AtomicBoolean requesting = new AtomicBoolean(false);
-  /** 上次请系统重测的时刻 + 是否已有一轮在跑。两个都要，前者节流、后者防并发。 */
-  private static volatile long lastRecheckAt = 0;
+  /** 每条链路最近一次请系统重测的时刻 + 是否已有一轮在跑。节流按链路分开：
+   *  主链未验证时每 15 秒会把全局配额用掉，副链登录成功后反而发不出重测请求。 */
+  private static final java.util.Map<Long, Long> recheckAtByLink =
+      new java.util.concurrent.ConcurrentHashMap<Long, Long>();
   private static final AtomicBoolean rechecking = new AtomicBoolean(false);
 
   // ---- 副链转发（本地代理 / 按 uid 分流）----
@@ -584,7 +601,9 @@ public final class DualWifiDaemon {
     currentBand.set(0);
     secondaryBssid = "";
     targetBssid = "";
-    autoPortalDoneFor = "";
+    // 只清副链自己的去重键：主链的 "primary:<epoch>" 不能被副链释放顺手清掉，
+    // 否则主链静默登录还没完成时副链一掉，同一轮主链过期会被当成新事件再开一次窗。
+    if (autoPortalDoneFor.startsWith("secondary:")) autoPortalDoneFor = "";
     portalNeeded.set(false);
     upNotified.set(false);
     validated = false;
@@ -2358,6 +2377,56 @@ public final class DualWifiDaemon {
     }
   }
 
+  /** 读不到主网（四种失败路径共用）：累计连续失败轮数，达到阈值才清空主网状态。
+   *  旧实现只 return 保留旧身份，面板与自愈会把"主网已断开"当成"还在线"
+   *  （见 `文档/状态契约.md` 已知偏差 1）；同时也会让 ensureTarget 对着失效句柄
+   *  继续发副链单、detectPrimarySpill 拿旧主网当基准。单轮读不到可能只是系统在
+   *  刷新网络列表，所以连续两轮（约 4 秒）才判断开，并请系统重连上次确认过的校园网。 */
+  private static void primaryUnavailable(String state, String message) {
+    logTransition("primary.read", state, message);
+    if (primaryMissRounds < PRIMARY_MISS_ROUNDS) primaryMissRounds++;
+    if (primaryMissRounds < PRIMARY_MISS_ROUNDS) return;
+    clearPrimaryState();
+    maybeReconnectPrimary(state);
+  }
+
+  /** 连续读不到主网后清空主网状态：断开的网不能继续顶着旧身份参与发单、状态与去重。 */
+  private static void clearPrimaryState() {
+    if (primarySsid.isEmpty() && primaryNetwork == null) return;
+    log("[wifi] primary gone: was " + primarySsid + "/" + bandName(primaryBand)
+        + " bssid=" + (primaryBssid.isEmpty() ? "-" : primaryBssid)
+        + " validated=" + primaryValidated + " portal=" + primaryPortal + " → clear");
+    primaryNetwork = null;
+    primaryValidated = false;
+    primaryPortal = false;
+    primarySsid = "";
+    primaryBssid = "";
+    primaryBand = 0;
+    primaryFreq = 0;
+    primarySeenAt = 0;
+    primaryUnvalidatedSince = 0;
+    writeStatus(lastState, lastSsid, lastBand, lastNote);
+  }
+
+  /** 主网缺失自愈：系统自动选网在多链路模式下并不总能自己把主网连回来。
+   *  只在 WLAN 仍启用、没有任何主网、且记住过主网 SSID 时，按 60 秒间隔请系统
+   *  重连它（enableNetwork，不新增/修改/删除任何已保存网络）。息屏不动，等亮屏再试。 */
+  private static void maybeReconnectPrimary(String missState) {
+    if (primaryNetwork != null) return;
+    if (wifi == null || !wifi.isWifiEnabled()) return;
+    if (power != null && !power.isInteractive()) return;
+    if (lastKnownPrimarySsid.isEmpty()) return;
+    long now = android.os.SystemClock.elapsedRealtime();
+    if (lastPrimaryReconnectAt > 0 && now - lastPrimaryReconnectAt < PRIMARY_RECONNECT_GAP_MS) return;
+    lastPrimaryReconnectAt = now;
+    boolean ok = reconnectSavedPrimary(lastKnownPrimarySsid);
+    logTransition("primary.reconnect", (ok ? "requested|" : "failed|") + lastKnownPrimarySsid,
+        ok ? "primary missing (" + missState + ") → asked system to reconnect "
+            + lastKnownPrimarySsid
+            : "primary missing (" + missState + ") → reconnect request failed for "
+                + lastKnownPrimarySsid);
+  }
+
   /**
    * 主网身份只能从"带 isPrimary 标记的 Network"读。
    * 双 STA 下 wifi.getConnectionInfo() 会返回副链信息：照它算 wantBand 会翻频段，
@@ -2382,7 +2451,7 @@ public final class DualWifiDaemon {
     // isPrimary 标记优先于 getCurrentNetwork()：后者在双 STA 下也可能返回副链。
     Network resolved = markedCount == 1 ? marked : preferredNetwork;
     if (resolved == null) {
-      logTransition("primary.read", "missing-resolve",
+      primaryUnavailable("missing-resolve",
           "primary read: no primary Wi-Fi network resolved");
       return;
     }
@@ -2391,7 +2460,7 @@ public final class DualWifiDaemon {
     WifiInfo info = null;
     NetworkCapabilities caps = cm.getNetworkCapabilities(resolved);
     if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-      logTransition("primary.read", "missing-caps",
+      primaryUnavailable("missing-caps",
           "primary read: primary network capabilities unavailable (not Wi-Fi)");
       return;
     }
@@ -2404,7 +2473,7 @@ public final class DualWifiDaemon {
       if (raw != null && !Boolean.FALSE.equals(tryInvoke(raw, "isPrimary"))) info = raw;
     }
     if (info == null || info.getNetworkId() < 0) {
-      logTransition("primary.read", "missing-info",
+      primaryUnavailable("missing-info",
           "primary read: no usable primary WifiInfo (networkId="
               + (info == null ? "null" : String.valueOf(info.getNetworkId())) + ")");
       return;
@@ -2412,7 +2481,7 @@ public final class DualWifiDaemon {
 
     String ssid = displaySsid(info.getSSID());
     if (ssid.isEmpty() || "<unknown ssid>".equals(ssid)) {
-      logTransition("primary.read", "missing-ssid",
+      primaryUnavailable("missing-ssid",
           "primary read: primary SSID unavailable (masked/unknown)");
       return;
     }
@@ -2428,6 +2497,12 @@ public final class DualWifiDaemon {
     primaryNetwork = resolved;
     primaryPortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
     primaryValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    primaryMissRounds = 0;
+    lastKnownPrimarySsid = ssid;
+    // 稳态兜底计时：从第一次读到"未验证"开始算，验证通过就归零。
+    long monoNow = android.os.SystemClock.elapsedRealtime();
+    if (primaryValidated) primaryUnvalidatedSince = 0;
+    else if (primaryUnvalidatedSince == 0) primaryUnvalidatedSince = monoNow;
     if (!wasSsid.equals(primarySsid) || !wasBssid.equalsIgnoreCase(primaryBssid)
         || wasBand != primaryBand) {
       log("[wifi] primary link changed: "
@@ -2470,6 +2545,16 @@ public final class DualWifiDaemon {
       primaryPortalEpoch++;
       autoOpenPortal("primary", resolved);
     }
+    // 稳态兜底：只认能力位跳变会漏掉守护重启、开机、本机不派发 CAPTIVE_PORTAL 的情形——
+    // 那些场景从第一轮起就是"未验证"，没有跳变，门户过期后自动重登永远不会触发。
+    // 与副链同口径：连上 10 秒仍未验证就试一次（autoOpenPortal 自带每链路一次 + 60 秒窗口 + 息屏顺延）。
+    if (!primaryValidated && primaryUnvalidatedSince > 0
+        && monoNow - primaryUnvalidatedSince > PRIMARY_PORTAL_GUESS_MS) {
+      logTransition("primary.portalGuess", primarySsid + "|" + primaryUnvalidatedSince,
+          "primary unvalidated " + ((monoNow - primaryUnvalidatedSince) / 1000)
+              + "s without validation → try auto portal");
+      autoOpenPortal("primary", resolved);
+    }
   }
 
   /** 发单之后主网被换掉了吗——这是申请单溅到普通工厂的指纹。
@@ -2491,7 +2576,9 @@ public final class DualWifiDaemon {
     boolean hijacked = !sameSsid && !reqTargetBssid.isEmpty()
         && reqTargetBssid.equalsIgnoreCase(primaryBssid);
     // 主网 SSID 在发单后被换成别的网络：同样是这张单把 STA 切走了。
-    boolean swapped = !reqPrimarySsid.isEmpty() && !primarySsid.equals(reqPrimarySsid);
+    // 读不到主网（主网消失，primarySsid 已清空）不算"被换走"，那是断网不是这张单的指纹。
+    boolean swapped = !reqPrimarySsid.isEmpty() && !primarySsid.isEmpty()
+        && !primarySsid.equals(reqPrimarySsid);
     if (!hijacked && !swapped) return;
     lastRequestAt = 0;
     protectUntil = now + PROTECT_MS;
@@ -2709,32 +2796,35 @@ public final class DualWifiDaemon {
       log("auto portal skip (" + role + "): link validated or gone");
       return;
     }
+    // 同一条链路的事件只自动开一次；已经排定重试的也不再排（主网稳态兜底每 2 秒会再调一次，
+    // 不去重会每次再排一个延迟任务，几十秒后一起醒来互相开窗）。
+    // 主链按"本轮未验证周期的起点"去重：同一轮掉认证里，能力位跳变和 10 秒稳态兜底
+    // 会先后进来，必须共用一个键，否则同一次过期会被开两次窗；验证恢复后再掉
+    // （primaryUnvalidatedSince 重新计时）自然得到新键，能再次自动登录。
+    final String key = "primary".equals(role)
+        ? "primary:" + primaryUnvalidatedSince
+        : role + ":" + network.getNetworkHandle();
+    if (key.equals(autoPortalDoneFor) || key.equals(autoPortalPendingFor)) return;
     // 息屏不抢前台，但也不能把这次过期信号扔掉：稍后再试，否则亮屏后再无跳变就永不自动开。
     if (power != null && !power.isInteractive()) {
-      logTransition("auto.portal.screen", role + "|" + lastAutoPortalAt,
-          "auto portal deferred: screen off");
-      handler.postDelayed(new Runnable() {
-        @Override public void run() { autoOpenPortal(role, network); }
-      }, 30000L);
+      autoPortalPendingFor = key;
+      logTransition("auto.portal.screen", role, "auto portal deferred: screen off");
+      retryAutoPortal(role, network, key, 30000L);
       return;
     }
-    final String key = "primary".equals(role)
-        ? "primary:" + primaryPortalEpoch
-        : role + ":" + network.getNetworkHandle();
-    if (key.equals(autoPortalDoneFor)) return;
     long now = System.currentTimeMillis();
     // 两条链路同时要登录时，开一个就够了；另一个不能直接丢弃（会被 60 秒窗口吞掉、之后
     // 又没有新跳变），排到窗口结束后再尝试。
     long since = now - lastAutoPortalAt;
     if (since < 60_000L) {
+      autoPortalPendingFor = key;
       logTransition("auto.portal.throttle", role + "|" + lastAutoPortalAt,
           "[portal] auto portal " + role + " deferred: 60s window, retry in "
               + ((60_000L - since + 999L) / 1000L) + "s");
-      handler.postDelayed(new Runnable() {
-        @Override public void run() { autoOpenPortal(role, network); }
-      }, 60_000L - since);
+      retryAutoPortal(role, network, key, 60_000L - since);
       return;
     }
+    autoPortalPendingFor = "";
     autoPortalDoneFor = key;
     lastAutoPortalAt = now;
     log("[portal] auto portal " + role + " scheduled: silent="
@@ -2789,6 +2879,18 @@ public final class DualWifiDaemon {
     }, 800);   // 等系统把这条链路的门户标记稳定下来再开
   }
 
+  /** 排定一次 autoOpenPortal 重试：到了先把排队标记清掉（否则重入时会被自己挡住），
+   *  再按最新状态重判。息屏/60 秒窗口两处共用。 */
+  private static void retryAutoPortal(final String role, final Network network,
+      final String key, long delayMs) {
+    handler.postDelayed(new Runnable() {
+      @Override public void run() {
+        if (key.equals(autoPortalPendingFor)) autoPortalPendingFor = "";
+        autoOpenPortal(role, network);
+      }
+    }, delayMs);
+  }
+
   /** 网关已放行、系统却还没认时，请系统立刻重测一次。
    *
    *  本机 NetworkMonitor 把链路判成 captive 后要等一个很长的退避周期才重验，
@@ -2804,9 +2906,11 @@ public final class DualWifiDaemon {
   private static void askSystemToRecheck(final Network link) {
     if (link == null) return;
     long now = android.os.SystemClock.elapsedRealtime();
-    if (now - lastRecheckAt < RECHECK_MIN_GAP_MS) return;
+    // 节流按链路句柄算：主链和副链同时未验证时各有一份 15 秒配额，不互相饿死。
+    Long prevAt = recheckAtByLink.get(Long.valueOf(link.getNetworkHandle()));
+    if (prevAt != null && now - prevAt.longValue() < RECHECK_MIN_GAP_MS) return;
     if (!rechecking.compareAndSet(false, true)) return;
-    lastRecheckAt = now;
+    recheckAtByLink.put(Long.valueOf(link.getNetworkHandle()), Long.valueOf(now));
     new Thread(new Runnable() {
       @Override public void run() {
         try {
