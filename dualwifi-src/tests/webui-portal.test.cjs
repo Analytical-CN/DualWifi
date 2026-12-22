@@ -1903,13 +1903,17 @@ test('常驻通知由模块浏览器发 ongoing 通知，守护启动/更新并�
   assert.ok(!retire.includes('NOTIFY_TAG.equals(tag)'), '旧 shell 的 dualwifi 通知也要收起');
 });
 
-test('门户默认先静默登录，15 秒未验证再回退可视化窗口', () => {
+test('门户默认先静默登录，25 秒未验证再回退可视化窗口（窗口内主动请系统重测）', () => {
   assert.match(daemon, /private static String openPortalBrowser\(Network network, boolean silent\)/);
   assert.match(daemon, /if \(silent\) \{ am\.add\("--ez"\); am\.add\("silent"\); am\.add\("true"\); \}/);
   assert.match(daemon, /readConf\("DUALWIFI_SILENT_PORTAL", "1"\)/);
   assert.match(daemon, /String result = openPortalBrowser\(network, silent\);/);
-  assert.match(daemon, /silent portal not validated in 15s/);
-  assert.match(daemon, /\}, 15000L\);/);
+  assert.match(daemon, /silent portal not validated in 25s/);
+  assert.match(daemon, /\}, 25000L\);/);
+  // 网关已放行但系统验证慢：静默窗口内每 6 秒主动重测（最多 3 轮），不等常规 15 秒节流
+  assert.match(daemon, /nudgeSilentRecheck\(network, 0\);/);
+  assert.match(daemon, /private static void nudgeSilentRecheck\(final Network network, final int round\)/);
+  assert.match(daemon, /askSystemToRecheck\(network, true\);/);
   // 用户主动点「网页登录」仍直接开可见窗口
   assert.match(daemon, /"browser"\.equals\(mode\) \? openPortalBrowser\(network, false\) : openPortal\(network\)/);
   assert.match(config, /DUALWIFI_SILENT_PORTAL=1/, 'config.sh 要有一键关闭静默的开关（默认开）');
@@ -2998,7 +3002,7 @@ test('v1.49 主链丢失 VALIDATED 也触发自动静默登录，且息屏/节�
   assert.match(auto, /final long targetHandle = network\.getNetworkHandle\(\);/);
   assert.match(auto, /Network\.fromNetworkHandle\(targetHandle\)/);
   assert.match(auto, /silent portal validated \(" \+ role \+ "\)/);
-  assert.match(auto, /silent portal not validated in 15s \(" \+ role \+ "\) → open visible window/);
+  assert.match(auto, /silent portal not validated in 25s \(" \+ role \+ "\) → open visible window/);
   assert.ok(!/silent portal validated"\)/.test(auto), '不再有无角色归属的旧日志');
 });
 
@@ -3126,7 +3130,7 @@ test('v1.51 日志覆盖门户全链路：自动开窗/静默检查/打开结果
   assert.match(daemon, /auto portal deferred: screen off/);
   assert.match(daemon, /\[portal\] auto portal " \+ role \+ " deferred: 60s window/);
   assert.match(daemon, /\[portal\] auto portal " \+ role \+ " scheduled: silent=/);
-  assert.match(daemon, /\[portal\] silent check \(" \+ role \+ "\) after 15s: validated=false portal=/);
+  assert.match(daemon, /\[portal\] silent check \(" \+ role \+ "\) after 25s: validated=false portal=/);
   assert.match(daemon, /\[portal\] silent portal target gone \(" \+ role \+ "\) handle=/);
   assert.match(daemon, /\[portal\] primary captive portal detected/);
   assert.match(daemon, /\[portal\] manual request role=" \+ role \+ " mode=" \+ mode \+ " → " \+ portalResult/);
@@ -3162,8 +3166,8 @@ test('v1.51 日志覆盖门户全链路：自动开窗/静默检查/打开结果
   assert.match(vj, /api\.log\("vault state " \+ s\)/);
   // 门户版本
   const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
-  assert.match(gradle, /versionName '2\.15'/);
-  assert.match(gradle, /versionCode 17/);
+  assert.match(gradle, /versionName '2\.16'/);
+  assert.match(gradle, /versionCode 18/);
   assert.match(fs.readFileSync(path.join(root, 'module.prop'), 'utf8'), /version=v1\.5[2-9]/);
 });
 
@@ -3356,6 +3360,23 @@ test('v1.54 自动开窗不堆延迟任务、不误清主链去重键、重测�
   assert.ok(!re.includes('lastRecheckAt'));
   assert.ok(re.includes('recheckAtByLink.get'));
   assert.ok(re.includes('recheckAtByLink.put'));
+  assert.ok(re.includes('if (!force && prevAt != null'));
+  assert.ok(re.includes('private static void askSystemToRecheck(final Network link, boolean force)'));
   const changelog = fs.readFileSync(path.join(root, 'CHANGELOG.md'), 'utf8');
   assert.ok(changelog.includes('## v1.54（2026-12-23）'));
+});
+
+test('v1.54 静默门户探测前不用 showError 占位（否则静默窗口立即自我关闭）', () => {
+  const pa = fs.readFileSync(
+    path.join(root, 'dualwifi-src/portal-browser/src/dualwifi/portal/PortalActivity.java'), 'utf8');
+  const open = pa.slice(pa.indexOf('private void openRequest'), pa.indexOf('private static boolean validHttpProbe'));
+  assert.ok(open.includes('if (!silent) showError("正在检测门户重定向…");'),
+    '静默模式不得把探测占位提示当错误退出');
+  assert.ok(open.indexOf('if (!silent) showError("正在检测门户重定向…");')
+      < open.indexOf('probeExecutor.execute('), '占位判断要在探测之前');
+  // showError 在 silent 且非 selfFallback 时会直接 finish：这是静默秒关的根因，不能再无条件调用
+  assert.ok(!/^\s*showError\("正在检测门户重定向…"\);/m.test(open), '不允许无条件 showError 占位');
+  const gradle = fs.readFileSync(path.join(root, 'dualwifi-src/portal-browser/build.gradle'), 'utf8');
+  assert.match(gradle, /versionName '2\.16'/);
+  assert.match(gradle, /versionCode 18/);
 });

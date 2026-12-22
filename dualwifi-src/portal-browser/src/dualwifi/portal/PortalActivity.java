@@ -335,7 +335,10 @@ public final class PortalActivity extends Activity {
       showAlreadyOpen(probeUrl);
       return;
     }
-    showError("正在检测门户重定向…");
+    // 这是可视模式的"正在探测"占位提示。不能对静默模式调用 showError：静默且非系统
+    // 拉起（selfFallback=false）时 showError 会把提示当错误直接 finish()，静默登录在
+    // 探测开始前就自我关闭、永远走不到填表与提交（真机 2026-12-23 01:56 复现）。
+    if (!silent) showError("正在检测门户重定向…");
     probeExecutor.execute(() -> {
       String destination = probePortal(probeUrl);
       runOnUiThread(() -> {

@@ -2844,6 +2844,11 @@ public final class DualWifiDaemon {
           writeStatus(lastState, lastSsid, lastBand, lastNote);
           log("auto portal " + role + (silent ? " (silent)" : "") + " → " + result);
           if (silent) {
+            // 静默打开后网关放行 → 系统 NetworkMonitor 的重验有长退避，守护这边的常规重测
+            // 又被 15 秒节流卡着，实测系统验证常在 15 秒检查点前后才回来（2026-12-23 02:23
+            // 提交成功后 13 秒才 VALIDATED，刚好被 15 秒检查判失败、弹出了可见窗口）。
+            // 静默窗口内 6/12/18 秒各主动重测一次，并把失败回退放宽到 25 秒。
+            nudgeSilentRecheck(network, 0);
             handler.postDelayed(new Runnable() {
               @Override public void run() {
                 try {
@@ -2861,10 +2866,10 @@ public final class DualWifiDaemon {
                     log("[portal] silent portal target gone (" + role + ") handle=" + targetHandle);
                     return;
                   }
-                  log("[portal] silent check (" + role + ") after 15s: validated=false portal="
+                  log("[portal] silent check (" + role + ") after 25s: validated=false portal="
                       + nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
                       + " handle=" + targetHandle);
-                  log("silent portal not validated in 15s (" + role + ") → open visible window");
+                  log("silent portal not validated in 25s (" + role + ") → open visible window");
                   String r = openPortalBrowser(ns, false);
                   portalResult = r;
                   portalTs = System.currentTimeMillis();
@@ -2872,11 +2877,25 @@ public final class DualWifiDaemon {
                   log("silent fallback (" + role + ") → " + r);
                 } catch (Throwable t) { log("silent check err " + t.getClass().getSimpleName()); }
               }
-            }, 15000L);
+            }, 25000L);
           }
         } catch (Throwable t) { log("auto portal " + role + " err " + t.getClass().getSimpleName()); }
       }
     }, 800);   // 等系统把这条链路的门户标记稳定下来再开
+  }
+
+  /** 静默窗口内的主动重测：每 6 秒一轮、最多 3 轮，链路一旦 VALIDATED 立即停。
+   *  网关已放行后系统仍可能卡在 NetworkMonitor 的验证退避里，单靠常规 15 秒节流不够。 */
+  private static void nudgeSilentRecheck(final Network network, final int round) {
+    if (round >= 3) return;
+    handler.postDelayed(new Runnable() {
+      @Override public void run() {
+        NetworkCapabilities nc = network == null ? null : cm.getNetworkCapabilities(network);
+        if (nc == null || nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return;
+        askSystemToRecheck(network, true);
+        nudgeSilentRecheck(network, round + 1);
+      }
+    }, 6000L);
   }
 
   /** 排定一次 autoOpenPortal 重试：到了先把排队标记清掉（否则重入时会被自己挡住），
@@ -2903,12 +2922,15 @@ public final class DualWifiDaemon {
    *    VALIDATED 仍由系统验证后给出。这与系统登录成功后的调用一致；
    *  - 有最小间隔且同时只允许一轮，不变成连续轰炸。
    */
-  private static void askSystemToRecheck(final Network link) {
+  private static void askSystemToRecheck(final Network link) { askSystemToRecheck(link, false); }
+
+  /** force=true 跳过 15 秒常规节流（仅用于静默登录后的集中重测窗口），仍保持单并发。 */
+  private static void askSystemToRecheck(final Network link, boolean force) {
     if (link == null) return;
     long now = android.os.SystemClock.elapsedRealtime();
     // 节流按链路句柄算：主链和副链同时未验证时各有一份 15 秒配额，不互相饿死。
     Long prevAt = recheckAtByLink.get(Long.valueOf(link.getNetworkHandle()));
-    if (prevAt != null && now - prevAt.longValue() < RECHECK_MIN_GAP_MS) return;
+    if (!force && prevAt != null && now - prevAt.longValue() < RECHECK_MIN_GAP_MS) return;
     if (!rechecking.compareAndSet(false, true)) return;
     recheckAtByLink.put(Long.valueOf(link.getNetworkHandle()), Long.valueOf(now));
     new Thread(new Runnable() {
