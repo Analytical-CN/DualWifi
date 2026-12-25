@@ -17,7 +17,7 @@ import json,sys
 print(json.load(open(sys.argv[1]))["zip"])
 PY
 )
-COMMON="$CTX_BASE/$ZIP $(common_config ASSET_FILES | tr ',' ' ')"
+COMMON="$CTX_BASE/build/$ZIP $(common_config ASSET_FILES | tr ',' ' ')"
 TSV=$(common_state assets.tsv)
 upload_one() {
   local src=$1 name sha size row digest id
