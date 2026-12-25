@@ -8,7 +8,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-VERSION=$(sed -n 's/^version=//p' module.prop)
+VERSION=${2:-$(sed -n 's/^version=//p' module.prop)}
 [ -n "$VERSION" ] || { echo "module.prop 里没有 version=" >&2; exit 1; }
 
 OUT=${1:-build/release-notes.md}

@@ -1,0 +1,9 @@
+# release 通道上传链（规范 §8）：只列行为 ID，不含逻辑。
+resolve-version
+verify-authorization
+verify-provenance
+git-sync
+release-upsert
+assets-upload
+verify-assets
+publish

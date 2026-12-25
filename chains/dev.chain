@@ -1,0 +1,8 @@
+# dev 通道发版链（规范 §8）：只列行为 ID，不含逻辑。
+resolve-version
+fingerprint
+build
+package
+commit
+deploy
+verify

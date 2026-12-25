@@ -2,6 +2,9 @@
 build/
 *.zip
 
+# 框架本地状态（锁、注册缓存、审计、日志）
+.framework/
+
 # 例外：这两个是发布包里必须带的二进制产物。
 # GitHub 的 runner 上没有 JDK17 + d8 + Gradle + Android SDK 这套 devkit，
 # 编不出来，所以由开发机编好后提交进仓库，CI 只负责拼包与发布。
